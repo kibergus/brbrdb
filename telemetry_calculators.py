@@ -844,19 +844,16 @@ def _align_aux_column_to_primary_bins(
             ) / counts[has_bin_samples]
         return aligned_sorted
 
-    # Lower- or equal-rate auxiliary stream: linear interpolation within gap_threshold
-    tnan = t_sorted[~valid_v]
-    if tnan.size > 0:
-        nan_in_bin = (
-            np.searchsorted(tnan, b_right, side='left')
-            - np.searchsorted(tnan, b_left, side='left')
-        ) > 0
-    else:
-        nan_in_bin = np.zeros(k, dtype=bool)
+    # Lower- or equal-rate auxiliary stream: linear interpolation without bridging NaN or >0.25s gaps
+    r_all = np.searchsorted(t_sorted, p_sorted, side='right')
+    l_all = np.clip(r_all - 1, 0, len(t_sorted) - 1)
+    r_all_clamped = np.clip(r_all, 0, len(t_sorted) - 1)
+    exact_valid = (t_sorted[l_all] == p_sorted) & valid_v[l_all]
+    bracket_valid = exact_valid | (valid_v[l_all] & valid_v[r_all_clamped])
 
-    gap_threshold = max(2.0, median_dt_col * 10.0) if math.isfinite(median_dt_col) else 2.0
+    gap_threshold = max(0.25, median_dt_col * 6.0) if math.isfinite(median_dt_col) else 0.25
     in_range = (
-        (~nan_in_bin)
+        bracket_valid
         & (p_sorted >= float(tv[0]) - 0.05)
         & (p_sorted <= float(tv[-1]) + 0.05)
     )
@@ -865,14 +862,14 @@ def _align_aux_column_to_primary_bins(
         l_idx = np.clip(r_idx - 1, 0, len(tv) - 1)
         r_clamped = np.clip(r_idx, 0, len(tv) - 1)
         span_tv = tv[r_clamped] - tv[l_idx]
-        in_range = in_range & (span_tv <= gap_threshold)
+        in_range = in_range & ((span_tv <= gap_threshold) | exact_valid)
     if np.any(in_range):
         aligned_sorted[in_range] = np.interp(p_sorted[in_range], tv, vv)
 
     return aligned_sorted
 
 
-@register_calculator('aux_stream_align', version=2, deps_fn=_deps_aux_stream_align)
+@register_calculator('aux_stream_align', version=3, deps_fn=_deps_aux_stream_align)
 def _calc_aux_stream_align(ctx: CalculatorContext) -> list[str]:
     if not ctx.aux_brtc_paths:
         return []

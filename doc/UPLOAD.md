@@ -295,12 +295,13 @@ The following metadata keys apply identically to the `"metadata"` object in BRT1
 | `Track Origin Latitude` | No | Origin latitude for local Cartesian `(x, z)` translation. | `45.61389` |
 | `Track Origin Longitude` | No | Origin longitude for local Cartesian `(x, z)` translation. | `9.28624` |
 | `Track Origin Heading` | No | Track origin heading in degrees clockwise from North. | `180.0` |
+| `camera_projection` | No | JSON object `{"vfov_deg": <float>, "resolution_px": [<w>, <h>]}` describing rendered viewport projection (or `camera_vfov_deg` / `camera_resolution_px` in CSV headers). | `{"vfov_deg": 50.0, "resolution_px": [1920, 1080]}` |
 
 ---
 
-### 5. Standard Primary Stream Channels
+### 5. Standard Primary & Auxiliary Stream Channels
 
-Auxiliary streams can define arbitrary numeric channel names alongside `Time`. Primary vehicle streams recognize the following standard channels:
+Auxiliary streams can define arbitrary numeric channel names alongside `Time` (for example `"spikerbit"` bio-amp channels, `"tobii_gaze"` 16 ocular/gaze channels, and `"tobii_face"` 13 MediaPipe head-pose & blendshape channels). Primary vehicle streams recognize the following standard channels:
 
 | Channel Name | Alternative Headers | Required (Primary) | Description |
 | :--- | :--- | :---: | :--- |
@@ -323,6 +324,8 @@ Auxiliary streams can define arbitrary numeric channel names alongside `Time`. P
 | `Lap Distance` | `LapDistance`, `lap_distance` | No | Distance along track centerline in meters (computed from centerline projection). |
 | `Toe FL` / `Toe FR` | `toe_fl`, `toe_fr` | No | Front wheel toe angles in radians. |
 | `Ori Quat X` / `Y` / `Z` / `W` | `q_x`, `q_y`, `q_z`, `q_w` | No | Chassis orientation quaternion components. |
+| `Cam Pos X` / `Y` / `Z` | - | No | Camera world position in meters (`NaN` for non-driving cameras). |
+| `Cam Quat X` / `Y` / `Z` / `W` | - | No | Camera orientation quaternion components (`NaN` for non-driving cameras). |
 | `RPS FL` / `FR` / `RL` / `RR` | `rps_fl`, `rps_fr`, `rps_rl`, `rps_rr` | No | Wheel rotational speeds in rotations per second. |
 | `Lat Patch Vel FL`..`RR` | - | No | Per-wheel lateral contact patch velocity. |
 | `Long Patch Vel FL`..`RR` | - | No | Per-wheel longitudinal contact patch velocity. |

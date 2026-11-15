@@ -58,6 +58,7 @@ PRIMARY_SUBDIR = '_primary'
 AUX_SUBDIR_PREFIX = 'aux_'
 PRIMARY_BRTC_SUFFIX = '.primary.brtc'
 DERIVED_BRTC_SUFFIX = '.derived.brtc'
+normalize_camera_projection = telemetry_brtc.normalize_camera_projection
 AUX_BRTC_INFIX = '.aux.'
 ACTIVE_DIR_SUFFIX = '.active'
 
@@ -261,6 +262,24 @@ def default_brt1_scale_for_channel(col_name: str) -> float:
         'q_x', 'q_y', 'q_z', 'q_w', 'Toe FL', 'Toe FR', 'toe_fl', 'toe_fr',
     ):
         return 1e-6
+    if col_name in (
+        'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
+        'Gaze X', 'Gaze Y', 'Gaze Unfiltered X', 'Gaze Unfiltered Y',
+        'Left Gaze X', 'Left Gaze Y', 'Right Gaze X', 'Right Gaze Y',
+        'Eye Blink Left', 'Eye Blink Right', 'Eye Squint Left', 'Eye Squint Right',
+        'Eye Wide Left', 'Eye Wide Right', 'Jaw Open',
+    ):
+        return 0.0001
+    if col_name in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Left Pupil', 'Right Pupil'):
+        return 0.001
+    if col_name in (
+        'Head Pos X', 'Head Pos Y', 'Head Pos Z', 'Head Yaw', 'Head Pitch', 'Head Roll',
+    ):
+        return 0.01
+    if col_name in (
+        'Left Eye X', 'Left Eye Y', 'Left Eye Z', 'Right Eye X', 'Right Eye Y', 'Right Eye Z',
+    ):
+        return 0.1
     if col_name == 'Speed':
         return 1e-5
     if col_name in ('Lap', 'Record'):
@@ -713,6 +732,14 @@ def _normalize_metadata_dict(raw_meta: dict[str, Any], start_dt: datetime.dateti
             out[extra_key] = str(lower[extra_key])
     if 'stream' in lower and str(lower['stream']).strip():
         out['stream'] = str(lower['stream']).strip().lower()
+    cam_proj = telemetry_brtc.normalize_camera_projection(lower.get('camera_projection'))
+    if cam_proj is None and ('camera_vfov_deg' in lower or 'camera_resolution_px' in lower):
+        cam_proj = telemetry_brtc.normalize_camera_projection({
+            'vfov_deg': lower.get('camera_vfov_deg'),
+            'resolution_px': lower.get('camera_resolution_px'),
+        })
+    if cam_proj is not None:
+        out['camera_projection'] = cam_proj
     return out
 
 
@@ -1154,11 +1181,35 @@ def _write_derived_from_primary(
         track_info=track_info,
         aux_brtc_paths=aux_map,
     )
-    derived_scales = {
-        c: 0.001
-        for c in d_cols
-        if c in telemetry_brtc.FINITE_ACTIVE_COLUMNS or c.endswith((':EEG', ':ECG', ':EMG'))
-    }
+    aux_scales: dict[str, float] = {}
+    for stream_name, aux_path in aux_map.items():
+        if not os.path.exists(aux_path):
+            continue
+        try:
+            aux_manifest = telemetry_brtc.read_brtc_manifest(aux_path)
+            for col_name, col_info in (aux_manifest.get('columns') or {}).items():
+                if col_name == 'Time' or not isinstance(col_info, dict):
+                    continue
+                pref_sc = col_info.get('preferred_scale')
+                if pref_sc is not None:
+                    sc_val = float(pref_sc)
+                    if sc_val > 0.0:
+                        aux_scales[str(col_name)] = sc_val
+                        aux_scales[f'{stream_name}:{col_name}'] = sc_val
+        except Exception:
+            pass
+
+    derived_scales: dict[str, float] = {}
+    for c in d_cols:
+        base_c = c.split(':', 1)[-1]
+        if c in aux_scales:
+            derived_scales[c] = aux_scales[c]
+        elif base_c in aux_scales:
+            derived_scales[c] = aux_scales[base_c]
+        elif c in telemetry_brtc.SPIKERBIT_ACTIVE_COLUMNS or c.endswith((':EEG', ':ECG', ':EMG')):
+            derived_scales[c] = 0.001
+        elif base_c in telemetry_brtc.FINITE_ACTIVE_COLUMNS:
+            derived_scales[c] = default_brt1_scale_for_channel(base_c)
     return telemetry_brtc.write_brtc(
         deriv_brtc,
         columns=d_cols,
@@ -1415,6 +1466,75 @@ def extract_driver_name(telemetry_dir: str, driver_stem: str) -> str | None:
     return None
 
 
+def extract_camera_projection(telemetry_dir: str, driver_stem: str) -> dict[str, Any] | None:
+    """Fast metadata lookup of camera_projection without decoding full telemetry arrays."""
+    if not telemetry_dir or not driver_stem:
+        return None
+    try:
+        dir_entries = set(os.listdir(telemetry_dir))
+    except OSError:
+        dir_entries = set()
+
+    prim_name = f'{driver_stem}{PRIMARY_BRTC_SUFFIX}'
+    if prim_name in dir_entries:
+        prim_p = primary_brtc_path(telemetry_dir, driver_stem)
+        if os.path.exists(prim_p):
+            try:
+                man = telemetry_brtc.read_brtc_manifest(prim_p)
+                proj = telemetry_brtc.normalize_camera_projection((man.get('metadata') or {}).get('camera_projection'))
+                if proj is not None:
+                    return proj
+            except Exception:
+                pass
+
+    act_name = f'{driver_stem}{ACTIVE_DIR_SUFFIX}'
+    if act_name in dir_entries:
+        act_p = os.path.join(active_dir_path(telemetry_dir, driver_stem), PRIMARY_SUBDIR)
+        if os.path.isdir(act_p):
+            for fn in sorted(os.listdir(act_p)):
+                if fn.endswith('.brt1'):
+                    try:
+                        raw_meta, _, _, _, start_dt = read_brt1_segment(os.path.join(act_p, fn))
+                        norm = _normalize_metadata_dict(raw_meta, start_dt)
+                        proj = telemetry_brtc.normalize_camera_projection(norm.get('camera_projection'))
+                        if proj is not None:
+                            return proj
+                    except Exception:
+                        pass
+
+    csv_p = legacy_csv_path(telemetry_dir, driver_stem)
+    if f'{driver_stem}.csv' in dir_entries and os.path.exists(csv_p):
+        try:
+            with open(csv_p, 'r', encoding='utf-8') as f:
+                reader = csv.reader(f)
+                raw_proj: Any = None
+                vfov_val: Any = None
+                res_val: Any = None
+                for row in reader:
+                    if not row or all(c.strip() == '' for c in row):
+                        break
+                    if len(row) >= 2:
+                        k = row[0].strip().lower()
+                        v = row[1].strip()
+                        if k == 'camera_projection' and v:
+                            raw_proj = v
+                        elif k == 'camera_vfov_deg' and v:
+                            vfov_val = v
+                        elif k == 'camera_resolution_px' and v:
+                            res_val = v
+                proj = telemetry_brtc.normalize_camera_projection(raw_proj)
+                if proj is None and (vfov_val is not None or res_val is not None):
+                    proj = telemetry_brtc.normalize_camera_projection({
+                        'vfov_deg': vfov_val,
+                        'resolution_px': res_val,
+                    })
+                if proj is not None:
+                    return proj
+        except (OSError, UnicodeDecodeError):
+            pass
+    return None
+
+
 def read_session_header(telemetry_dir: str, driver_stem: str) -> tuple[list[str], str | None]:
     """Fast header inspection returning (active_columns, driver_name) for MCP list_sessions."""
     pair = ensure_readable_brtc(telemetry_dir, driver_stem)
@@ -1533,7 +1653,10 @@ def _parse_legacy_csv_laps_fallback(
             active_cols.append(col_name)
         elif col_name in filtered_cols:
             arr_c = filtered_cols[col_name]
-            if bool(np.any(np.isfinite(arr_c) & (np.abs(arr_c) > 1e-6))):
+            if col_name in telemetry_brtc.FINITE_ACTIVE_COLUMNS or ':' in col_name:
+                if bool(np.any(np.isfinite(arr_c))):
+                    active_cols.append(col_name)
+            elif bool(np.any(np.isfinite(arr_c) & (np.abs(arr_c) > 1e-6))):
                 active_cols.append(col_name)
     return laps_out, active_cols, driver_name
 
@@ -1759,6 +1882,13 @@ def export_session_csv(
         writer.writerow(['Track Origin Latitude', meta['track_origin_lat']])
         writer.writerow(['Track Origin Longitude', meta['track_origin_lon']])
         writer.writerow(['Track Origin Heading', meta.get('track_origin_heading', 0.0)])
+    cam_proj = telemetry_brtc.normalize_camera_projection(meta.get('camera_projection'))
+    if cam_proj is not None:
+        if 'vfov_deg' in cam_proj:
+            writer.writerow(['camera_vfov_deg', cam_proj['vfov_deg']])
+        if 'resolution_px' in cam_proj:
+            w_px, h_px = cam_proj['resolution_px']
+            writer.writerow(['camera_resolution_px', f'{w_px}x{h_px}'])
     writer.writerow([])
 
     export_cols = [c for c in col_order if c in cols]
@@ -1787,20 +1917,32 @@ def export_session_csv(
                 row_out.append(f'{val:.8f}')
             elif col_name == 'Speed':
                 row_out.append(f'{val:.5f}')
-            elif col_name in (
-                'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W', 'Toe FL', 'Toe FR'
-            ):
-                row_out.append(f'{val:.6f}')
-            elif col_name in (
-                'GForceLat', 'GForceLon', 'GForceVert',
-                'Yaw Rate', 'Pitch Rate', 'Roll Rate',
-                'Lat Force Front', 'Lat Force Rear', 'Long Force Front', 'Long Force Rear',
-            ):
-                row_out.append(f'{val:.3f}')
-            elif col_name in ('Throttle', 'Brake', 'Steering Angle'):
-                row_out.append(f'{val:.1f}')
             else:
-                row_out.append(f'{val:.2f}')
+                base_col = col_name.split(':', 1)[-1]
+                if base_col in (
+                    'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W',
+                    'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
+                    'Toe FL', 'Toe FR',
+                ):
+                    row_out.append(f'{val:.6f}')
+                elif base_col in (
+                    'Gaze X', 'Gaze Y', 'Gaze Unfiltered X', 'Gaze Unfiltered Y',
+                    'Left Gaze X', 'Left Gaze Y', 'Right Gaze X', 'Right Gaze Y',
+                    'Eye Blink Left', 'Eye Blink Right', 'Eye Squint Left', 'Eye Squint Right',
+                    'Eye Wide Left', 'Eye Wide Right', 'Jaw Open',
+                ):
+                    row_out.append(f'{val:.4f}')
+                elif base_col in (
+                    'GForceLat', 'GForceLon', 'GForceVert',
+                    'Yaw Rate', 'Pitch Rate', 'Roll Rate',
+                    'Lat Force Front', 'Lat Force Rear', 'Long Force Front', 'Long Force Rear',
+                    'Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Left Pupil', 'Right Pupil',
+                ):
+                    row_out.append(f'{val:.3f}')
+                elif base_col in ('Throttle', 'Brake', 'Steering Angle'):
+                    row_out.append(f'{val:.1f}')
+                else:
+                    row_out.append(f'{val:.2f}')
         writer.writerow(row_out)
 
     return buf.getvalue()

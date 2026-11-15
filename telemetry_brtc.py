@@ -27,6 +27,7 @@ Binary layout of a .brtc file:
 from __future__ import annotations
 
 import json
+import math
 import os
 import struct
 import threading
@@ -47,7 +48,98 @@ BRTC_FOOTER_SIZE = BRTC_FOOTER_STRUCT.size  # 16 bytes
 
 DEFAULT_TIME_ENCODE_SCALE = 0.0001
 CORE_ALWAYS_ACTIVE_COLUMNS = frozenset({'Record', 'Time', 'Latitude', 'Longitude', 'Lap'})
-FINITE_ACTIVE_COLUMNS = frozenset({'EEG', 'ECG', 'EMG'})
+SPIKERBIT_ACTIVE_COLUMNS = frozenset({'EEG', 'ECG', 'EMG'})
+RFACTOR_CAMERA_COLUMNS = frozenset({
+    'Cam Pos X', 'Cam Pos Y', 'Cam Pos Z',
+    'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
+})
+TOBII_GAZE_COLUMNS = frozenset({
+    'Gaze X', 'Gaze Y', 'Gaze Unfiltered X', 'Gaze Unfiltered Y',
+    'Left Gaze X', 'Left Gaze Y', 'Right Gaze X', 'Right Gaze Y',
+    'Left Pupil', 'Right Pupil',
+    'Left Eye X', 'Left Eye Y', 'Left Eye Z',
+    'Right Eye X', 'Right Eye Y', 'Right Eye Z',
+})
+TOBII_FACE_COLUMNS = frozenset({
+    'Head Pos X', 'Head Pos Y', 'Head Pos Z',
+    'Head Yaw', 'Head Pitch', 'Head Roll',
+    'Eye Blink Left', 'Eye Blink Right',
+    'Eye Squint Left', 'Eye Squint Right',
+    'Eye Wide Left', 'Eye Wide Right',
+    'Jaw Open',
+})
+FINITE_ACTIVE_COLUMNS = (
+    SPIKERBIT_ACTIVE_COLUMNS
+    | RFACTOR_CAMERA_COLUMNS
+    | TOBII_GAZE_COLUMNS
+    | TOBII_FACE_COLUMNS
+)
+
+
+def parse_resolution_px(value: Any) -> list[int] | None:
+    """Parse resolution specification ([W, H] or 'WxH') into [width, height] positive ints."""
+    w_raw: Any = None
+    h_raw: Any = None
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        w_raw, h_raw = value[0], value[1]
+    elif isinstance(value, str):
+        s = value.strip().lower()
+        if 'x' in s:
+            parts = s.split('x', 1)
+        elif ',' in s:
+            parts = s.split(',', 1)
+        else:
+            return None
+        w_raw, h_raw = parts[0].strip(), parts[1].strip()
+    else:
+        return None
+
+    if isinstance(w_raw, bool) or isinstance(h_raw, bool):
+        return None
+    try:
+        wf = float(w_raw)
+        hf = float(h_raw)
+    except (ValueError, TypeError):
+        return None
+    if not (math.isfinite(wf) and math.isfinite(hf) and wf.is_integer() and hf.is_integer()):
+        return None
+    wi, hi = int(wf), int(hf)
+    if wi <= 0 or hi <= 0:
+        return None
+    return [wi, hi]
+
+
+def normalize_camera_projection(value: Any) -> dict[str, Any] | None:
+    """Normalize camera_projection metadata to {'vfov_deg': float, 'resolution_px': [w, h]}."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or not s.startswith('{'):
+            return None
+        try:
+            value = json.loads(s)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(value, dict):
+        return None
+
+    out: dict[str, Any] = {}
+    vfov_raw = value.get('vfov_deg')
+    if vfov_raw is not None and not isinstance(vfov_raw, bool):
+        try:
+            vfov = float(vfov_raw)
+            if math.isfinite(vfov) and 0.0 < vfov < 180.0:
+                out['vfov_deg'] = vfov
+        except (ValueError, TypeError):
+            pass
+
+    res = parse_resolution_px(value.get('resolution_px'))
+    if res is not None:
+        out['resolution_px'] = res
+
+    return out or None
+
 
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}

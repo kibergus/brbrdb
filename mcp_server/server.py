@@ -76,16 +76,22 @@ def list_sessions(
         if driver_name and not any(d.strip().lower() == driver_name.strip().lower() for d in drivers):
             continue
 
-        results.append({
-            "session_id": s.session_id,
-            "date": s.date,
-            "track": s.track_name,
-            "league": s.league,
-            "class_name": s.class_name[0] if s.class_name else "",
-            "session_type": s.short_name or s.session_name,
-            "driver_names": drivers,
-            "telemetry_channels": telemetry_channels
-        })
+        cam_proj = session_tools.resolve_session_camera_projection(
+            s, tel_dir, driver_filter=driver_name
+        )
+        entry: dict[str, Any] = {
+            'session_id': s.session_id,
+            'date': s.date,
+            'track': s.track_name,
+            'league': s.league,
+            'class_name': s.class_name[0] if s.class_name else '',
+            'session_type': s.short_name or s.session_name,
+            'driver_names': drivers,
+            'telemetry_channels': telemetry_channels,
+        }
+        if cam_proj is not None:
+            entry['camera_projection'] = cam_proj
+        results.append(entry)
 
     return json.dumps(results, indent=2)
 
@@ -199,11 +205,12 @@ def get_telemetry_data(
     - laps: Optional list of lap numbers to filter rows (e.g. [2, 3]). Omit for all rows in the session.
     - start_m: Optional minimum Lap Distance (metres) filter.
     - end_m: Optional maximum Lap Distance (metres) filter.
-    - raw_aux_stream: Optional auxiliary stream name (e.g. "spikerbit") to read native high-frequency
-      (~500 Hz) samples directly from <stem>.aux.<stream>.brtc with Lap and Lap Distance interpolated
-      from the primary timeline.
+    - raw_aux_stream: Optional auxiliary stream name (e.g. "spikerbit", "tobii_gaze", "tobii_face")
+      to read native high-frequency samples directly from <stem>.aux.<stream>.brtc with Lap and
+      Lap Distance interpolated from the primary timeline.
 
-    Returns dictionary containing session metadata, sample_rate_hz, columns, and column-oriented data arrays.
+    Returns dictionary containing session metadata (including camera_projection when available),
+    sample_rate_hz, columns, and column-oriented data arrays.
     """
     return session_tools.get_telemetry_data_impl(
         session_id=session_id,

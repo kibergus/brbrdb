@@ -3106,3 +3106,115 @@ def test_stream_upload_multi_driver_session(tmp_path: Path) -> None:
     drivers_in_summary = set(df_summary['Name'])
     assert drivers_in_summary == {'Driver A', 'Driver B'}
     assert set(df_summary['Pos']) == {1, 2}
+
+
+def test_camera_projection_json_and_csv_parsing_and_files_upload(tmp_path: Any) -> None:
+    """Verify camera_projection / legacy CSV header normalization and /api/upload/files persistence."""
+    meta_json = upload_handlers.parse_json_metadata({
+        'Track name': 'Buckmore Park',
+        'Date': '2026-11-15',
+        'Time': '12:30:00',
+        'Driver name': 'Driver A',
+        'League': 'rfactor2',
+        'Class': 'Senior Rotax',
+        'Session': 'Practice',
+        'camera_projection': {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]},
+    })
+    assert meta_json.camera_projection == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+    meta_csv = upload_handlers.parse_csv_metadata_rows([
+        ['Track name', 'Buckmore Park'],
+        ['Date', '2026-11-15'],
+        ['Time', '12:30:00'],
+        ['Driver name', 'Driver A'],
+        ['League', 'rfactor2'],
+        ['Class', 'Senior Rotax'],
+        ['Session', 'Practice'],
+        ['camera_vfov_deg', '50'],
+        ['camera_resolution_px', '1920x1080'],
+    ])
+    assert meta_csv.camera_projection == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+    # Also verify /api/upload/files persists and retains camera_projection across overwrites
+    client = app.app.test_client()
+    mock_keys = {
+        'test_key': {
+            'upload_sessions': {
+                'drivers': ['Driver A'],
+                'leagues': ['*'],
+            }
+        }
+    }
+
+    class DummyCursor:
+        def execute(self, query: str, params: Any = None) -> None:
+            pass
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return []
+
+        def fetchone(self) -> None:
+            return None
+
+        def __enter__(self) -> 'DummyCursor':
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            pass
+
+    class DummyConn:
+        def cursor(self) -> DummyCursor:
+            return DummyCursor()
+
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+    results_csv = 'Pos,Positions Gained,No,Name,Laps,Time\n1,0,12,Driver A,5,5:00.000\n'
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch.object(upload_handlers.db.__class__, 'conn', new_callable=PropertyMock, return_value=DummyConn()),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+        patch('upload_handlers.populate_db.populate_single_session', return_value='2026_11_15_rowrah_14_00_practice'),
+        patch('upload_handlers.invalidate_plot_cache'),
+    ):
+        meta_payload = {
+            'league': 'kartsim',
+            'class_name': 'cadet',
+            'track_name': 'Rowrah',
+            'session_name': 'Practice',
+            'session_start_datetime': '2026-11-15 14:00:00',
+            'camera_projection': {'vfov_deg': 55.0, 'resolution_px': [2560, 1440]},
+        }
+        resp1 = client.post(
+            '/api/upload/files',
+            data={
+                'metadata': (io.BytesIO(json.dumps(meta_payload).encode('utf-8')), 'metadata.json'),
+                'results': (io.BytesIO(results_csv.encode('utf-8')), 'results.csv'),
+            },
+            content_type='multipart/form-data',
+            headers={'X-API-Key': 'test_key'},
+        )
+        assert resp1.status_code == 200
+
+        meta_path = tmp_path / 'kartsim' / 'cadet' / '2026_11_15_rowrah' / '14_00_practice_metadata.json'
+        saved1 = json.loads(meta_path.read_text(encoding='utf-8'))
+        assert saved1['camera_projection'] == {'vfov_deg': 55.0, 'resolution_px': [2560, 1440]}
+
+        # Overwrite omitting camera_projection -> retains prior camera_projection
+        meta_payload2 = {k: v for k, v in meta_payload.items() if k != 'camera_projection'}
+        resp2 = client.post(
+            '/api/upload/files',
+            data={
+                'metadata': (io.BytesIO(json.dumps(meta_payload2).encode('utf-8')), 'metadata.json'),
+                'results': (io.BytesIO(results_csv.encode('utf-8')), 'results.csv'),
+            },
+            content_type='multipart/form-data',
+            headers={'X-API-Key': 'test_key'},
+        )
+        assert resp2.status_code == 200
+        saved2 = json.loads(meta_path.read_text(encoding='utf-8'))
+        assert saved2['camera_projection'] == {'vfov_deg': 55.0, 'resolution_px': [2560, 1440]}

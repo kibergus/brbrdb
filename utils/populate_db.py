@@ -17,6 +17,7 @@
 import os
 import sys
 import json
+import math
 import re
 import glob
 import argparse
@@ -43,6 +44,55 @@ def _to_list(x: Any) -> list[str]:
     if isinstance(x, str):
         return [x]
     return list(x)
+
+
+def _normalize_camera_projection(value: Any) -> dict[str, Any] | None:
+    """Normalize camera_projection metadata to {'vfov_deg': float, 'resolution_px': [w, h]}."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or not s.startswith('{'):
+            return None
+        try:
+            value = json.loads(s)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(value, dict):
+        return None
+
+    out: dict[str, Any] = {}
+    vfov_raw = value.get('vfov_deg')
+    if vfov_raw is not None and not isinstance(vfov_raw, bool):
+        try:
+            vfov = float(vfov_raw)
+            if math.isfinite(vfov) and 0.0 < vfov < 180.0:
+                out['vfov_deg'] = vfov
+        except (ValueError, TypeError):
+            pass
+
+    res_raw = value.get('resolution_px')
+    w_raw: Any = None
+    h_raw: Any = None
+    if isinstance(res_raw, (list, tuple)) and len(res_raw) == 2:
+        w_raw, h_raw = res_raw[0], res_raw[1]
+    elif isinstance(res_raw, str):
+        s_res = res_raw.strip().lower()
+        sep = 'x' if 'x' in s_res else (',' if ',' in s_res else None)
+        if sep is not None:
+            parts = s_res.split(sep, 1)
+            w_raw, h_raw = parts[0].strip(), parts[1].strip()
+    if w_raw is not None and h_raw is not None and not isinstance(w_raw, bool) and not isinstance(h_raw, bool):
+        try:
+            wf, hf = float(w_raw), float(h_raw)
+            if math.isfinite(wf) and math.isfinite(hf) and wf.is_integer() and hf.is_integer():
+                wi, hi = int(wf), int(hf)
+                if wi > 0 and hi > 0:
+                    out['resolution_px'] = [wi, hi]
+        except (ValueError, TypeError):
+            pass
+
+    return out or None
 
 
 def _read_cleaned_csv(csv_path: str) -> pd.DataFrame:
@@ -186,7 +236,8 @@ def create_schema(conn: Any, drop_first: bool = False) -> None:
                 alphatiming_url TEXT,
                 track_conditions TEXT,
                 temperature REAL,
-                weather TEXT
+                weather TEXT,
+                camera_projection JSONB
             );
         ''')
 
@@ -248,6 +299,7 @@ def create_schema(conn: Any, drop_first: bool = False) -> None:
         cur.execute('ALTER TABLE photos ADD COLUMN IF NOT EXISTS session_id TEXT;')
         cur.execute('ALTER TABLE session_results ADD COLUMN IF NOT EXISTS kart_number TEXT;')
         cur.execute('ALTER TABLE session_results ADD COLUMN IF NOT EXISTS deleted_lap_times REAL[];')
+        cur.execute('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS camera_projection JSONB;')
 
         cur.execute('''
             CREATE TABLE IF NOT EXISTS photo_drivers (
@@ -350,6 +402,12 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
     track_conditions = meta.get('track_conditions', '')
     temperature = parse_temperature(meta.get('temperature'))
     weather = meta.get('weather', '')
+    cam_proj = _normalize_camera_projection(meta.get('camera_projection'))
+    if cam_proj is None and ('camera_vfov_deg' in meta or 'camera_resolution_px' in meta):
+        cam_proj = _normalize_camera_projection({
+            'vfov_deg': meta.get('camera_vfov_deg'),
+            'resolution_px': meta.get('camera_resolution_px'),
+        })
 
     # Standardize date
     has_seconds = False
@@ -368,11 +426,16 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
     # Start database transaction for this session
     with conn.cursor() as cur:
         # Check existing session_start_datetime in DB before deleting to preserve seconds
-        cur.execute('SELECT session_start_datetime FROM sessions WHERE session_id = %s', (db_session_id,))
+        cur.execute(
+            'SELECT session_start_datetime, camera_projection FROM sessions WHERE session_id = %s',
+            (db_session_id,),
+        )
         row = cur.fetchone()
         if row and row[0]:
             existing_db_dt = row[0]
             dt = session_time.resolve_start_datetime_overwrite(existing_db_dt, dt, has_seconds)
+        if cam_proj is None and row and len(row) > 1 and row[1] is not None:
+            cam_proj = _normalize_camera_projection(row[1])
 
         # Delete any existing session/results/penalties to allow overwriting
         cur.execute('DELETE FROM sessions WHERE session_id = %s', (db_session_id,))
@@ -387,12 +450,14 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
             '''
             INSERT INTO sessions (
                 session_id, meeting_id, class_name, session_name, short_name,
-                session_start_datetime, alphatiming_url, track_conditions, temperature, weather
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                session_start_datetime, alphatiming_url, track_conditions, temperature, weather,
+                camera_projection
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ''',
             (
                 db_session_id, meeting_id, class_name_list, session_name, short_name,
-                dt, alphatiming_url, track_conditions, temperature, weather
+                dt, alphatiming_url, track_conditions, temperature, weather,
+                json.dumps(cam_proj) if cam_proj is not None else None
             )
         )
 

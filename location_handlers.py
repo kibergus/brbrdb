@@ -16,6 +16,7 @@
 import os
 import re
 import csv
+import math
 import logging
 from collections import Counter
 from urllib.parse import unquote, quote, parse_qs
@@ -32,6 +33,7 @@ import auth
 import report_parser
 import upload_handlers
 import _telemetry_native
+import telemetry_brtc
 import telemetry_store
 
 
@@ -153,7 +155,13 @@ def parse_telemetry_csv(csv_path: str, track_data: dict | None = None) -> tuple[
                         val_clean = row[c_i].strip()
                         if val_clean and val_clean.lower() not in ('nan', 'none', 'null'):
                             try:
-                                if float(val_clean) != 0.0:
+                                f_val = float(val_clean)
+                                col_h = header[c_i]
+                                is_finite_active = (
+                                    col_h in telemetry_brtc.FINITE_ACTIVE_COLUMNS
+                                    or ':' in col_h
+                                )
+                                if (is_finite_active and math.isfinite(f_val)) or f_val != 0.0:
                                     has_data[c_i] = True
                             except ValueError:
                                 has_data[c_i] = True
@@ -1380,14 +1388,23 @@ def get_track_points() -> Response | tuple[Response, int]:
 
             s_name = matching_s.session_name if matching_s else _get_display_name(target_csv)
             display_name = f"{s_date} {s_class} - {s_name}"
-            all_session_data.append({
+            cam_proj = (
+                telemetry_store.extract_camera_projection(telemetry_dir, target_stem)
+                or telemetry_store.normalize_camera_projection(
+                    getattr(matching_s, 'camera_projection', None)
+                )
+            )
+            entry_out: dict[str, Any] = {
                 'session_id': unique_sid,
                 'session_name': display_name,
                 'driver_name': driver_name,
                 'columns': columns,
                 'laps': laps,
                 'csv_file': target_csv
-            })
+            }
+            if cam_proj is not None:
+                entry_out['camera_projection'] = cam_proj
+            all_session_data.append(entry_out)
 
         return jsonify(all_session_data)
 
@@ -1441,6 +1458,7 @@ def get_track_points() -> Response | tuple[Response, int]:
     lap_length = track_data.get('lap_length')
 
     valid_sids = {s.session_id for s in sessions}
+    sessions_by_sid = {s.session_id: s for s in sessions}
     parsed_items: list[dict[str, Any]] = []
 
     for stem in driver_stems:
@@ -1498,13 +1516,21 @@ def get_track_points() -> Response | tuple[Response, int]:
             for lap in laps:
                 lap.pop('dists', None)
                 lap.pop('times', None)
+            matched_s = sessions_by_sid.get(matching_sid) if matching_sid else None
+            cam_proj = (
+                telemetry_store.extract_camera_projection(telemetry_dir, stem)
+                or telemetry_store.normalize_camera_projection(
+                    getattr(matched_s, 'camera_projection', None)
+                )
+            )
             parsed_items.append({
                 'matching_sid': matching_sid,
                 'csv_file': csv_file,
                 'display_name': display_name,
                 'columns': columns,
                 'laps': laps,
-                'driver_name': driver_name
+                'driver_name': driver_name,
+                'camera_projection': cam_proj,
             })
 
     sid_counts: Counter[str] = Counter()
@@ -1550,14 +1576,17 @@ def get_track_points() -> Response | tuple[Response, int]:
         else:
             final_session_name = display_name
 
-        all_session_data.append({
+        entry_item: dict[str, Any] = {
             'session_id': final_session_id,
             'session_name': final_session_name,
             'driver_name': driver_name,
             'columns': item['columns'],
             'laps': item['laps'],
             'csv_file': csv_file_str
-        })
+        }
+        if item.get('camera_projection') is not None:
+            entry_item['camera_projection'] = item['camera_projection']
+        all_session_data.append(entry_item)
 
     return jsonify(all_session_data)
 

@@ -824,3 +824,466 @@ def test_spikerbit_mid_session_segment_without_session_id_attaches_to_primary(tm
     cols, _, _ = telemetry_store.read_driver_columns(str(tel_dir), stem, requested_channels=['Time', 'ECG'])
     # At t = 195.01s (bin [195.005, 195.015)), k = 3,4,5,6,7 -> [403, 404, 405, 406, 407] -> mean = 405.0!
     assert cols['ECG'][1] == pytest.approx(405.0, abs=0.01)
+
+
+def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) -> None:
+    """Verify 68-channel rFactor 2 camera pose, NaN->baseline recovery, 61-ch compat, and camera_projection APIs."""
+    client = flask_app.app.test_client()
+    mock_keys = {
+        'rf_key': {
+            'upload_sessions': {'leagues': ['rfactor2'], 'drivers': ['Driver A']},
+            'see_leagues': ['*'],
+            'see_telemetry': True,
+        }
+    }
+    base_meta_68 = {
+        'Track name': 'Buckmore Park',
+        'Date': '2026-11-15',
+        'Time': '12:30:00',
+        'Driver name': 'Driver A',
+        'League': 'rfactor2',
+        'Class': '25_ksp_senior_max',
+        'Session': 'Practice',
+        'kart_number': '12',
+        'camera_projection': {
+            'vfov_deg': 50.0,
+            'resolution_px': [1920, 1080],
+        },
+    }
+    std_channels = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'Latitude', 'scale': 1e-7},
+        {'name': 'Longitude', 'scale': 1e-7},
+        {'name': 'Speed', 'scale': 0.01},
+        {'name': 'Lap', 'scale': 1.0},
+        {'name': 'Lap Distance', 'scale': 0.01},
+    ]
+    cam_channels = [
+        {'name': 'Cam Pos X', 'scale': 0.001},
+        {'name': 'Cam Pos Y', 'scale': 0.001},
+        {'name': 'Cam Pos Z', 'scale': 0.001},
+        {'name': 'Cam Quat X', 'scale': 0.0001},
+        {'name': 'Cam Quat Y', 'scale': 0.0001},
+        {'name': 'Cam Quat Z', 'scale': 0.0001},
+        {'name': 'Cam Quat W', 'scale': 0.0001},
+    ]
+    rows_68 = [
+        [0.00, 51.31000, 0.50000, 30.0, 1.0, 0.0, 10.000, 1.500, -5.000, 0.0, 0.0, 0.0, 1.0],
+        # mCameraType > 2 -> all 7 camera channels emit NaN (-32768 sentinel in 0x04 delta)
+        [0.01, 51.31001, 0.50001, 31.0, 1.0, 2.0, math.nan, math.nan, math.nan, math.nan, math.nan, math.nan, math.nan],
+        # Switch back to driving camera -> automatic 0x03 Baseline keyframe, Cam Quat X/Y/Z all 0.0!
+        [0.02, 51.31002, 0.50002, 32.0, 1.0, 4.0, 1.234, 0.567, -8.901, 0.0, 0.0, 0.0, 1.0],
+        [0.03, 51.31003, 0.50003, 33.0, 1.0, 6.0, 1.334, 0.577, -8.801, 0.0, 0.0, 0.0, 1.0],
+    ]
+
+    # Backward-compatible primary stream without camera channels or camera_projection
+    base_meta_61 = {
+        'Track name': 'Buckmore Park',
+        'Date': '2026-11-15',
+        'Time': '13:00:00',
+        'Driver name': 'Driver A',
+        'League': 'rfactor2',
+        'Class': '25_ksp_senior_max',
+        'Session': 'Qualifying',
+    }
+    rows_61 = [
+        [0.00, 51.31000, 0.50000, 30.0, 1.0, 0.0],
+        [0.01, 51.31001, 0.50001, 31.0, 1.0, 2.0],
+    ]
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch('upload_handlers.db.get_track', return_value={}),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+        patch('upload_handlers.populate_db.populate_single_session', return_value='2026_11_15_buckmore_12_30'),
+    ):
+        r68 = client.post(
+            '/api/upload/stream',
+            data=brotli.compress(_pack_brt1_stream(base_meta_68, std_channels + cam_channels, rows_68), quality=4),
+            headers={'X-API-Key': 'rf_key', 'Content-Encoding': 'br'},
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert r68.status_code == 200
+
+        r61 = client.post(
+            '/api/upload/stream',
+            data=brotli.compress(_pack_brt1_stream(base_meta_61, std_channels, rows_61), quality=4),
+            headers={'X-API-Key': 'rf_key', 'Content-Encoding': 'br'},
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert r61.status_code == 200
+
+    meeting_dir = tmp_path / 'rfactor2' / 'rotax_senior_max' / '2026_11_15_buckmore_park'
+    tel_dir = meeting_dir / 'telemetry'
+    stem_68 = '12_30_practice_driver_a'
+    stem_61 = '13_00_qualifying_driver_a'
+
+    meta_68_disk = json.loads((meeting_dir / '12_30_practice_metadata.json').read_text(encoding='utf-8'))
+    assert meta_68_disk['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+    # Compact to .primary.brtc + .derived.brtc and inspect both uncompacted/compacted flows
+    with patch('telemetry_store.db.get_track', return_value={}):
+        assert telemetry_store.compact_driver_session(str(tel_dir), stem_68) is True
+        assert telemetry_store.compact_driver_session(str(tel_dir), stem_61) is True
+
+    prim_man = telemetry_brtc.read_brtc_manifest(str(tel_dir / f'{stem_68}.primary.brtc'))
+    assert prim_man['metadata']['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+    for cam_col in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'):
+        assert prim_man['columns'][cam_col]['has_data'] is True
+
+    prim_cols = telemetry_brtc.read_brtc_columns(str(tel_dir / f'{stem_68}.primary.brtc'), manifest=prim_man)
+    assert np.isnan(prim_cols['Cam Pos X'][1])
+    assert np.isnan(prim_cols['Cam Quat W'][1])
+    assert prim_cols['Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
+    assert prim_cols['Cam Quat X'][2] == pytest.approx(0.0, abs=1e-4)
+    assert prim_cols['Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
+
+    mock_s68 = MagicMock()
+    mock_s68.session_id = '12_30_practice'
+    mock_s68.session_name = '12:30 Practice'
+    mock_s68.short_name = 'Practice'
+    mock_s68.date = '2026-11-15'
+    mock_s68.track_name = 'Buckmore Park'
+    mock_s68.league = 'rfactor2'
+    mock_s68.class_name = ['rotax_senior_max']
+    mock_s68.meeting_dir = str(meeting_dir)
+    mock_s68.meeting_folder = '2026_11_15_buckmore_park'
+    mock_s68.camera_projection = {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+    mock_s61 = MagicMock()
+    mock_s61.session_id = '13_00_qualifying'
+    mock_s61.session_name = '13:00 Qualifying'
+    mock_s61.short_name = 'Qualifying'
+    mock_s61.date = '2026-11-15'
+    mock_s61.track_name = 'Buckmore Park'
+    mock_s61.league = 'rfactor2'
+    mock_s61.class_name = ['rotax_senior_max']
+    mock_s61.meeting_dir = str(meeting_dir)
+    mock_s61.meeting_folder = '2026_11_15_buckmore_park'
+    mock_s61.camera_projection = None
+
+    with (
+        patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}),
+        patch('location_handlers.auth.can_see_telemetry', return_value=True),
+        patch('location_handlers.db.find_sessions', return_value=[mock_s68, mock_s61]),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=[]),
+    ):
+        resp_api = client.get(
+            '/api/telemetry?league=rfactor2&class_name=rotax_senior_max&date=2026-11-15&track=Buckmore+Park'
+        )
+        assert resp_api.status_code == 200
+        api_items = resp_api.get_json()
+        by_sid = {item['session_id']: item for item in api_items}
+        assert by_sid['12_30_practice']['camera_projection'] == {
+            'vfov_deg': 50.0,
+            'resolution_px': [1920, 1080],
+        }
+        for c_name in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'):
+            assert c_name in by_sid['12_30_practice']['columns']
+        assert 'camera_projection' not in by_sid['13_00_qualifying']
+
+        resp_csv = client.get(
+            '/api/telemetry/export_csv?league=rfactor2&class_name=rotax_senior_max'
+            '&date=2026-11-15&track=Buckmore+Park&session_id=12_30_practice'
+        )
+        assert resp_csv.status_code == 200
+        csv_text = resp_csv.get_data(as_text=True)
+        assert 'camera_vfov_deg,50.0' in csv_text
+        assert 'camera_resolution_px,1920x1080' in csv_text
+        csv_lines = [line for line in csv_text.splitlines() if line.strip()]
+        header_cols = csv_lines[-5].split(',')
+        idx_cpx = header_cols.index('Cam Pos X')
+        idx_cqw = header_cols.index('Cam Quat W')
+        row1_cells = csv_lines[-3].split(',')
+        row2_cells = csv_lines[-2].split(',')
+        assert row1_cells[idx_cpx] == ''
+        assert row1_cells[idx_cqw] == ''
+        assert row2_cells[idx_cpx] == '1.234'
+        assert row2_cells[idx_cqw] == '1.000000'
+
+    # Verify MCP list_sessions + get_telemetry_data expose camera_projection & NaN-preserving camera pose
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('race_db.RaceDB.find_sessions', return_value=[mock_s68]),
+        patch('race_db.RaceDB.get_session_drivers', return_value=['Driver A']),
+        patch('race_db.RaceDB.get_track', return_value={'lap_length': 1200.0, 'sector_end': [], 'turns': []}),
+        patch('race_db.RaceDB.load', return_value=pd.DataFrame()),
+    ):
+        listed = json.loads(mcp_server.list_sessions(track='Buckmore Park', date='2026-11-15'))
+        assert len(listed) == 1
+        assert listed[0]['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+        resp_mcp = client.post(
+            '/api/mcp',
+            headers={'X-API-Key': 'rf_key'},
+            json={
+                'jsonrpc': '2.0',
+                'id': 101,
+                'method': 'tools/call',
+                'params': {
+                    'name': 'get_telemetry_data',
+                    'arguments': {
+                        'session_id': '12_30_practice',
+                        'track': 'Buckmore Park',
+                        'date': '2026-11-15',
+                        'channels': ['Cam Pos X', 'Cam Quat X', 'Cam Quat W'],
+                    },
+                },
+            },
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp_mcp.status_code == 200
+        mcp_payload = json.loads(resp_mcp.get_json()['result']['content'][0]['text'])
+        assert mcp_payload['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+        assert mcp_payload['data']['Cam Pos X'][1] is None
+        assert mcp_payload['data']['Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
+        assert mcp_payload['data']['Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_tobii_gaze_and_face_streams_retention_rollover_and_alignment(tmp_path: Path) -> None:
+    """Verify tobii_gaze (16 ch) and tobii_face (13 ch) rollover append, zero retention, scale, and NaN/gap rules."""
+    client = flask_app.app.test_client()
+    mock_keys = {
+        'tobii_key': {
+            'upload_sessions': {'leagues': ['rfactor2'], 'drivers': ['Driver A']},
+            'see_leagues': ['*'],
+            'see_telemetry': True,
+        }
+    }
+    prim_meta = {
+        'Track name': 'Buckmore Park',
+        'Date': '2026-11-15',
+        'Time': '15:00:00',
+        'Driver name': 'Driver A',
+        'League': 'rfactor2',
+        'Class': '25_ksp_senior_max',
+        'Session': 'Practice',
+        'Session ID': 'tobii_sess_1',
+    }
+    gaze_meta = dict(prim_meta, stream='tobii_gaze')
+    face_meta = dict(prim_meta, stream='tobii_face')
+
+    prim_channels = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'Latitude', 'scale': 1e-7},
+        {'name': 'Longitude', 'scale': 1e-7},
+        {'name': 'Speed', 'scale': 0.01},
+        {'name': 'Lap', 'scale': 1.0},
+        {'name': 'Lap Distance', 'scale': 0.01},
+    ]
+    # 100 Hz primary from t=0.00..0.49s (50 samples)
+    prim_rows = [
+        [round(i * 0.01, 3), 51.3100 + i * 1e-5, 0.5000 + i * 1e-5, 30.0 + i * 0.1, 1.0, float(i * 0.5)]
+        for i in range(50)
+    ]
+
+    gaze_channels = [
+        {'name': 'Time', 'scale': 0.0001},
+        {'name': 'Gaze X', 'scale': 0.0001},
+        {'name': 'Gaze Y', 'scale': 0.0001},
+        {'name': 'Gaze Unfiltered X', 'scale': 0.0001},
+        {'name': 'Gaze Unfiltered Y', 'scale': 0.0001},
+        {'name': 'Left Gaze X', 'scale': 0.0001},
+        {'name': 'Left Gaze Y', 'scale': 0.0001},
+        {'name': 'Right Gaze X', 'scale': 0.0001},
+        {'name': 'Right Gaze Y', 'scale': 0.0001},
+        {'name': 'Left Pupil', 'scale': 0.001},
+        {'name': 'Right Pupil', 'scale': 0.001},
+        {'name': 'Left Eye X', 'scale': 0.1},
+        {'name': 'Left Eye Y', 'scale': 0.1},
+        {'name': 'Left Eye Z', 'scale': 0.1},
+        {'name': 'Right Eye X', 'scale': 0.1},
+        {'name': 'Right Eye Y', 'scale': 0.1},
+        {'name': 'Right Eye Z', 'scale': 0.1},
+    ]
+
+    def _gaze_row(t_s: float, gx: float, gy: float) -> list[float]:
+        if math.isnan(gx):
+            return [t_s] + [math.nan] * 16
+        return [
+            t_s, gx, gy, gx + 0.01, gy + 0.01, gx, gy, gx, gy,
+            3.250, 3.300, -32.0, 10.0, 620.0, 32.0, 10.0, 620.0,
+        ]
+
+    # Seg 1: 0.00, 0.01 (0,0 top-left), 0.02 (-0.15, 1.12 unclamped!), 0.03 (NaN blink), 0.05 (0.5,0.5)
+    # Gap > 0.25s from t=0.05 to t=0.35 in Seg 2!
+    gaze_seg1 = [
+        _gaze_row(0.000, 0.2000, 0.4000),
+        _gaze_row(0.010, 0.0000, 0.0000),
+        _gaze_row(0.020, -0.1500, 1.1200),
+        _gaze_row(0.030, math.nan, math.nan),
+        _gaze_row(0.050, 0.5000, 0.5000),
+    ]
+    gaze_seg2 = [
+        _gaze_row(0.350, 0.7000, 0.8000),
+        _gaze_row(0.370, 0.7200, 0.8200),
+        _gaze_row(0.390, 0.7400, 0.8400),
+    ]
+
+    face_channels = [
+        {'name': 'Time', 'scale': 0.0001},
+        {'name': 'Head Pos X', 'scale': 0.01},
+        {'name': 'Head Pos Y', 'scale': 0.01},
+        {'name': 'Head Pos Z', 'scale': 0.01},
+        {'name': 'Head Yaw', 'scale': 0.01},
+        {'name': 'Head Pitch', 'scale': 0.01},
+        {'name': 'Head Roll', 'scale': 0.01},
+        {'name': 'Eye Blink Left', 'scale': 0.0001},
+        {'name': 'Eye Blink Right', 'scale': 0.0001},
+        {'name': 'Eye Squint Left', 'scale': 0.0001},
+        {'name': 'Eye Squint Right', 'scale': 0.0001},
+        {'name': 'Eye Wide Left', 'scale': 0.0001},
+        {'name': 'Eye Wide Right', 'scale': 0.0001},
+        {'name': 'Jaw Open', 'scale': 0.0001},
+    ]
+
+    def _face_row(t_s: float, yaw: float | None, blink: float = 0.0) -> list[float]:
+        if yaw is None:
+            return [t_s] + [math.nan] * 13
+        # Keep Jaw Open strictly 0.0 across every sample to test zero-active retention!
+        return [t_s, 1.0, -2.0, -60.0, yaw, 3.0, -1.5, blink, blink, 0.05, 0.05, 0.10, 0.10, 0.0]
+
+    # Seg 1: 0.00, 0.03 (valid), 0.06 (NaN missing face), 0.09 (NaN), 0.12 (valid)
+    # Gap > 0.25s from 0.12 to 0.42 in Seg 2!
+    face_seg1 = [
+        _face_row(0.000, 0.0, 0.05),
+        _face_row(0.030, 6.0, 0.15),
+        _face_row(0.060, None),
+        _face_row(0.090, None),
+        _face_row(0.120, 12.0, 0.25),
+    ]
+    face_seg2 = [
+        _face_row(0.420, -5.0, 0.30),
+        _face_row(0.450, -8.0, 0.40),
+        _face_row(0.480, -11.0, 0.50),
+    ]
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch('upload_handlers.db.get_track', return_value={}),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+        patch('upload_handlers.populate_db.populate_single_session', return_value='tobii_sess_1'),
+    ):
+        assert client.post(
+            '/api/upload/stream',
+            data=brotli.compress(_pack_brt1_stream(prim_meta, prim_channels, prim_rows), quality=4),
+            headers={'X-API-Key': 'tobii_key', 'Content-Encoding': 'br'},
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        ).status_code == 200
+
+        for s_meta, s_ch, s_rows in [
+            (gaze_meta, gaze_channels, gaze_seg1),
+            (gaze_meta, gaze_channels, gaze_seg2),
+            (face_meta, face_channels, face_seg1),
+            (face_meta, face_channels, face_seg2),
+        ]:
+            assert client.post(
+                '/api/upload/stream',
+                data=brotli.compress(_pack_brt1_stream(s_meta, s_ch, s_rows), quality=4),
+                headers={'X-API-Key': 'tobii_key', 'Content-Encoding': 'br'},
+                environ_base={'REMOTE_ADDR': '192.168.1.100'},
+            ).status_code == 200
+
+    meeting_dir = tmp_path / 'rfactor2' / 'rotax_senior_max' / '2026_11_15_buckmore_park'
+    tel_dir = meeting_dir / 'telemetry'
+    stem = 'tobii_sess_1_driver_a'
+
+    with patch('telemetry_store.db.get_track', return_value={}):
+        assert telemetry_store.compact_driver_session(str(tel_dir), stem) is True
+
+        gaze_aux = tel_dir / f'{stem}.aux.tobii_gaze.brtc'
+        face_aux = tel_dir / f'{stem}.aux.tobii_face.brtc'
+        deriv_p = tel_dir / f'{stem}.derived.brtc'
+        assert gaze_aux.exists()
+        assert face_aux.exists()
+
+        # Verify 60s segment append, unclamped gaze retention, and all-zero Jaw Open kept active
+        gaze_man = telemetry_brtc.read_brtc_manifest(str(gaze_aux))
+        face_man = telemetry_brtc.read_brtc_manifest(str(face_aux))
+        assert gaze_man['row_count'] == len(gaze_seg1) + len(gaze_seg2)
+        assert face_man['row_count'] == len(face_seg1) + len(face_seg2)
+        assert face_man['columns']['Jaw Open']['has_data'] is True
+
+        gaze_raw = telemetry_brtc.read_brtc_columns(str(gaze_aux), manifest=gaze_man)
+        assert gaze_raw['Gaze X'][1] == pytest.approx(0.0, abs=1e-4)
+        assert gaze_raw['Gaze X'][2] == pytest.approx(-0.15, abs=1e-4)
+        assert gaze_raw['Gaze Y'][2] == pytest.approx(1.12, abs=1e-4)
+        assert np.isnan(gaze_raw['Gaze X'][3])
+
+        # Verify derived precision preserved (0.0001 not 0.001) and NaN / >0.25s gaps never bridged
+        deriv_man = telemetry_brtc.read_brtc_manifest(str(deriv_p))
+        assert deriv_man['calculators']['aux_stream_align']['version'] == 3
+        assert deriv_man['columns']['Gaze X']['preferred_scale'] == pytest.approx(0.0001)
+        assert deriv_man['columns']['Jaw Open']['has_data'] is True
+
+        active_cols, _ = telemetry_store.read_session_header(str(tel_dir), stem)
+        for c_spec in gaze_channels[1:] + face_channels[1:]:
+            assert c_spec['name'] in active_cols
+
+        deriv_cols = telemetry_brtc.read_brtc_columns(str(deriv_p), manifest=deriv_man)
+        # Gaze X: t=0.02s=-0.1500; t=0.03s=NaN blink; t=0.04s adjacent NaN->NaN
+        assert deriv_cols['Gaze X'][2] == pytest.approx(-0.15, abs=1e-4)
+        assert np.isnan(deriv_cols['Gaze X'][3])
+        assert np.isnan(deriv_cols['Gaze X'][4])
+        # Gaze X: t=0.20s inside >0.25s gap -> NaN; t=0.36s -> 0.7100
+        assert np.isnan(deriv_cols['Gaze X'][20])
+        assert deriv_cols['Gaze X'][36] == pytest.approx(0.71, abs=1e-3)
+        # Head Yaw: t=0.01s -> 2.0; t=0.07s in NaN face window -> NaN
+        assert deriv_cols['Head Yaw'][1] == pytest.approx(2.0, abs=0.05)
+        assert np.isnan(deriv_cols['Head Yaw'][7])
+        assert np.isnan(deriv_cols['Head Yaw'][25])  # inside >0.25s gap [0.12, 0.42]
+        assert deriv_cols['Jaw Open'][1] == pytest.approx(0.0, abs=1e-4)
+
+    # Verify MCP raw_aux_stream retrieval on both tobii_gaze and tobii_face
+    mock_session = MagicMock()
+    mock_session.session_id = 'tobii_sess_1'
+    mock_session.session_name = 'Practice'
+    mock_session.short_name = 'Practice'
+    mock_session.date = '2026-11-15'
+    mock_session.track_name = 'Buckmore Park'
+    mock_session.league = 'rfactor2'
+    mock_session.class_name = ['rotax_senior_max']
+    mock_session.meeting_dir = str(meeting_dir)
+    mock_session.meeting_folder = '2026_11_15_buckmore_park'
+    mock_session.camera_projection = None
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('race_db.RaceDB.find_sessions', return_value=[mock_session]),
+        patch('race_db.RaceDB.get_session_drivers', return_value=['Driver A']),
+        patch('race_db.RaceDB.get_track', return_value={'lap_length': 1200.0, 'sector_end': [], 'turns': []}),
+        patch('race_db.RaceDB.load', return_value=pd.DataFrame()),
+    ):
+        for stream_name, req_cols in [
+            ('tobii_gaze', ['Gaze X', 'Gaze Y', 'Left Pupil', 'Left Eye Z']),
+            ('tobii_face', ['Head Yaw', 'Eye Blink Left', 'Jaw Open']),
+        ]:
+            resp_raw = client.post(
+                '/api/mcp',
+                headers={'X-API-Key': 'tobii_key'},
+                json={
+                    'jsonrpc': '2.0',
+                    'id': 102,
+                    'method': 'tools/call',
+                    'params': {
+                        'name': 'get_telemetry_data',
+                        'arguments': {
+                            'session_id': 'tobii_sess_1',
+                            'track': 'Buckmore Park',
+                            'date': '2026-11-15',
+                            'channels': req_cols,
+                            'raw_aux_stream': stream_name,
+                        },
+                    },
+                },
+                environ_base={'REMOTE_ADDR': '192.168.1.100'},
+            )
+            assert resp_raw.status_code == 200
+            raw_payload = json.loads(resp_raw.get_json()['result']['content'][0]['text'])
+            assert raw_payload['aux_stream'] == stream_name
+            for rc in req_cols:
+                assert rc in raw_payload['columns']

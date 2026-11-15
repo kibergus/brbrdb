@@ -66,6 +66,30 @@ def collect_session_telemetry_channels_and_drivers(
     return telemetry_channels, updated_drivers
 
 
+def resolve_session_camera_projection(
+    s: Any,
+    tel_dir: str,
+    driver_filter: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve camera_projection metadata from DB record or telemetry session files."""
+    cam_proj = telemetry_brtc.normalize_camera_projection(getattr(s, 'camera_projection', None))
+    if cam_proj is not None:
+        return cam_proj
+    session_id = str(getattr(s, 'session_id', '') or '')
+    target_drv = driver_filter.strip().lower() if driver_filter else None
+    if tel_dir and os.path.exists(tel_dir) and session_id:
+        for stem in telemetry_store.list_driver_stems(tel_dir):
+            if stem.startswith(session_id) or session_id in stem:
+                if target_drv:
+                    tel_driver = telemetry_store.extract_driver_name(tel_dir, stem)
+                    if tel_driver and tel_driver.strip().lower() != target_drv:
+                        continue
+                proj = telemetry_store.extract_camera_projection(tel_dir, stem)
+                if proj is not None:
+                    return proj
+    return None
+
+
 def list_sessions_impl(
     track: str | None = None,
     date: str | None = None,
@@ -103,17 +127,21 @@ def list_sessions_impl(
             drivers=drivers,
             driver_filter=driver_name,
         )
+        cam_proj = resolve_session_camera_projection(s, tel_dir, driver_filter=driver_name)
 
-        results.append({
-            "session_id": s.session_id,
-            "date": s.date,
-            "track": s.track_name,
-            "league": s.league,
-            "class_name": s.class_name[0] if s.class_name else "",
-            "session_type": s.short_name or s.session_name,
-            "driver_names": drivers,
-            "telemetry_channels": telemetry_channels
-        })
+        entry: dict[str, Any] = {
+            'session_id': s.session_id,
+            'date': s.date,
+            'track': s.track_name,
+            'league': s.league,
+            'class_name': s.class_name[0] if s.class_name else '',
+            'session_type': s.short_name or s.session_name,
+            'driver_names': drivers,
+            'telemetry_channels': telemetry_channels,
+        }
+        if cam_proj is not None:
+            entry['camera_projection'] = cam_proj
+        results.append(entry)
 
     return results
 
@@ -483,4 +511,11 @@ def get_telemetry_data_impl(
     }
     if norm_aux_stream is not None:
         res_dict['aux_stream'] = norm_aux_stream
+    cam_proj = (
+        telemetry_brtc.normalize_camera_projection(meta.get('camera_projection'))
+        or telemetry_brtc.normalize_camera_projection(getattr(s0, 'camera_projection', None))
+        or telemetry_store.extract_camera_projection(tel_dir, stem)
+    )
+    if cam_proj is not None:
+        res_dict['camera_projection'] = cam_proj
     return res_dict

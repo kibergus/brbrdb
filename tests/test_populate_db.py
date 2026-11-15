@@ -21,6 +21,7 @@ import psycopg2
 import pandas as pd
 
 from utils import populate_db
+import race_db
 
 
 @pytest.fixture
@@ -329,3 +330,51 @@ def test_normalize_kart_number() -> None:
     assert populate_db.normalize_kart_number('   ') is None
     assert populate_db.normalize_kart_number('NaN') is None
     assert populate_db.normalize_kart_number('nan') is None
+
+
+def test_populate_single_session_and_racedb_camera_projection(
+    tmp_path: Any,
+) -> None:
+    """Verify camera_projection JSONB persists in Postgres and is returned by RaceDB.find_sessions."""
+    meeting_dir = tmp_path / 'rfactor2' / 'rotax_senior_max' / '2026_11_15_buckmore_park'
+    meeting_dir.mkdir(parents=True)
+
+    meta_path = meeting_dir / '12_30_practice_metadata.json'
+    meta = {
+        'league': 'rfactor2',
+        'class_name': ['rotax_senior_max'],
+        'track_name': 'Buckmore Park',
+        'session_name': 'Practice',
+        'short_name': 'Practice',
+        'session_start_datetime': '2026-11-15 12:30:00',
+        'camera_projection': {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]},
+    }
+    meta_path.write_text(json.dumps(meta), encoding='utf-8')
+    pd.DataFrame({'Pos': ['1'], 'Name': ['Driver A'], 'Lap 1': ['55.000']}).to_csv(
+        meeting_dir / '12_30_practice.csv', index=False
+    )
+
+    rdb = race_db.RaceDB(base_dir=str(tmp_path), db_config={})
+    try:
+        sid = '2026_11_15_buckmore_park_12_30_practice'
+        with rdb.conn.cursor() as cur:
+            cur.execute('SELECT camera_projection FROM sessions WHERE session_id = %s', (sid,))
+            row = cur.fetchone()
+            assert row is not None
+            assert row[0] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+        sessions = rdb.find_sessions(leagues='rfactor2', track='Buckmore Park')
+        assert len(sessions) == 1
+        assert sessions[0].camera_projection == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+        # Re-ingest omitting camera_projection -> retains DB value
+        meta_no_cam = {k: v for k, v in meta.items() if k != 'camera_projection'}
+        meta_path.write_text(json.dumps(meta_no_cam), encoding='utf-8')
+        populate_db.populate_single_session(str(meta_path), rdb.conn, str(tmp_path))
+        rdb.conn.commit()
+
+        sessions_after = rdb.find_sessions(leagues='rfactor2', track='Buckmore Park')
+        assert len(sessions_after) == 1
+        assert sessions_after[0].camera_projection == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+    finally:
+        rdb.close()

@@ -19,6 +19,7 @@ import pandas as pd
 import datetime
 import os
 import json
+import math
 import re
 import aliases
 import session_time
@@ -35,6 +36,55 @@ def _to_list(x: str | Iterable[str] | None) -> list[str]:
     if isinstance(x, str):
         return [x]
     return list(x)
+
+
+def _normalize_camera_projection(value: Any) -> dict[str, Any] | None:
+    """Normalize camera_projection metadata to {'vfov_deg': float, 'resolution_px': [w, h]}."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or not s.startswith('{'):
+            return None
+        try:
+            value = json.loads(s)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(value, dict):
+        return None
+
+    out: dict[str, Any] = {}
+    vfov_raw = value.get('vfov_deg')
+    if vfov_raw is not None and not isinstance(vfov_raw, bool):
+        try:
+            vfov = float(vfov_raw)
+            if math.isfinite(vfov) and 0.0 < vfov < 180.0:
+                out['vfov_deg'] = vfov
+        except (ValueError, TypeError):
+            pass
+
+    res_raw = value.get('resolution_px')
+    w_raw: Any = None
+    h_raw: Any = None
+    if isinstance(res_raw, (list, tuple)) and len(res_raw) == 2:
+        w_raw, h_raw = res_raw[0], res_raw[1]
+    elif isinstance(res_raw, str):
+        s_res = res_raw.strip().lower()
+        sep = 'x' if 'x' in s_res else (',' if ',' in s_res else None)
+        if sep is not None:
+            parts = s_res.split(sep, 1)
+            w_raw, h_raw = parts[0].strip(), parts[1].strip()
+    if w_raw is not None and h_raw is not None and not isinstance(w_raw, bool) and not isinstance(h_raw, bool):
+        try:
+            wf, hf = float(w_raw), float(h_raw)
+            if math.isfinite(wf) and math.isfinite(hf) and wf.is_integer() and hf.is_integer():
+                wi, hi = int(wf), int(hf)
+                if wi > 0 and hi > 0:
+                    out['resolution_px'] = [wi, hi]
+        except (ValueError, TypeError):
+            pass
+
+    return out or None
 
 
 def _read_cleaned_csv(csv_path: str) -> pd.DataFrame:
@@ -111,6 +161,8 @@ class RaceMetadata:
     temperature: str = ''
     # Weather description (e.g., 'sunny', 'cloudy')
     weather: str = ''
+    # Optional viewport projection metadata ({'vfov_deg': float, 'resolution_px': [w, h]})
+    camera_projection: dict[str, Any] | None = None
 
     @property
     def date(self) -> str:
@@ -188,11 +240,12 @@ class RaceDB:
             password=db_config['password']
         )
 
-        # Ensure deleted_lap_times column exists
+        # Ensure schema evolution columns exist
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute('ALTER TABLE session_results ADD COLUMN IF NOT EXISTS deleted_lap_times REAL[];')
+                cur.execute('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS camera_projection JSONB;')
             conn.commit()
         finally:
             self._pool.putconn(conn)
@@ -394,6 +447,7 @@ class RaceDB:
                 s.track_conditions,
                 s.temperature,
                 s.weather,
+                s.camera_projection,
                 m.date
             FROM sessions s
             JOIN meetings m ON s.meeting_id = m.id
@@ -457,7 +511,7 @@ class RaceDB:
                     league, class_name_arr, track_name, session_name, short_name,
                     meeting_name, meeting_dir, meeting_folder, row_session_id,
                     session_start_datetime, alphatiming_url, track_conditions,
-                    temperature, weather, db_date
+                    temperature, weather, camera_projection_raw, db_date
                 ) = row
 
                 meta_classes = [c.strip() for c in (class_name_arr or []) if c.strip()]
@@ -495,7 +549,8 @@ class RaceDB:
                     alphatiming_url=alphatiming_url or '',
                     track_conditions=str(track_conditions) if track_conditions else '',
                     temperature=str(temperature) if temperature is not None else '',
-                    weather=weather or ''
+                    weather=weather or '',
+                    camera_projection=_normalize_camera_projection(camera_projection_raw),
                 )
                 sessions.append(meta)
 

@@ -81,6 +81,7 @@ class CSVSessionMetadata:
     session_id: str | None = None
     stream: str = ''
     subsecond_us: int = 0
+    camera_projection: dict[str, Any] | None = None
 
 
 def create_track_origin(
@@ -164,6 +165,9 @@ def parse_csv_metadata_rows(metadata_rows: Iterable[Iterable[str]]) -> CSVSessio
     origin_lon = None
     origin_heading = 0.0
     stream_name = ''
+    camera_projection_raw: Any = None
+    camera_vfov_raw: str | None = None
+    camera_resolution_raw: str | None = None
 
     date_str = None
     time_str = None
@@ -225,6 +229,12 @@ def parse_csv_metadata_rows(metadata_rows: Iterable[Iterable[str]]) -> CSVSessio
             origin_lon = float(val)
         elif key == 'track origin heading':
             origin_heading = float(val)
+        elif key == 'camera_projection':
+            camera_projection_raw = val
+        elif key in ('camera_vfov_deg', 'camera vfov deg'):
+            camera_vfov_raw = val
+        elif key in ('camera_resolution_px', 'camera resolution px'):
+            camera_resolution_raw = val
 
     has_seconds = False
     subsecond_us = 0
@@ -267,6 +277,13 @@ def parse_csv_metadata_rows(metadata_rows: Iterable[Iterable[str]]) -> CSVSessio
         heading=origin_heading,
     )
 
+    camera_projection = telemetry_brtc.normalize_camera_projection(camera_projection_raw)
+    if camera_projection is None and (camera_vfov_raw is not None or camera_resolution_raw is not None):
+        camera_projection = telemetry_brtc.normalize_camera_projection({
+            'vfov_deg': camera_vfov_raw,
+            'resolution_px': camera_resolution_raw,
+        })
+
     return CSVSessionMetadata(
         driver_name=driver_name,
         track_name=track_name,
@@ -285,6 +302,7 @@ def parse_csv_metadata_rows(metadata_rows: Iterable[Iterable[str]]) -> CSVSessio
         session_id=session_id,
         stream=stream_name,
         subsecond_us=subsecond_us,
+        camera_projection=camera_projection,
     )
 
 
@@ -293,7 +311,11 @@ def parse_json_metadata(meta_dict: dict[str, Any]) -> CSVSessionMetadata:
 
     Follows the canonical CSV metadata format fields.
     """
-    rows = [[str(k), str(v)] for k, v in meta_dict.items() if v is not None]
+    rows = [
+        [str(k), json.dumps(v) if isinstance(v, (dict, list)) else str(v)]
+        for k, v in meta_dict.items()
+        if v is not None
+    ]
     return parse_csv_metadata_rows(rows)
 
 
@@ -1114,6 +1136,20 @@ def process_telemetry_derivative_data(
             for v in df_telemetry['Roll Rate']
         ]
 
+    for col_name in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z'):
+        if col_name in df_telemetry.columns:
+            df_telemetry[col_name] = [
+                f'{val:.3f}' if (val := parse_optional_float(v)) is not None else ''
+                for v in df_telemetry[col_name]
+            ]
+
+    for col_name in ('Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'):
+        if col_name in df_telemetry.columns:
+            df_telemetry[col_name] = [
+                f'{val:.6f}' if (val := parse_optional_float(v)) is not None else ''
+                for v in df_telemetry[col_name]
+            ]
+
     # Orientation / Heading / Slip angles
     if has_quat:
         siny_cosp = 2.0 * (q_w * q_y + q_x * q_z)
@@ -1275,6 +1311,8 @@ def process_telemetry_derivative_data(
         metadata_json['track_origin_lat'] = session_info.origin.lat
         metadata_json['track_origin_lon'] = session_info.origin.lon
         metadata_json['track_origin_heading'] = session_info.origin.heading
+    if session_info.camera_projection is not None:
+        metadata_json['camera_projection'] = session_info.camera_projection
 
     return df_telemetry, metadata_json, df_summary
 
@@ -1797,6 +1835,8 @@ def _build_segment_meta_dict(metadata: CSVSessionMetadata) -> dict[str, Any]:
         out['Track Origin Latitude'] = metadata.origin.lat
         out['Track Origin Longitude'] = metadata.origin.lon
         out['Track Origin Heading'] = metadata.origin.heading
+    if metadata.camera_projection is not None:
+        out['camera_projection'] = metadata.camera_projection
     return out
 
 
@@ -1847,6 +1887,10 @@ def _inherit_existing_driver_metadata(
                 lon=float(existing_meta['track_origin_lon']),
                 heading=float(existing_meta.get('track_origin_heading', 0.0)),
             )
+        if metadata.camera_projection is None and existing_meta.get('camera_projection') is not None:
+            metadata.camera_projection = telemetry_brtc.normalize_camera_projection(
+                existing_meta.get('camera_projection')
+            )
         return
 
     existing_lines = load_existing_telemetry_lines(csv_path)
@@ -1854,6 +1898,9 @@ def _inherit_existing_driver_metadata(
         ex_origin_lat = None
         ex_origin_lon = None
         ex_origin_heading = 0.0
+        ex_cam_proj: Any = None
+        ex_cam_vfov: str | None = None
+        ex_cam_res: str | None = None
         for ex_line in existing_lines:
             if not ex_line.strip():
                 break
@@ -1874,6 +1921,12 @@ def _inherit_existing_driver_metadata(
                     ex_origin_lon = float(pv)
                 elif pk == 'track origin heading':
                     ex_origin_heading = float(pv)
+                elif pk == 'camera_projection' and pv:
+                    ex_cam_proj = pv
+                elif pk in ('camera_vfov_deg', 'camera vfov deg') and pv:
+                    ex_cam_vfov = pv
+                elif pk in ('camera_resolution_px', 'camera resolution px') and pv:
+                    ex_cam_res = pv
         if metadata.origin is None:
             metadata.origin = create_track_origin(
                 league=metadata.league,
@@ -1882,6 +1935,14 @@ def _inherit_existing_driver_metadata(
                 lon=ex_origin_lon,
                 heading=ex_origin_heading,
             )
+        if metadata.camera_projection is None:
+            ex_norm_proj = telemetry_brtc.normalize_camera_projection(ex_cam_proj)
+            if ex_norm_proj is None and (ex_cam_vfov is not None or ex_cam_res is not None):
+                ex_norm_proj = telemetry_brtc.normalize_camera_projection({
+                    'vfov_deg': ex_cam_vfov,
+                    'resolution_px': ex_cam_res,
+                })
+            metadata.camera_projection = ex_norm_proj
 
 
 def _load_preexisting_primary_records_for_summary(
@@ -2160,6 +2221,10 @@ class _PrimarySummaryUpdater:
                         for k in ('temperature', 'weather', 'track_conditions', 'track_temperature'):
                             if not metadata_json.get(k) and ex_meta.get(k):
                                 metadata_json[k] = ex_meta[k]
+                        if not metadata_json.get('camera_projection') and ex_meta.get('camera_projection') is not None:
+                            ex_proj = telemetry_brtc.normalize_camera_projection(ex_meta.get('camera_projection'))
+                            if ex_proj is not None:
+                                metadata_json['camera_projection'] = ex_proj
                     except Exception:
                         pass
 
@@ -2475,6 +2540,19 @@ def files_upload() -> Any:
     # Load and parse metadata
     metadata_bytes = metadata_file.read()
     meta = json.loads(metadata_bytes.decode('utf-8'))
+    if 'camera_projection' in meta:
+        norm_proj = telemetry_brtc.normalize_camera_projection(meta.get('camera_projection'))
+        if norm_proj is not None:
+            meta['camera_projection'] = norm_proj
+        else:
+            meta.pop('camera_projection', None)
+    elif 'camera_vfov_deg' in meta or 'camera_resolution_px' in meta:
+        norm_proj = telemetry_brtc.normalize_camera_projection({
+            'vfov_deg': meta.get('camera_vfov_deg'),
+            'resolution_px': meta.get('camera_resolution_px'),
+        })
+        if norm_proj is not None:
+            meta['camera_projection'] = norm_proj
     league = meta.get('league')
     class_name = meta.get('class_name')
     track_name = meta.get('track_name')
@@ -2564,6 +2642,10 @@ def files_upload() -> Any:
             ex_str = ex_meta.get('session_start_datetime')
             if ex_str:
                 existing_dt = session_time.parse_session_start_datetime_tolerant(ex_str)
+            if not meta.get('camera_projection') and ex_meta.get('camera_projection') is not None:
+                ex_proj = telemetry_brtc.normalize_camera_projection(ex_meta.get('camera_projection'))
+                if ex_proj is not None:
+                    meta['camera_projection'] = ex_proj
         except Exception:
             pass
 
