@@ -6,6 +6,30 @@
     margin-top: 2rem;
 }
 
+.plot-card:last-of-type {
+    margin-bottom: 2rem;
+}
+
+.plot-card h3 {
+    margin-top: 0;
+    margin-bottom: 1rem;
+    color: var(--text-secondary);
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.plot-card h3 a {
+    color: inherit;
+    text-decoration: none;
+    transition: color 0.15s ease;
+}
+
+.plot-card h3 a:hover {
+    color: var(--accent);
+}
+
 .plot-card img {
     width: 100%;
     border-radius: 8px;

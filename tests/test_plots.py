@@ -142,6 +142,34 @@ def test_violin_plot_with_deleted_laps() -> None:
             if np.any(np.isclose(y_vals, 50.0, atol=0.1)):
                 has_deleted_point = True
                 break
-    assert has_deleted_point, "Deleted lap at 50.0 should be plotted"
+    assert has_deleted_point, 'Deleted lap at 50.0 should be plotted'
+
+    plots.plt.close(fig)
+
+
+def test_plot_split_violins_by_date_title() -> None:
+    df = pd.DataFrame({
+        'SessionID': ['s1', 's1', 's2', 's2'],
+        'SessionName': ['Practice', 'Practice', 'Practice', 'Practice'],
+        'Date': ['2026-08-29', '2026-08-29', '2026-09-05', '2026-09-05'],
+        'DateTime': [
+            '2026-08-29 10:00',
+            '2026-08-29 10:00',
+            '2026-09-05 11:00',
+            '2026-09-05 11:00',
+        ],
+        'League': ['kartsim'] * 4,
+        'Class': ['iame_waterswift_restricted_cadet_uk'] * 4,
+        'TrackName': ['Willow Springs Reverse'] * 4,
+        'Name': ['Pilot A'] * 4,
+        'LapTimeSeconds': [61.5, 61.2, 60.8, 60.5],
+        'Lap': [1, 2, 1, 2],
+        'Pos': [1, 1, 1, 1],
+    })
+
+    fig = plots.plot_split_violins_by_date(df)
+    assert fig is not None
+    expected_title = 'KartSim Willow Springs Reverse IAME Waterswift Restricted Cadet UK'
+    assert fig.get_suptitle() == expected_title
 
     plots.plt.close(fig)

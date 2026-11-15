@@ -25,17 +25,28 @@
     </p>
 </div>
 
-{% if dates %}
+{% if dates and track_plots %}
+{% for plot in track_plots %}
 <div class="plot-card">
-    <div class="plot-loading" id="loading-combined">
+    {% if plot.driver %}
+    <h3>
+        {% if get_current_acl().get('see_drivers') %}
+        <a href="{{ url_for('driver_view', name=plot.driver) }}">{{ plot.driver }}</a>
+        {% else %}
+        {{ plot.driver }}
+        {% endif %}
+    </h3>
+    {% endif %}
+    <div class="plot-loading" id="loading-plot-{{ loop.index }}">
         <div class="spinner"></div> Generating progression plot...
     </div>
-    <img id="plot-img-combined"
-        src="{{ url_for('plots.track_plot', league=league, class_name=class_name, track=track, track_conditions=track_conditions, year=selected_year, v=dates[-1] if dates else 0) }}"
-        alt="{{ track }} - Progression by Date" style="display: none;"
-        onload="document.getElementById('loading-combined').style.display='none'; this.style.display='block';"
-        onerror="document.getElementById('loading-combined').textContent='Failed to load plot.';">
+    <img id="plot-img-{{ loop.index }}"
+        src="{{ plot.plot_url }}"
+        alt="{{ track }}{% if plot.driver %} - {{ plot.driver }}{% endif %} - Progression by Date" style="display: none;"
+        onload="document.getElementById('loading-plot-{{ loop.index }}').style.display='none'; this.style.display='block';"
+        onerror="document.getElementById('loading-plot-{{ loop.index }}').textContent='Failed to load plot.';">
 </div>
+{% endfor %}
 {% else %}
 <p style="color: var(--text-secondary); margin-top: 2rem;">No sessions found for this track and conditions.</p>
 {% endif %}

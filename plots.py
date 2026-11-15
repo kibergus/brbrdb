@@ -353,7 +353,10 @@ def _apply_driver_labels(
         label.set_transform(label.get_transform() + offset)
 
 
-def _get_plot_title(sample_row: pd.Series, suffix: str = '', session_names: list[str] | None = None) -> str:
+def _get_plot_title(
+    sample_row: pd.Series, suffix: str = '', session_names: list[str] | None = None,
+    include_session: bool = True
+) -> str:
     """Generate and format the plot title from sample data."""
     league = str(sample_row.get('League', ''))
     track = str(sample_row.get('TrackName', ''))
@@ -404,6 +407,10 @@ def _get_plot_title(sample_row: pd.Series, suffix: str = '', session_names: list
     for old, new in [('Super Lightweight', 'SLW'), ('Lightweight', 'LW')]:
         league = league.replace(old, new)
         race_name = race_name.replace(old, new)
+
+    if not include_session:
+        parts = [p for p in (league, track, class_name, suffix.strip()) if p]
+        return ' '.join(parts).strip()
 
     race_name = sanitize.strip_race_prefix(race_name)
     race_name = re.sub(r' Group ', ' ', race_name).strip()
@@ -1117,7 +1124,7 @@ def plot_split_violins_by_date(
         figsize = _get_figsize(10, 10, aspect)
         fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=figsize, dpi=192)
 
-    title = _get_plot_title(sample, f'(by Date {base_title})')
+    title = _get_plot_title(sample, base_title, include_session=False)
     _add_header(fig, title)
 
     norm = Normalize(vmin=plot_df[lap_col].min(), vmax=plot_df[lap_col].max())

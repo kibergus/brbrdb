@@ -321,9 +321,17 @@ def _get_track_plot_bytes(
     track_conditions: str | None,
     selected_year: str | None,
     aspect: str | None,
-    hero_names: tuple[str, ...] | None
+    hero_names: tuple[str, ...] | None,
+    driver: str | None = None
 ) -> bytes:
-    key = ('track', league, class_name, track, track_conditions, selected_year, aspect, hero_names)
+    if driver:
+        load_names: tuple[str, ...] | None = (driver,)
+    elif aliases.is_sim_league(league):
+        load_names = hero_names
+    else:
+        load_names = None
+
+    key = ('track', league, class_name, track, track_conditions, selected_year, aspect, load_names, driver)
     cached = plot_cache.get(key)
     if cached is not None:
         return cached
@@ -332,7 +340,6 @@ def _get_track_plot_bytes(
     if track_conditions and track_conditions != 'All Conditions':
         cond_tuple = tuple(track_conditions.split(','))
 
-    load_names = hero_names if aliases.is_sim_league(league) else None
     df = db.load(
         leagues=league, classes=class_name, track=track,
         year=selected_year, track_conditions=cond_tuple,
@@ -340,8 +347,13 @@ def _get_track_plot_bytes(
     )
     if df.empty:
         abort(404)
+    if driver and 'Name' in df.columns:
+        df = df[df['Name'] == driver]
+        if df.empty:
+            abort(404)
     session_ids = set(df['SessionID'].unique()) if 'SessionID' in df.columns else set()
-    fig = plots.plot_split_violins_by_date(df, aspect=aspect, hero_names=list(hero_names) if hero_names else None)
+    plot_heroes = [driver] if driver else (list(hero_names) if hero_names else None)
+    fig = plots.plot_split_violins_by_date(df, aspect=aspect, hero_names=plot_heroes)
     if fig is None:
         abort(404)
     png_bytes = plots.fig_to_png_bytes(fig)
@@ -358,11 +370,13 @@ def track_plot(league: str, class_name: str, track: str, track_conditions: str |
         abort(403, description='Access to this league is restricted')
     selected_year = request.args.get('year')
     aspect = request.args.get('aspect')
+    raw_driver = request.args.get('driver')
+    driver = raw_driver.strip() if raw_driver and raw_driver.strip() else None
 
     hero_names = tuple(get_hero_names())
     try:
         png_bytes = _get_track_plot_bytes(
-            league, class_name, track, track_conditions, selected_year, aspect, hero_names
+            league, class_name, track, track_conditions, selected_year, aspect, hero_names, driver=driver
         )
         return make_plot_response(png_bytes)
     except ValueError as e:

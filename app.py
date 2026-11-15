@@ -1477,7 +1477,7 @@ def upload_telemetry(league: str, class_name: str, date: str, track: str, sessio
 @app.route('/track_sessions/<league>/<class_name>/<track>')
 @app.route('/track_sessions/<league>/<class_name>/<track>/<track_conditions>')
 def track_sessions_view(league: str, class_name: str, track: str, track_conditions: str | None = None) -> str:
-    """Show a single combined violin plot for a track, with dates on x-axis."""
+    """Show violin progression plot(s) for a track, with dates on x-axis."""
     selected_year = request.args.get('year')
 
     cond_query = None
@@ -1489,6 +1489,7 @@ def track_sessions_view(league: str, class_name: str, track: str, track_conditio
         year=selected_year, track_conditions=cond_query
     )
 
+    track_plots: list[dict[str, str | None]] = []
     if aliases.is_sim_league(league):
         hero_names = plot_handlers.get_hero_names()
         if not hero_names:
@@ -1502,9 +1503,48 @@ def track_sessions_view(league: str, class_name: str, track: str, track_conditio
             return render_template('suggest_hero.html')
         hero_session_ids = set(df_hero['SessionID'].unique())
         all_sessions = [s for s in all_sessions if s.session_id in hero_session_ids]
+        dates = sorted(set(s.date for s in all_sessions))
 
-    # Group sessions by date
-    dates = sorted(set(s.date for s in all_sessions))
+        if dates:
+            for hero in hero_names:
+                pilot_df = df_hero[df_hero['Name'] == hero] if 'Name' in df_hero.columns else df_hero
+                if 'LapTimeSeconds' in pilot_df.columns and 'Lap' in pilot_df.columns:
+                    pilot_df = pilot_df[(pilot_df['LapTimeSeconds'] > 0) & (pilot_df['Lap'] > 0)]
+                if pilot_df.empty:
+                    continue
+                pilot_sids = set(pilot_df['SessionID'].unique()) if 'SessionID' in pilot_df.columns else set()
+                pilot_dates = sorted(set(s.date for s in all_sessions if s.session_id in pilot_sids))
+                if not pilot_dates and 'Date' in pilot_df.columns:
+                    pilot_dates = sorted(str(d) for d in pilot_df['Date'].dropna().unique())
+                v_param = pilot_dates[-1] if pilot_dates else dates[-1]
+                track_plots.append({
+                    'driver': hero,
+                    'plot_url': url_for(
+                        'plots.track_plot',
+                        league=league,
+                        class_name=class_name,
+                        track=track,
+                        track_conditions=track_conditions,
+                        year=selected_year,
+                        driver=hero,
+                        v=v_param,
+                    ),
+                })
+    else:
+        dates = sorted(set(s.date for s in all_sessions))
+        if dates:
+            track_plots.append({
+                'driver': None,
+                'plot_url': url_for(
+                    'plots.track_plot',
+                    league=league,
+                    class_name=class_name,
+                    track=track,
+                    track_conditions=track_conditions,
+                    year=selected_year,
+                    v=dates[-1],
+                ),
+            })
 
     return render_template(
         'track_sessions.html',
@@ -1514,7 +1554,8 @@ def track_sessions_view(league: str, class_name: str, track: str, track_conditio
         track_conditions=track_conditions,  # Pass the actual value (could be None)
         display_conditions=track_conditions or 'All Conditions',
         dates=dates,
-        selected_year=selected_year
+        selected_year=selected_year,
+        track_plots=track_plots
     )
 
 

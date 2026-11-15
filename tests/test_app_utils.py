@@ -761,6 +761,103 @@ def test_kartsim_track_sessions_view_no_hero() -> None:
         assert 'Driver Selection Required' in html
 
 
+def test_kartsim_track_sessions_view_multiple_heroes() -> None:
+    client = app.app.test_client()
+    mock_df = pd.DataFrame([
+        {
+            'League': 'kartsim',
+            'Class': 'iame_waterswift_restricted_cadet_uk',
+            'Date': '2026-08-29',
+            'TrackName': 'Willow Springs Reverse',
+            'Name': 'Pilot A',
+            'SessionID': 's1',
+            'Lap': 1,
+            'LapTimeSeconds': 61.2,
+        },
+        {
+            'League': 'kartsim',
+            'Class': 'iame_waterswift_restricted_cadet_uk',
+            'Date': '2026-09-05',
+            'TrackName': 'Willow Springs Reverse',
+            'Name': 'Pilot B',
+            'SessionID': 's2',
+            'Lap': 1,
+            'LapTimeSeconds': 62.1,
+        },
+    ])
+    s1 = MagicMock()
+    s1.session_id = 's1'
+    s1.date = '2026-08-29'
+    s2 = MagicMock()
+    s2.session_id = 's2'
+    s2.date = '2026-09-05'
+
+    with patch('plot_handlers.get_hero_names', return_value=['Pilot A', 'Pilot B', 'Pilot C']), \
+         patch('app.db.load', return_value=mock_df), \
+         patch('app.db.find_sessions', return_value=[s1, s2]):
+        resp = client.get(
+            '/track_sessions/kartsim/iame_waterswift_restricted_cadet_uk/Willow%20Springs%20Reverse?year=2026'
+        )
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert html.count('class="plot-card"') == 2
+        assert 'driver=Pilot+A' in html
+        assert 'driver=Pilot+B' in html
+        assert 'year=2026' in html
+        assert html.index('Pilot A') < html.index('Pilot B')
+        assert 'Pilot C' not in html
+
+
+def test_track_plot_filters_by_driver_param() -> None:
+    client = app.app.test_client()
+    mock_df = pd.DataFrame([
+        {
+            'League': 'kartsim',
+            'Class': 'iame_waterswift_restricted_cadet_uk',
+            'Date': '2026-08-29',
+            'DateTime': '2026-08-29 10:00',
+            'TrackName': 'Willow Springs Reverse',
+            'SessionName': 'Practice',
+            'Name': 'Pilot A',
+            'SessionID': 's1',
+            'Lap': 1,
+            'LapTimeSeconds': 61.5,
+            'Pos': 1,
+        },
+        {
+            'League': 'kartsim',
+            'Class': 'iame_waterswift_restricted_cadet_uk',
+            'Date': '2026-08-29',
+            'DateTime': '2026-08-29 10:00',
+            'TrackName': 'Willow Springs Reverse',
+            'SessionName': 'Practice',
+            'Name': 'Pilot A',
+            'SessionID': 's1',
+            'Lap': 2,
+            'LapTimeSeconds': 61.1,
+            'Pos': 1,
+        },
+    ])
+
+    with patch('plot_handlers.plot_cache.get', return_value=None), \
+         patch('plot_handlers.plot_cache.set'), \
+         patch('plot_handlers.db.load', return_value=mock_df) as mock_load:
+        resp = client.get(
+            '/track_plot/kartsim/iame_waterswift_restricted_cadet_uk/'
+            'Willow%20Springs%20Reverse.png?year=2026&driver=Pilot+A'
+        )
+        assert resp.status_code == 200
+        assert resp.mimetype == 'image/png'
+        mock_load.assert_called_once_with(
+            leagues='kartsim',
+            classes='iame_waterswift_restricted_cadet_uk',
+            track='Willow Springs Reverse',
+            year='2026',
+            track_conditions=None,
+            driver_names=('Pilot A',),
+        )
+
+
 def test_league_helpers() -> None:
     assert aliases.get_league_name('fat_us_tx') == 'FAT US TX'
     assert aliases.get_league_name('fat_de') == 'FAT DE'
