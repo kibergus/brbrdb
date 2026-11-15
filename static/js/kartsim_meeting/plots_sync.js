@@ -34,8 +34,19 @@ import {
     renderPlotToolbar,
     syncPlotToolbarActiveState
 } from './plot_toolbar.js';
+import {
+    HEATMAP_LAP_THRESHOLD,
+    parseCssColorToRgb,
+    attachOrUpdatePlotHeatmap,
+    clearPlotHeatmap,
+    renderPlotHeatmapCanvas,
+    syncPlotHeatmapIfNeeded,
+    getHeatmapVisibleYBounds,
+    computeHeatmapHoverStats
+} from './plot_heatmap.js';
 
 let lastPlotUpdate = 0;
+let _activeHeatmapCollector = null;
 
 export const loadedChannels = new Set();
 export const loadingChannels = new Map();
@@ -1409,6 +1420,7 @@ export function renderDeltaPlot() {
         });
 
         if (!refLap || totalLapsCount < 1) {
+            clearPlotHeatmap(targetEl);
             Plotly.purge(targetEl);
             state.deltaPlotInitialized = false;
             return;
@@ -1427,6 +1439,7 @@ export function renderDeltaPlot() {
         const maxDist = (state.trackData && state.trackData.lap_length) ? state.trackData.lap_length : 999999;
 
         if (refStartTime === undefined) {
+            clearPlotHeatmap(targetEl);
             Plotly.purge(targetEl);
             state.deltaPlotInitialized = false;
             return;
@@ -1489,34 +1502,107 @@ export function renderDeltaPlot() {
             return `Lap ${lap.lap_num}${suffix}`;
         };
 
+        const currentRange = (state.globalTelemetryXRange && state.globalTelemetryXRange.length === 2)
+            ? state.globalTelemetryXRange
+            : (state.trackData && state.trackData.lap_length ? [0, state.trackData.lap_length] : [0, 1000]);
+
+        const heatmapSeries = [];
+        let hmMin = Infinity;
+        let hmMax = -Infinity;
+        const nonEmptyGroups = activeGroups.filter(g => (groupLapsMap[g] || []).length > 0);
+
         activeGroups.forEach(g => {
             const laps = groupLapsMap[g] || [];
+            if (laps.length === 0) return;
             const isA = (g === 'A');
             const suffix = isA ? '' : ` (${g})`;
             const color = getGroupColor(g);
             const baseAlpha = isA ? 1.0 : 0.8;
 
-            const lapsToDelta = sortLapsByTime(laps.filter(l => l.lapId !== refLapId));
-            lapsToDelta.forEach((lap, i) => {
-                const traceData = computeDeltaTrace(lap);
-                if (traceData) {
-                    const alpha = getLapAlpha(i, lapsToDelta.length, baseAlpha);
-                    state.bottomPlotIndices['plot-area-delta'][lap.lapId] = state.bottomPlotIndices['plot-area-delta'][lap.lapId] || [];
-                    state.bottomPlotIndices['plot-area-delta'][lap.lapId].push(data.length);
-                    data.push({
-                        x: traceData.x, y: traceData.y, mode: 'lines',
-                        name: formatDeltaLabel(lap, suffix),
-                        line: { color: hexToRgba(color, alpha), width: 2, dash: 'solid' },
-                        hoverinfo: 'none',
-                        meta: { lapNum: lap.lap_num, isOutlap: !!lap.is_outlap, sessionId: lap.sessionId || lap.session_id, lapKey: lap.lapId, valueLabel: 'Δt' }
+            if (laps.length >= HEATMAP_LAP_THRESHOLD) {
+                const seriesLabel = nonEmptyGroups.length > 1 ? `Δt (${g})` : 'Δt';
+                const curves = [];
+
+                sortLapsByTime(laps).forEach(lap => {
+                    const traceData = computeDeltaTrace(lap);
+                    if (traceData) {
+                        for (let k = 0; k < traceData.x.length; k++) {
+                            const dx = traceData.x[k];
+                            const dy = traceData.y[k];
+                            if (dx >= currentRange[0] && dx <= currentRange[1] && typeof dy === 'number' && !isNaN(dy)) {
+                                if (dy < hmMin) hmMin = dy;
+                                if (dy > hmMax) hmMax = dy;
+                            }
+                        }
+                        curves.push({
+                            lapId: lap.lapId,
+                            lapNum: lap.lap_num,
+                            isOutlap: !!lap.is_outlap,
+                            sessionId: lap.sessionId || lap.session_id,
+                            group: g,
+                            dash: 'solid',
+                            x: traceData.x,
+                            y: traceData.y
+                        });
+                    }
+                });
+
+                if (curves.length > 0) {
+                    heatmapSeries.push({
+                        id: `delta_${g}`,
+                        baseName: seriesLabel,
+                        label: seriesLabel,
+                        group: g,
+                        color,
+                        yaxis: 'y',
+                        visible: true,
+                        curves
                     });
                 }
-            });
+            } else {
+                const lapsToDelta = sortLapsByTime(laps.filter(l => l.lapId !== refLapId));
+                lapsToDelta.forEach((lap, i) => {
+                    const traceData = computeDeltaTrace(lap);
+                    if (traceData) {
+                        for (let k = 0; k < traceData.x.length; k++) {
+                            const dx = traceData.x[k];
+                            const dy = traceData.y[k];
+                            if (dx >= currentRange[0] && dx <= currentRange[1] && typeof dy === 'number' && !isNaN(dy)) {
+                                if (dy < hmMin) hmMin = dy;
+                                if (dy > hmMax) hmMax = dy;
+                            }
+                        }
+                        const alpha = getLapAlpha(i, lapsToDelta.length, baseAlpha);
+                        state.bottomPlotIndices['plot-area-delta'][lap.lapId] = state.bottomPlotIndices['plot-area-delta'][lap.lapId] || [];
+                        state.bottomPlotIndices['plot-area-delta'][lap.lapId].push(data.length);
+                        data.push({
+                            x: traceData.x, y: traceData.y, mode: 'lines',
+                            name: formatDeltaLabel(lap, suffix),
+                            line: { color: hexToRgba(color, alpha), width: 2, dash: 'solid' },
+                            hoverinfo: 'none',
+                            meta: { lapNum: lap.lap_num, isOutlap: !!lap.is_outlap, sessionId: lap.sessionId || lap.session_id, lapKey: lap.lapId, valueLabel: 'Δt' }
+                        });
+                    }
+                });
+            }
         });
 
-        const currentRange = (state.globalTelemetryXRange && state.globalTelemetryXRange.length === 2)
-            ? state.globalTelemetryXRange
-            : (state.trackData && state.trackData.lap_length ? [0, state.trackData.lap_length] : [0, 1000]);
+        const useHeatmap = heatmapSeries.length > 0;
+        if (useHeatmap) {
+            if (data.length === 0) {
+                const s0 = heatmapSeries[0];
+                data.push({
+                    x: [null], y: [null], mode: 'lines',
+                    name: s0.baseName,
+                    line: { color: hexToRgba(s0.color, 1.0), width: 2, dash: 'solid' },
+                    hoverinfo: 'none',
+                    showlegend: false,
+                    meta: { isHeatmapScaffold: true }
+                });
+            }
+        } else {
+            clearPlotHeatmap(targetEl);
+        }
 
         const layout = {
             uirevision: `${currentRange[0]}_${currentRange[1]}`,
@@ -1550,16 +1636,29 @@ export function renderDeltaPlot() {
             ]
         };
 
+        if (useHeatmap && hmMin !== Infinity && hmMax !== -Infinity) {
+            const span = hmMax - hmMin;
+            const padding = Math.max(0.01, span * 0.15);
+            layout.yaxis.range = [hmMin - padding, hmMax + padding];
+        }
+
         addCommonPlotElements(layout);
 
         const config = { responsive: true, displayModeBar: false, scrollZoom: true };
         if (!state.deltaPlotInitialized) {
-            Plotly.newPlot(targetEl, data, layout, config).then(gd => {
-                // Ensure sync is attached if needed
-            });
+            const plotPromise = Plotly.newPlot(targetEl, data, layout, config);
             state.deltaPlotInitialized = true;
+            if (useHeatmap) {
+                attachOrUpdatePlotHeatmap(targetEl, heatmapSeries);
+                if (plotPromise && typeof plotPromise.then === 'function') {
+                    plotPromise.then(() => renderPlotHeatmapCanvas(targetEl));
+                }
+            }
         } else {
             Plotly.react(targetEl, data, layout, config);
+            if (useHeatmap) {
+                attachOrUpdatePlotHeatmap(targetEl, heatmapSeries);
+            }
             updateDeltaYLim();
         }
         attachBottomPlotHover(targetEl);
@@ -1597,6 +1696,7 @@ export function renderSpeedPlot() {
         });
 
         if (totalLapsCount < 1) {
+            clearPlotHeatmap(targetEl);
             Plotly.purge(targetEl);
             state.speedPlotInitialized = false;
             return;
@@ -1614,48 +1714,122 @@ export function renderSpeedPlot() {
         };
 
         const maxDist = (state.trackData && state.trackData.lap_length) ? state.trackData.lap_length : 999999;
+        const currentRange = (state.globalTelemetryXRange && state.globalTelemetryXRange.length === 2)
+            ? state.globalTelemetryXRange
+            : (state.trackData && state.trackData.lap_length ? [0, state.trackData.lap_length] : [0, 1000]);
+
+        const heatmapSeries = [];
+        let hmMin = Infinity;
+        let hmMax = -Infinity;
+        const nonEmptyGroups = activeGroups.filter(g => (groupLapsMap[g] || []).length > 0);
 
         activeGroups.forEach(g => {
             const laps = groupLapsMap[g] || [];
+            if (laps.length === 0) return;
             const isA = (g === 'A');
             const suffix = isA ? '' : ` (${g})`;
             const color = getGroupColor(g);
             const baseAlpha = isA ? 1.0 : 0.8;
 
-            const lapsToSpeed = sortLapsByTime(laps);
-            lapsToSpeed.forEach((lap, i) => {
-                const x = [];
-                const y = [];
-                const points = lap.points;
+            if (laps.length >= HEATMAP_LAP_THRESHOLD) {
+                const seriesLabel = nonEmptyGroups.length > 1 ? `Speed (${g})` : 'Speed';
+                const curves = [];
 
-                for (let j = 0; j < points.length; j += 4) {
-                    const p = points[j];
-                    const d = p.dist;
-                    if (d < 0) continue;
-                    if (d > maxDist + 10) break;
+                sortLapsByTime(laps).forEach(lap => {
+                    const x = [];
+                    const y = [];
+                    const points = lap.points;
+                    for (let j = 0; j < points.length; j += 4) {
+                        const p = points[j];
+                        const d = p.dist;
+                        if (d < 0) continue;
+                        if (d > maxDist + 10) break;
+                        x.push(d);
+                        y.push(p.speed);
+                        if (d >= currentRange[0] && d <= currentRange[1] && typeof p.speed === 'number' && !isNaN(p.speed)) {
+                            if (p.speed < hmMin) hmMin = p.speed;
+                            if (p.speed > hmMax) hmMax = p.speed;
+                        }
+                    }
+                    if (x.length > 0) {
+                        curves.push({
+                            lapId: lap.lapId,
+                            lapNum: lap.lap_num,
+                            isOutlap: !!lap.is_outlap,
+                            sessionId: lap.sessionId || lap.session_id,
+                            group: g,
+                            dash: 'solid',
+                            x,
+                            y
+                        });
+                    }
+                });
 
-                    x.push(d);
-                    y.push(p.speed);
-                }
-
-                if (x.length > 0) {
-                    const alpha = getLapAlpha(i, lapsToSpeed.length, baseAlpha);
-                    state.bottomPlotIndices['plot-area-speed'][lap.lapId] = state.bottomPlotIndices['plot-area-speed'][lap.lapId] || [];
-                    state.bottomPlotIndices['plot-area-speed'][lap.lapId].push(data.length);
-                    data.push({
-                        x: x, y: y, mode: 'lines',
-                        name: formatSpeedLabel(lap, suffix),
-                        line: { color: hexToRgba(color, alpha), width: 2, dash: 'solid' },
-                        hoverinfo: 'none',
-                        meta: { lapNum: lap.lap_num, isOutlap: !!lap.is_outlap, sessionId: lap.sessionId || lap.session_id, lapKey: lap.lapId, valueLabel: 'Speed' }
+                if (curves.length > 0) {
+                    heatmapSeries.push({
+                        id: `speed_${g}`,
+                        baseName: seriesLabel,
+                        label: seriesLabel,
+                        group: g,
+                        color,
+                        yaxis: 'y',
+                        visible: true,
+                        curves
                     });
                 }
-            });
+            } else {
+                const lapsToSpeed = sortLapsByTime(laps);
+                lapsToSpeed.forEach((lap, i) => {
+                    const x = [];
+                    const y = [];
+                    const points = lap.points;
+
+                    for (let j = 0; j < points.length; j += 4) {
+                        const p = points[j];
+                        const d = p.dist;
+                        if (d < 0) continue;
+                        if (d > maxDist + 10) break;
+
+                        x.push(d);
+                        y.push(p.speed);
+                        if (d >= currentRange[0] && d <= currentRange[1] && typeof p.speed === 'number' && !isNaN(p.speed)) {
+                            if (p.speed < hmMin) hmMin = p.speed;
+                            if (p.speed > hmMax) hmMax = p.speed;
+                        }
+                    }
+
+                    if (x.length > 0) {
+                        const alpha = getLapAlpha(i, lapsToSpeed.length, baseAlpha);
+                        state.bottomPlotIndices['plot-area-speed'][lap.lapId] = state.bottomPlotIndices['plot-area-speed'][lap.lapId] || [];
+                        state.bottomPlotIndices['plot-area-speed'][lap.lapId].push(data.length);
+                        data.push({
+                            x: x, y: y, mode: 'lines',
+                            name: formatSpeedLabel(lap, suffix),
+                            line: { color: hexToRgba(color, alpha), width: 2, dash: 'solid' },
+                            hoverinfo: 'none',
+                            meta: { lapNum: lap.lap_num, isOutlap: !!lap.is_outlap, sessionId: lap.sessionId || lap.session_id, lapKey: lap.lapId, valueLabel: 'Speed' }
+                        });
+                    }
+                });
+            }
         });
 
-        const currentRange = (state.globalTelemetryXRange && state.globalTelemetryXRange.length === 2)
-            ? state.globalTelemetryXRange
-            : (state.trackData && state.trackData.lap_length ? [0, state.trackData.lap_length] : [0, 1000]);
+        const useHeatmap = heatmapSeries.length > 0;
+        if (useHeatmap) {
+            if (data.length === 0) {
+                const s0 = heatmapSeries[0];
+                data.push({
+                    x: [null], y: [null], mode: 'lines',
+                    name: s0.baseName,
+                    line: { color: hexToRgba(s0.color, 1.0), width: 2, dash: 'solid' },
+                    hoverinfo: 'none',
+                    showlegend: false,
+                    meta: { isHeatmapScaffold: true }
+                });
+            }
+        } else {
+            clearPlotHeatmap(targetEl);
+        }
 
         const layout = {
             uirevision: `${currentRange[0]}_${currentRange[1]}`,
@@ -1688,14 +1862,29 @@ export function renderSpeedPlot() {
             ]
         };
 
+        if (useHeatmap && hmMin !== Infinity && hmMax !== -Infinity) {
+            const span = hmMax - hmMin;
+            const padding = Math.max(1, span * 0.1);
+            layout.yaxis.range = [Math.max(0, hmMin - padding), hmMax + padding];
+        }
+
         addCommonPlotElements(layout);
 
         const config = { responsive: true, displayModeBar: false, scrollZoom: true };
         if (!state.speedPlotInitialized) {
-            Plotly.newPlot(targetEl, data, layout, config);
+            const plotPromise = Plotly.newPlot(targetEl, data, layout, config);
             state.speedPlotInitialized = true;
+            if (useHeatmap) {
+                attachOrUpdatePlotHeatmap(targetEl, heatmapSeries);
+                if (plotPromise && typeof plotPromise.then === 'function') {
+                    plotPromise.then(() => renderPlotHeatmapCanvas(targetEl));
+                }
+            }
         } else {
             Plotly.react(targetEl, data, layout, config);
+            if (useHeatmap) {
+                attachOrUpdatePlotHeatmap(targetEl, heatmapSeries);
+            }
             updateSpeedYLim();
         }
         attachBottomPlotHover(targetEl);
@@ -1739,6 +1928,7 @@ export function renderSingleChannelPlot(activeTab) {
             }
 
             if (targetEl) {
+                clearPlotHeatmap(targetEl);
                 Plotly.purge(targetEl);
                 targetEl.innerHTML = `
                     <div style="display: flex; align-items: center; justify-content: center; height: 100%; color: #94a3b8; font-size: 14px;">
@@ -1772,6 +1962,7 @@ export function renderSingleChannelPlot(activeTab) {
                 .then(() => {
                     if (state.activePlotChannels.has(activeTab)) {
                         if (targetEl) {
+                            clearPlotHeatmap(targetEl);
                             Plotly.purge(targetEl);
                             targetEl.innerHTML = '';
                         }
@@ -1797,6 +1988,7 @@ export function renderSingleChannelPlot(activeTab) {
         get: () => activeTab,
         configurable: true
     });
+    const prevCollector = _activeHeatmapCollector;
     try {
         state.bottomPlotIndices = state.bottomPlotIndices || {};
         state.bottomPlotIndices[targetId] = {};
@@ -1806,13 +1998,19 @@ export function renderSingleChannelPlot(activeTab) {
         const activeGroups = state.getActiveGroups ? state.getActiveGroups().filter(g => state.isGroupVisible(g, 'map')) : ['A', 'B'];
         const mapSelections = state.getGroupSelections ? state.getGroupSelections('map') : state.groupSelections;
         const groupLapsMap = {};
+        let anyGroupUsesHeatmap = false;
         activeGroups.forEach(g => {
             const sel = (mapSelections && mapSelections[g]) || [];
-            groupLapsMap[g] = sortLapsByTime(Array.from(sel).map(id => {
+            const sorted = sortLapsByTime(Array.from(sel).map(id => {
                 const lap = state.lapDataLookup[id];
                 return lap ? { id, ...lap } : null;
-            }).filter(l => l && l.points));
+            }).filter(l => l && l.points && l.points.length > 0));
+            const groupUsesHeatmap = sorted.length >= HEATMAP_LAP_THRESHOLD;
+            if (groupUsesHeatmap) anyGroupUsesHeatmap = true;
+            groupLapsMap[g] = sorted.map(l => ({ ...l, _group: g, _useHeatmap: groupUsesHeatmap }));
         });
+
+        _activeHeatmapCollector = anyGroupUsesHeatmap ? new Map() : null;
 
         const currentRange = (state.globalTelemetryXRange && state.globalTelemetryXRange.length === 2)
             ? state.globalTelemetryXRange
@@ -1950,8 +2148,9 @@ export function renderSingleChannelPlot(activeTab) {
                 const dash = isA ? 'solid' : 'dash';
                 const width = isA ? 2 : 1.5;
                 const baseAlpha = isA ? 1.0 : 0.8;
+                const suffix = isA ? '' : ` (${g})`;
                 const color = getGroupColor(g);
-                laps.forEach((lap, i) => addTrace(data, lap, 'steering', hexToRgba(color, getLapAlpha(i, laps.length, baseAlpha)), width, dash));
+                laps.forEach((lap, i) => addTrace(data, lap, 'steering', hexToRgba(color, getLapAlpha(i, laps.length, baseAlpha)), width, dash, `Steering${suffix}`, 'y', false, 'Steering'));
             });
 
             let minSteer = Infinity;
@@ -1967,6 +2166,19 @@ export function renderSingleChannelPlot(activeTab) {
                     }
                 }
             });
+            if (_activeHeatmapCollector) {
+                _activeHeatmapCollector.forEach(series => {
+                    (series.curves || []).forEach(curve => {
+                        for (let i = 0; i < curve.y.length; i++) {
+                            const val = curve.y[i];
+                            if (typeof val === 'number' && !isNaN(val)) {
+                                if (val < minSteer) minSteer = val;
+                                if (val > maxSteer) maxSteer = val;
+                            }
+                        }
+                    });
+                });
+            }
             if (minSteer === Infinity || maxSteer === -Infinity) {
                 minSteer = -45;
                 maxSteer = 45;
@@ -2296,9 +2508,119 @@ export function renderSingleChannelPlot(activeTab) {
             });
         }
 
+        const heatmapSeries = _activeHeatmapCollector ? Array.from(_activeHeatmapCollector.values()) : [];
+        const useHeatmap = heatmapSeries.length > 0;
+        if (useHeatmap) {
+            const nonEmptyGroups = activeGroups.filter(g => (groupLapsMap[g] || []).length > 0);
+
+            const computeAxisInitRange = (axisName) => {
+                let yMin = Infinity;
+                let yMax = -Infinity;
+                data.forEach(t => {
+                    if (t.visible === false || t.visible === 'legendonly') return;
+                    if (t.meta && t.meta.isHeatmapScaffold) return;
+                    if ((t.yaxis || 'y') !== axisName) return;
+                    for (let k = 0; k < t.x.length; k++) {
+                        const tx = t.x[k];
+                        const ty = t.y[k];
+                        if (tx >= currentRange[0] && tx <= currentRange[1] && typeof ty === 'number' && !isNaN(ty)) {
+                            if (ty < yMin) yMin = ty;
+                            if (ty > yMax) yMax = ty;
+                        }
+                    }
+                });
+                heatmapSeries.forEach(s => {
+                    if (s.visible === false || s.visible === 'legendonly') return;
+                    if ((s.yaxis || 'y') !== axisName) return;
+                    (s.curves || []).forEach(c => {
+                        for (let k = 0; k < c.x.length; k++) {
+                            const cx = c.x[k];
+                            const cy = c.y[k];
+                            if (cx >= currentRange[0] && cx <= currentRange[1] && typeof cy === 'number' && !isNaN(cy)) {
+                                if (cy < yMin) yMin = cy;
+                                if (cy > yMax) yMax = cy;
+                            }
+                        }
+                    });
+                });
+                if (yMin === Infinity || yMax === -Infinity) return null;
+                const span = yMax - yMin;
+                const padding = Math.max(0.01, span * 0.1);
+                return [yMin - padding, yMax + padding];
+            };
+
+            // Precompute RGB keys of foreground individual line traces so overlapping same-hue
+            // heatmaps leave top luminance headroom for the crisp individual lines above them.
+            const foregroundRgbByAxis = new Set();
+            data.forEach(t => {
+                if (t.meta && t.meta.isHeatmapScaffold) return;
+                if (!t.line || !t.line.color) return;
+                const [r, g, b] = parseCssColorToRgb(t.line.color);
+                foregroundRgbByAxis.add(`${t.yaxis || 'y'}|${r},${g},${b}`);
+            });
+
+            heatmapSeries.forEach(s => {
+                if (nonEmptyGroups.length > 1 && s.groups && s.groups.size === 1) {
+                    const onlyGroup = Array.from(s.groups)[0];
+                    if (onlyGroup && !s.label.endsWith(` (${onlyGroup})`)) {
+                        s.label = `${s.label} (${onlyGroup})`;
+                    }
+                }
+                const rgbKey = `${s.yaxis || 'y'}|${s.rgb[0]},${s.rgb[1]},${s.rgb[2]}`;
+                if (foregroundRgbByAxis.has(rgbKey)) {
+                    s.maxBrightness = 0.72;
+                }
+
+                const hasLegendForBase = data.some(t =>
+                    t.showlegend && (t.name ? t.name.replace(/ \([A-Z]\)$/, '') : '') === s.baseName
+                );
+                const hasAxisTrace = data.some(t => (t.yaxis || 'y') === (s.yaxis || 'y'));
+                const needLegendScaffold = Boolean(layout.showlegend && s.yaxis === 'y' && !hasLegendForBase);
+
+                if (needLegendScaffold || !hasAxisTrace) {
+                    data.push({
+                        x: [null],
+                        y: [null],
+                        mode: 'lines',
+                        name: s.baseName,
+                        line: { color: s.color, width: 2, dash: 'solid' },
+                        hoverinfo: 'none',
+                        yaxis: s.yaxis === 'y' ? 'y' : s.yaxis,
+                        showlegend: needLegendScaffold,
+                        visible: s.visible,
+                        meta: { isHeatmapScaffold: true }
+                    });
+                }
+            });
+
+            if (layout.yaxis.autorange !== false && !layout.yaxis.range) {
+                const initY = computeAxisInitRange('y');
+                if (initY) {
+                    layout.yaxis.range = initY;
+                    layout.yaxis.autorange = false;
+                }
+            }
+            if (layout.yaxis2 && layout.yaxis2.autorange !== false && !layout.yaxis2.range) {
+                const initY2 = computeAxisInitRange('y2');
+                if (initY2) {
+                    layout.yaxis2.range = initY2;
+                    layout.yaxis2.autorange = false;
+                }
+            }
+        }
+
         addCommonPlotElements(layout);
         if (targetEl) {
-            Plotly.react(targetEl, data, layout, { responsive: true, displayModeBar: false, scrollZoom: true });
+            if (!useHeatmap) {
+                clearPlotHeatmap(targetEl);
+            }
+            const reactPromise = Plotly.react(targetEl, data, layout, { responsive: true, displayModeBar: false, scrollZoom: true });
+            if (useHeatmap) {
+                attachOrUpdatePlotHeatmap(targetEl, heatmapSeries);
+                if (reactPromise && typeof reactPromise.then === 'function') {
+                    reactPromise.then(() => renderPlotHeatmapCanvas(targetEl));
+                }
+            }
             const customGroupForLegend = isCustomGroup ? state.customPlotGroups.get(state.currentActivePlotTab) : null;
             const showCustomLegend = state.currentActivePlotTab === 'force' ||
                 state.currentActivePlotTab === 'gforce' ||
@@ -2334,6 +2656,15 @@ export function renderSingleChannelPlot(activeTab) {
                         state.plotTraceVisibility[activeTab][baseName] = nextVisible;
                     }
 
+                    if (gd._heatmapState && Array.isArray(gd._heatmapState.series)) {
+                        gd._heatmapState.series.forEach(s => {
+                            if (s.baseName === baseName) {
+                                s.visible = nextVisible;
+                            }
+                        });
+                        renderPlotHeatmapCanvas(gd);
+                    }
+
                     const updateIndices = [];
                     const updateVisible = [];
 
@@ -2356,6 +2687,7 @@ export function renderSingleChannelPlot(activeTab) {
             }
         }
     } finally {
+        _activeHeatmapCollector = prevCollector;
         Object.defineProperty(state, 'currentActivePlotTab', originalDescriptor);
     }
 }
@@ -2376,10 +2708,6 @@ export function addTrace(data, lap, field, color, width, dash = 'solid', customN
     state.bottomPlotIndices[plotId] = state.bottomPlotIndices[plotId] || {};
 
     const lapId = lap.lapId || lap.id;
-    if (lapId) {
-        state.bottomPlotIndices[plotId][lapId] = state.bottomPlotIndices[plotId][lapId] || [];
-        state.bottomPlotIndices[plotId][lapId].push(data.length);
-    }
 
     let visible = true;
     if (customName && currentTab && state.plotTraceVisibility && state.plotTraceVisibility[currentTab]) {
@@ -2387,6 +2715,51 @@ export function addTrace(data, lap, field, color, width, dash = 'solid', customN
         if (state.plotTraceVisibility[currentTab][baseName] !== undefined) {
             visible = state.plotTraceVisibility[currentTab][baseName];
         }
+    }
+
+    if (_activeHeatmapCollector !== null && lap._useHeatmap) {
+        const rgb = parseCssColorToRgb(color);
+        const pureColor = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+        const normAxis = yaxis === 'y' ? 'y' : yaxis;
+        const baseName = customName ? customName.replace(/ \([A-Z]\)$/, '') : field;
+        const seriesKey = `${normAxis}|${rgb[0]},${rgb[1]},${rgb[2]}|${baseName}`;
+
+        let entry = _activeHeatmapCollector.get(seriesKey);
+        if (!entry) {
+            const labelBase = valueLabel || baseName;
+            entry = {
+                id: seriesKey,
+                baseName,
+                label: labelBase,
+                color: pureColor,
+                rgb,
+                yaxis: normAxis,
+                visible,
+                groups: new Set(),
+                curves: []
+            };
+            _activeHeatmapCollector.set(seriesKey, entry);
+        }
+
+        if (lap._group) {
+            entry.groups.add(lap._group);
+        }
+        entry.curves.push({
+            lapId,
+            lapNum: lap.lap_num,
+            isOutlap: !!lap.is_outlap,
+            sessionId: lap.sessionId || lap.session_id,
+            group: lap._group || null,
+            dash,
+            x,
+            y
+        });
+        return;
+    }
+
+    if (lapId) {
+        state.bottomPlotIndices[plotId][lapId] = state.bottomPlotIndices[plotId][lapId] || [];
+        state.bottomPlotIndices[plotId][lapId].push(data.length);
     }
 
     const traceMeta = {
@@ -2440,11 +2813,22 @@ function _renderHover(gd, dist) {
     const px = xa.d2p(dist);
     if (!(px >= 0 && px <= xa._length)) return _hideHover(gd);
 
-    // Group values by lap, preserving trace order.
-    const laps = new Map();
     const hasY2 = !!fl.yaxis2;
+    const yaTop = (hasY2 && Number.isFinite(fl.yaxis2._offset))
+        ? Math.min(ya._offset, fl.yaxis2._offset)
+        : ya._offset;
+    const yaBottom = (hasY2 && Number.isFinite(fl.yaxis2._offset) && Number.isFinite(fl.yaxis2._length))
+        ? Math.max(ya._offset + ya._length, fl.yaxis2._offset + fl.yaxis2._length)
+        : ya._offset + ya._length;
+
+    const fmt = (v) => Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
+    const esc = (s) => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    let html = `<div style="color:#94a3b8;margin-bottom:2px;">${dist.toFixed(1)} m</div>`;
+
+    // Group individual trace values by lap, preserving trace order.
+    const laps = new Map();
     gd.data.forEach(trace => {
-        if (!trace.meta || trace.visible === 'legendonly' || trace.visible === false) return;
+        if (!trace.meta || trace.meta.isHeatmapScaffold || trace.visible === 'legendonly' || trace.visible === false) return;
         const v = _interpAt(trace.x, trace.y, dist);
         if (v === null) return;
         const key = `${trace.meta.sessionId || ''}|${trace.meta.lapKey ?? trace.meta.lapNum}`;
@@ -2457,11 +2841,10 @@ function _renderHover(gd, dist) {
         }
         laps.get(key).rows.push({ label, v, color: trace.line && trace.line.color });
     });
-    if (laps.size === 0) return _hideHover(gd);
 
-    const fmt = (v) => Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
-    const esc = (s) => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-    let html = `<div style="color:#94a3b8;margin-bottom:2px;">${dist.toFixed(1)} m</div>`;
+    const hmRows = gd._heatmapState ? computeHeatmapHoverStats(gd, dist) : [];
+    if (laps.size === 0 && hmRows.length === 0) return _hideHover(gd);
+
     laps.forEach(({ meta, rows }) => {
         const sColor = getSessionColor(meta.sessionId);
         const name = meta.isOutlap ? 'Outlap' : `Lap ${meta.lapNum}`;
@@ -2469,19 +2852,43 @@ function _renderHover(gd, dist) {
             rows.map(r => `<span style="color:${r.color || '#e2e8f0'};">${esc(r.label)} ${fmt(r.v)}</span>`).join(' &nbsp;') +
             '</div>';
     });
+
+    hmRows.forEach(row => {
+        let rowLabel = row.label;
+        if (hasY2) {
+            const axTitle = (row.yaxis === 'y2' ? fl.yaxis2 : fl.yaxis).title;
+            const t = axTitle && (axTitle.text || axTitle);
+            if (typeof t === 'string' && t && !rowLabel.includes('(')) {
+                rowLabel += ` (${t.split(' ')[0]})`;
+            }
+        }
+        let activeHtml = '';
+        if (row.activeVal !== null && row.activeLapMeta) {
+            const sColor = getSessionColor(row.activeLapMeta.sessionId);
+            const lapName = row.activeLapMeta.isOutlap ? 'Outlap' : `L${row.activeLapMeta.lapNum}`;
+            activeHtml = ` <span style="color:${sColor};font-weight:600;">· ${esc(lapName)}: ${fmt(row.activeVal)}</span>`;
+        }
+        html += `<div>` +
+            `<span style="color:${row.color || '#e2e8f0'};font-weight:600;">${esc(rowLabel)}</span> ` +
+            `<span style="color:#f8fafc;font-weight:600;">${fmt(row.median)}</span> ` +
+            `<span style="color:#94a3b8;">(${fmt(row.low)}–${fmt(row.high)}, n=${row.count})</span>` +
+            activeHtml +
+            `</div>`;
+    });
+
     tip.innerHTML = html;
 
     const lineX = xa._offset + px;
     line.style.left = `${lineX}px`;
-    line.style.top = `${ya._offset}px`;
-    line.style.height = `${ya._length}px`;
+    line.style.top = `${yaTop}px`;
+    line.style.height = `${Math.max(0, yaBottom - yaTop)}px`;
     line.style.display = 'block';
 
     tip.style.display = 'block';
     const tw = tip.offsetWidth;
     const left = (lineX + 12 + tw > gd.clientWidth) ? lineX - 12 - tw : lineX + 12;
     tip.style.left = `${Math.max(0, left)}px`;
-    tip.style.top = `${ya._offset + 4}px`;
+    tip.style.top = `${yaTop + 4}px`;
 }
 
 function _broadcastHover(dist) {
@@ -2525,10 +2932,16 @@ export function attachBottomPlotHover(gd) {
         const fl = gd._fullLayout;
         if (!fl || !fl.xaxis || !gd.data) return _broadcastHover(null);
         const xa = fl.xaxis, ya = fl.yaxis;
+        const yaTop = (fl.yaxis2 && Number.isFinite(fl.yaxis2._offset))
+            ? Math.min(ya._offset, fl.yaxis2._offset)
+            : ya._offset;
+        const yaBottom = (fl.yaxis2 && Number.isFinite(fl.yaxis2._offset) && Number.isFinite(fl.yaxis2._length))
+            ? Math.max(ya._offset + ya._length, fl.yaxis2._offset + fl.yaxis2._length)
+            : ya._offset + ya._length;
         const rect = gd.getBoundingClientRect();
         const px = ev.clientX - rect.left - xa._offset;
         const py = ev.clientY - rect.top;
-        if (px < 0 || px > xa._length || py < ya._offset || py > ya._offset + ya._length) return _broadcastHover(null);
+        if (px < 0 || px > xa._length || py < yaTop || py > yaBottom) return _broadcastHover(null);
         _broadcastHover(xa.p2d(px));
     });
 }
@@ -2612,6 +3025,7 @@ export function _syncPlotsFrame() {
     }
     if (state.deltaPlotVisible) plotIds.push('plot-area-delta');
     if (state.speedPlotVisible) plotIds.push('plot-area-speed');
+    plotIds.forEach(id => syncPlotHeatmapIfNeeded(id));
     if (plotIds.length < 2) return;
 
     let sourceRange = null;
@@ -2690,7 +3104,7 @@ export function updateDeltaYLim(skipRelayoutIfDragging = false) {
     let min = Infinity;
     let max = -Infinity;
     gd.data.forEach(trace => {
-        if (trace.name === 'DEBUG_DIAGONAL') return;
+        if (trace.name === 'DEBUG_DIAGONAL' || (trace.meta && trace.meta.isHeatmapScaffold)) return;
         for (let i = 0; i < trace.x.length; i++) {
             const x = trace.x[i];
             if (x >= range[0] && x <= range[1]) {
@@ -2702,6 +3116,11 @@ export function updateDeltaYLim(skipRelayoutIfDragging = false) {
             }
         }
     });
+    if (gd._heatmapState) {
+        const bounds = getHeatmapVisibleYBounds(gd, range);
+        if (bounds.min < min) min = bounds.min;
+        if (bounds.max > max) max = bounds.max;
+    }
 
     if (min !== Infinity && max !== -Infinity) {
         const span = max - min;
@@ -2719,7 +3138,14 @@ export function updateDeltaYLim(skipRelayoutIfDragging = false) {
         // because calling relayout (even for Y) during a drag causes Plotly to double-apply offsets.
         if (skipRelayoutIfDragging) return;
 
-        Plotly.relayout(gd, { 'yaxis.range': newRange });
+        const relayoutRes = Plotly.relayout(gd, { 'yaxis.range': newRange });
+        if (gd._heatmapState) {
+            if (relayoutRes && typeof relayoutRes.then === 'function') {
+                relayoutRes.then(() => renderPlotHeatmapCanvas(gd));
+            } else {
+                renderPlotHeatmapCanvas(gd);
+            }
+        }
     }
 }
 
@@ -2774,19 +3200,23 @@ export function initExpandablePlots() {
         const newHeight = Math.max(100, Math.min(600, content.offsetHeight + dy));
         content.style.height = newHeight + 'px';
 
+        const resizePlot = (gd) => {
+            if (gd && gd._fullLayout && gd.offsetParent !== null) {
+                Plotly.Plots.resize(gd);
+                if (gd._heatmapState) renderPlotHeatmapCanvas(gd);
+            }
+        };
+
         if (state.activePlotChannels) {
             state.activePlotChannels.forEach(tab => {
-                const gd = document.getElementById('plot-area-' + tab);
-                if (gd && gd._fullLayout && gd.offsetParent !== null) Plotly.Plots.resize(gd);
+                resizePlot(document.getElementById('plot-area-' + tab));
             });
         }
         if (state.deltaPlotVisible) {
-            const gd = document.getElementById('plot-area-delta');
-            if (gd && gd._fullLayout && gd.offsetParent !== null) Plotly.Plots.resize(gd);
+            resizePlot(document.getElementById('plot-area-delta'));
         }
         if (state.speedPlotVisible) {
-            const gd = document.getElementById('plot-area-speed');
-            if (gd && gd._fullLayout && gd.offsetParent !== null) Plotly.Plots.resize(gd);
+            resizePlot(document.getElementById('plot-area-speed'));
         }
     });
 
@@ -2794,19 +3224,22 @@ export function initExpandablePlots() {
         if (isResizingPlots) {
             isResizingPlots = false;
             document.body.style.cursor = '';
+            const resizePlot = (gd) => {
+                if (gd && gd._fullLayout && gd.offsetParent !== null) {
+                    Plotly.Plots.resize(gd);
+                    if (gd._heatmapState) renderPlotHeatmapCanvas(gd);
+                }
+            };
             if (state.activePlotChannels) {
                 state.activePlotChannels.forEach(tab => {
-                    const gd = document.getElementById('plot-area-' + tab);
-                    if (gd && gd._fullLayout && gd.offsetParent !== null) Plotly.Plots.resize(gd);
+                    resizePlot(document.getElementById('plot-area-' + tab));
                 });
             }
             if (state.deltaPlotVisible) {
-                const gd = document.getElementById('plot-area-delta');
-                if (gd && gd._fullLayout && gd.offsetParent !== null) Plotly.Plots.resize(gd);
+                resizePlot(document.getElementById('plot-area-delta'));
             }
             if (state.speedPlotVisible) {
-                const gd = document.getElementById('plot-area-speed');
-                if (gd && gd._fullLayout && gd.offsetParent !== null) Plotly.Plots.resize(gd);
+                resizePlot(document.getElementById('plot-area-speed'));
             }
         }
     });
@@ -2823,6 +3256,7 @@ export function updateSpeedYLim(skipRelayoutIfDragging = false) {
     let min = Infinity;
     let max = -Infinity;
     gd.data.forEach(trace => {
+        if (trace.meta && trace.meta.isHeatmapScaffold) return;
         for (let i = 0; i < trace.x.length; i++) {
             const x = trace.x[i];
             if (x >= range[0] && x <= range[1]) {
@@ -2834,6 +3268,11 @@ export function updateSpeedYLim(skipRelayoutIfDragging = false) {
             }
         }
     });
+    if (gd._heatmapState) {
+        const bounds = getHeatmapVisibleYBounds(gd, range);
+        if (bounds.min < min) min = bounds.min;
+        if (bounds.max > max) max = bounds.max;
+    }
 
     if (min !== Infinity && max !== -Infinity) {
         const span = max - min;
@@ -2848,10 +3287,17 @@ export function updateSpeedYLim(skipRelayoutIfDragging = false) {
 
         if (skipRelayoutIfDragging) return;
 
-        Plotly.relayout(gd, {
+        const relayoutRes = Plotly.relayout(gd, {
             'yaxis.range': newRange,
             'yaxis.autorange': false
         });
+        if (gd._heatmapState) {
+            if (relayoutRes && typeof relayoutRes.then === 'function') {
+                relayoutRes.then(() => renderPlotHeatmapCanvas(gd));
+            } else {
+                renderPlotHeatmapCanvas(gd);
+            }
+        }
     }
 }
 
@@ -2867,11 +3313,12 @@ export function updateChannelYLim(tab, skipRelayoutIfDragging = false) {
     const range = state.globalTelemetryXRange;
     if (!range || range.length < 2) return;
 
-    const getMinMax = (traces) => {
+    const getMinMax = (traces, axisName = null) => {
         let min = Infinity;
         let max = -Infinity;
         traces.forEach(trace => {
             if (trace.visible === 'legendonly' || trace.visible === false) return;
+            if (trace.meta && trace.meta.isHeatmapScaffold) return;
             for (let i = 0; i < trace.x.length; i++) {
                 const x = trace.x[i];
                 if (x >= range[0] && x <= range[1]) {
@@ -2883,7 +3330,21 @@ export function updateChannelYLim(tab, skipRelayoutIfDragging = false) {
                 }
             }
         });
+        if (gd._heatmapState) {
+            const hmBounds = getHeatmapVisibleYBounds(gd, range, axisName);
+            if (hmBounds.min < min) min = hmBounds.min;
+            if (hmBounds.max > max) max = hmBounds.max;
+        }
         return { min, max };
+    };
+
+    const syncHeatmapAfterRelayout = (relayoutRes) => {
+        if (!gd._heatmapState) return;
+        if (relayoutRes && typeof relayoutRes.then === 'function') {
+            relayoutRes.then(() => renderPlotHeatmapCanvas(gd));
+        } else {
+            renderPlotHeatmapCanvas(gd);
+        }
     };
 
     if (tab === 'steering') {
@@ -2902,24 +3363,32 @@ export function updateChannelYLim(tab, skipRelayoutIfDragging = false) {
             }
             const isDiff = !cur || Math.abs(cur[0] - newRange[0]) + Math.abs(cur[1] - newRange[1]) >= 0.01;
             if (isDiff && !skipRelayoutIfDragging) {
-                Plotly.relayout(gd, {
+                const relayoutRes = Plotly.relayout(gd, {
                     'yaxis.range': newRange,
                     'yaxis.autorange': false,
                     'yaxis.tickmode': 'array',
                     'yaxis.tickvals': tickvals,
                     'yaxis.ticktext': ticktext
                 });
+                syncHeatmapAfterRelayout(relayoutRes);
             }
         }
         return;
     }
 
-    if (tab === 'patch_vel' || (customGroup && gd.data.some(t => t.yaxis === 'y2'))) {
+    const hasY2Series = tab === 'patch_vel' || Boolean(
+        customGroup && (
+            gd.data.some(t => t.yaxis === 'y2') ||
+            (gd._heatmapState && Array.isArray(gd._heatmapState.series) && gd._heatmapState.series.some(s => s.yaxis === 'y2'))
+        )
+    );
+
+    if (hasY2Series) {
         const latTraces = gd.data.filter(t => !t.yaxis || t.yaxis === 'y');
         const lonTraces = gd.data.filter(t => t.yaxis === 'y2');
 
-        const latBounds = getMinMax(latTraces);
-        const lonBounds = getMinMax(lonTraces);
+        const latBounds = getMinMax(latTraces, 'y');
+        const lonBounds = getMinMax(lonTraces, 'y2');
 
         const update = {};
         let needsUpdate = false;
@@ -2957,7 +3426,8 @@ export function updateChannelYLim(tab, skipRelayoutIfDragging = false) {
         }
 
         if (needsUpdate && !skipRelayoutIfDragging) {
-            Plotly.relayout(gd, update);
+            const relayoutRes = Plotly.relayout(gd, update);
+            syncHeatmapAfterRelayout(relayoutRes);
         }
     } else {
         const bounds = getMinMax(gd.data);
@@ -2972,10 +3442,11 @@ export function updateChannelYLim(tab, skipRelayoutIfDragging = false) {
             }
             const isDiff = !cur || Math.abs(cur[0] - newRange[0]) + Math.abs(cur[1] - newRange[1]) >= 0.01;
             if (isDiff && !skipRelayoutIfDragging) {
-                Plotly.relayout(gd, {
+                const relayoutRes = Plotly.relayout(gd, {
                     'yaxis.range': newRange,
                     'yaxis.autorange': false
                 });
+                syncHeatmapAfterRelayout(relayoutRes);
             }
         }
     }
@@ -3060,7 +3531,16 @@ export function updateExpandablePlotsVisibility() {
                 if (gd && gd._fullLayout && typeof gd.emit === 'function' && gd.offsetParent !== null && window.Plotly && window.Plotly.Plots) {
                     Plotly.Plots.resize(gd);
                     if (range && range.length === 2) {
-                        Plotly.relayout(gd, { 'xaxis.range': range, 'xaxis.autorange': false });
+                        const relayoutRes = Plotly.relayout(gd, { 'xaxis.range': range, 'xaxis.autorange': false });
+                        if (gd._heatmapState) {
+                            if (relayoutRes && typeof relayoutRes.then === 'function') {
+                                relayoutRes.then(() => renderPlotHeatmapCanvas(gd));
+                            } else {
+                                renderPlotHeatmapCanvas(gd);
+                            }
+                        }
+                    } else if (gd._heatmapState) {
+                        renderPlotHeatmapCanvas(gd);
                     }
                 }
             });
@@ -3081,8 +3561,11 @@ export function togglePlot(plotName) {
         if (state.activePlotChannels.has(channel)) {
             state.activePlotChannels.delete(channel);
             const targetArea = document.getElementById('plot-area-' + channel);
-            if (targetArea && typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
-                window.Plotly.purge(targetArea);
+            if (targetArea) {
+                clearPlotHeatmap(targetArea);
+                if (typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
+                    window.Plotly.purge(targetArea);
+                }
             }
         } else {
             state.activePlotChannels.add(channel);
@@ -3095,8 +3578,11 @@ export function togglePlot(plotName) {
 export function setVisiblePlots(plotNames) {
     state.activePlotChannels.forEach(channel => {
         const targetArea = document.getElementById('plot-area-' + channel);
-        if (targetArea && typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
-            window.Plotly.purge(targetArea);
+        if (targetArea) {
+            clearPlotHeatmap(targetArea);
+            if (typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
+                window.Plotly.purge(targetArea);
+            }
         }
     });
     state.activePlotChannels.clear();
@@ -3430,8 +3916,11 @@ export function updateTabAvailability() {
             if (!isChannelAvailable(target)) {
                 state.activePlotChannels.delete(target);
                 const targetArea = document.getElementById('plot-area-' + target);
-                if (targetArea && typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
-                    window.Plotly.purge(targetArea);
+                if (targetArea) {
+                    clearPlotHeatmap(targetArea);
+                    if (typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
+                        window.Plotly.purge(targetArea);
+                    }
                 }
                 changed = true;
             }

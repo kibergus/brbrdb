@@ -17,7 +17,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { findSegmentIndex, getPointAtDistance, getPointsAtDistancesMonotonic, getSpeedAtDistance, precalculateLapData, getMinSpeedInRange, fetchTelemetryChannel } from './telemetry.js';
-import { getSteeringTicks, addTrace, renderSpeedPlot, renderDeltaPlot } from './plots_sync.js';
+import { getSteeringTicks, addTrace, renderSpeedPlot, renderDeltaPlot, renderSingleChannelPlot } from './plots_sync.js';
 import { state } from './state.js';
 
 describe('telemetry.js', () => {
@@ -571,6 +571,139 @@ describe('telemetry.js', () => {
             renderDeltaPlot();
             expect(mockPurge).toHaveBeenCalledWith(deltaEl);
             expect(mockNewPlot).not.toHaveBeenCalled();
+        });
+
+        it('switches between individual line traces (<= 4 laps) and heatmap (>= 5 laps) independently per group', () => {
+            const pedalsEl = { id: 'plot-area-pedals', on: vi.fn(), querySelector: vi.fn(() => null) };
+            document.getElementById = vi.fn(id => {
+                if (id === 'plot-area-speed') return speedEl;
+                if (id === 'plot-area-delta') return deltaEl;
+                if (id === 'plot-area-pedals') return pedalsEl;
+                return null;
+            });
+
+            const mkLap = (num, offset) => ({
+                lap_num: num,
+                lap_time: `0:${50 + num}.000`,
+                points: Array.from({ length: 10 }, (_, i) => ({
+                    dist: i * 20,
+                    speed: 65 + offset + i,
+                    time: i * 0.5 + offset * 0.05,
+                    throttle: i >= 4 ? 100 : 10,
+                    brake: i < 4 ? 80 : 0
+                }))
+            });
+
+            state.allSessionsData = [{ session_id: 's1', columns: ['speed', 'throttle', 'brake'] }];
+            state.lapDataLookup = {};
+            for (let k = 1; k <= 12; k++) {
+                state.lapDataLookup[`lap${k}`] = mkLap(k, k - 1);
+            }
+            state.fastestGroupALap = state.lapDataLookup.lap1;
+            state.fastestGroupALapId = 'lap1';
+            state.fastestSelectedLap = state.lapDataLookup.lap1;
+            state.fastestSelectedLapId = 'lap1';
+
+            // Case 1: Group A has 4 laps, Group B has 4 laps (both <= 4) -> all individual line traces, even though total = 8
+            state.groupSelectionsMap = {
+                A: new Set(['lap1', 'lap2', 'lap3', 'lap4']),
+                B: new Set(['lap5', 'lap6', 'lap7', 'lap8'])
+            };
+            state.groupASelection = state.groupSelectionsMap.A;
+            state.groupBSelection = state.groupSelectionsMap.B;
+
+            renderSpeedPlot();
+            renderDeltaPlot();
+            renderSingleChannelPlot('pedals');
+
+            expect(speedEl._heatmapState).toBeUndefined();
+            expect(deltaEl._heatmapState).toBeUndefined();
+            expect(pedalsEl._heatmapState).toBeUndefined();
+            // 8 laps * 2 channels (Throttle + Brake) = 16 line traces
+            expect(mockReact.mock.calls[0][1].length).toBe(16);
+
+            // Case 2: Hybrid — Group A has 2 laps (<= 4, lines) and Group B has 6 laps (>= 5, heatmap)
+            state.groupSelectionsMap = {
+                A: new Set(['lap1', 'lap2']),
+                B: new Set(['lap5', 'lap6', 'lap7', 'lap8', 'lap9', 'lap10'])
+            };
+            state.groupASelection = state.groupSelectionsMap.A;
+            state.groupBSelection = state.groupSelectionsMap.B;
+            mockReact.mockClear();
+
+            renderSpeedPlot();
+            renderDeltaPlot();
+            renderSingleChannelPlot('pedals');
+
+            // Speed: 2 individual orange traces for Group A + 1 sky-blue heatmap series (6 laps) for Group B
+            const speedDataHybrid = mockReact.mock.calls[0][1];
+            expect(speedDataHybrid.length).toBe(2);
+            expect(speedDataHybrid.map(t => t.name)).toEqual(['Lap 1', 'Lap 2']);
+            expect(speedEl._heatmapState).toBeDefined();
+            expect(speedEl._heatmapState.series.length).toBe(1);
+            expect(speedEl._heatmapState.series[0].label).toBe('Speed (B)');
+            expect(speedEl._heatmapState.series[0].curves.length).toBe(6);
+
+            // Delta: 1 individual orange trace (Lap 2 vs Lap 1 ref) for Group A + 1 sky-blue heatmap series (6 laps) for Group B
+            const deltaDataHybrid = mockReact.mock.calls[1][1];
+            expect(deltaDataHybrid.length).toBe(1);
+            expect(deltaDataHybrid[0].name).toBe('Lap 2');
+            expect(deltaEl._heatmapState).toBeDefined();
+            expect(deltaEl._heatmapState.series.length).toBe(1);
+            expect(deltaEl._heatmapState.series[0].label).toBe('Δt (B)');
+            expect(deltaEl._heatmapState.series[0].curves.length).toBe(6);
+
+            // Pedals: 4 individual traces for Group A (2 laps * 2 channels) + 2 heatmap series (Throttle (B), Brake (B)) for Group B
+            const pedalsDataHybrid = mockReact.mock.calls[2][1];
+            expect(pedalsDataHybrid.length).toBe(4);
+            expect(pedalsEl._heatmapState).toBeDefined();
+            expect(pedalsEl._heatmapState.series.length).toBe(2);
+            expect(pedalsEl._heatmapState.series[0].label).toBe('Throttle (B)');
+            expect(pedalsEl._heatmapState.series[0].rgb).toEqual([34, 197, 94]);
+            expect(pedalsEl._heatmapState.series[0].curves.length).toBe(6);
+            expect(pedalsEl._heatmapState.series[0].maxBrightness).toBeCloseTo(0.72, 2);
+            expect(pedalsEl._heatmapState.series[1].label).toBe('Brake (B)');
+            expect(pedalsEl._heatmapState.series[1].rgb).toEqual([239, 68, 68]);
+            expect(pedalsEl._heatmapState.series[1].curves.length).toBe(6);
+
+            // Case 3: Both Group A (5 laps) and Group B (6 laps) have >= 5 laps -> both render as heatmaps
+            state.groupSelectionsMap = {
+                A: new Set(['lap1', 'lap2', 'lap3', 'lap4', 'lap11']),
+                B: new Set(['lap5', 'lap6', 'lap7', 'lap8', 'lap9', 'lap10'])
+            };
+            state.groupASelection = state.groupSelectionsMap.A;
+            state.groupBSelection = state.groupSelectionsMap.B;
+            mockReact.mockClear();
+
+            renderSpeedPlot();
+            renderDeltaPlot();
+            renderSingleChannelPlot('pedals');
+
+            expect(speedEl._heatmapState.series.length).toBe(2);
+            expect(speedEl._heatmapState.series[0].curves.length).toBe(5);
+            expect(speedEl._heatmapState.series[1].curves.length).toBe(6);
+            expect(deltaEl._heatmapState.series.length).toBe(2);
+            expect(deltaEl._heatmapState.series[0].curves.length).toBe(5);
+            expect(deltaEl._heatmapState.series[1].curves.length).toBe(6);
+            expect(pedalsEl._heatmapState.series.length).toBe(2);
+            expect(pedalsEl._heatmapState.series[0].label).toBe('Throttle');
+            expect(pedalsEl._heatmapState.series[0].curves.length).toBe(11);
+
+            // Case 4: Dropping both groups back to <= 4 laps clears heatmap state cleanly
+            state.groupSelectionsMap = {
+                A: new Set(['lap1', 'lap2']),
+                B: new Set(['lap5', 'lap6', 'lap7'])
+            };
+            state.groupASelection = state.groupSelectionsMap.A;
+            state.groupBSelection = state.groupSelectionsMap.B;
+
+            renderSpeedPlot();
+            renderDeltaPlot();
+            renderSingleChannelPlot('pedals');
+
+            expect(speedEl._heatmapState).toBeUndefined();
+            expect(deltaEl._heatmapState).toBeUndefined();
+            expect(pedalsEl._heatmapState).toBeUndefined();
         });
     });
 });

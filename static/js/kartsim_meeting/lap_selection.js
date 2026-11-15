@@ -28,6 +28,7 @@ import { debouncedUpdateURL } from './url_sync.js';
 import { GROUP_PALETTE, getGroupColor, hexToRgba } from './palette.js';
 import { setActiveAgentOverlays, toggleAgentOverlay } from './agent_overlays.js';
 import { normalizePlotGroupId, closePlotFolderPopover } from './plot_toolbar.js';
+import { setPlotHeatmapHighlightLap } from './plot_heatmap.js';
 
 export function showRightPanelTab(tabId) {
     state.activeRightTab = tabId;
@@ -1375,6 +1376,10 @@ export function highlightLap(lapId, active) {
 function highlightBottomPlotTraces(plotId, activeLapId) {
     const gd = document.getElementById(plotId);
     if (!gd || !gd._fullLayout || !gd.data) return;
+    setPlotHeatmapHighlightLap(gd, activeLapId);
+
+    const hasRealTraces = gd.data.some(t => !(t && t.meta && t.meta.isHeatmapScaffold));
+    if (!hasRealTraces) return;
 
     const indicesMap = state.bottomPlotIndices[plotId] || {};
     const targetIndices = indicesMap[activeLapId] || [];
@@ -1391,6 +1396,13 @@ function highlightBottomPlotTraces(plotId, activeLapId) {
         }
         if (trace.originalWidth === undefined && trace.line && trace.line.width) {
             trace.originalWidth = trace.line.width;
+        }
+
+        if (trace.meta && trace.meta.isHeatmapScaffold) {
+            opacities.push(1.0);
+            widths.push(trace.originalWidth !== undefined ? trace.originalWidth : 2.0);
+            colors.push(trace.originalColor || (trace.line && trace.line.color));
+            continue;
         }
 
         const isActiveTrace = targetIndices.includes(i);
