@@ -36,7 +36,7 @@ GOLDEN_TESTS = [
     },
     {
         'name': 'violin_reverse',
-        'url': '/violin_plot/fat_world_finals/cadet/2025-12-13/Willow Springs reverse/20_03_final_2.png',
+        'url': '/violin_plot/fat_world_finals/cadet/2025-12-13/Willow Springs Reverse/20_03_final_2.png',
     },
     {
         'name': 'gap_default',
@@ -55,7 +55,7 @@ GOLDEN_TESTS = [
     },
     {
         'name': 'gap_reverse',
-        'url': '/gap_plot.png?session=fat_world_finals/cadet/2025-12-13/Willow Springs reverse/20_03_final_2',
+        'url': '/gap_plot.png?session=fat_world_finals/cadet/2025-12-13/Willow Springs Reverse/20_03_final_2',
     },
     {
         'name': 'combined_default',
