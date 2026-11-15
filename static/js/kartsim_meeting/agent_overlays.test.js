@@ -20,6 +20,10 @@ import { state } from './state.js';
 import {
     buildColormapLut,
     sampleColormapHex,
+    interpolateCursorSample,
+    cursorChannelFieldKey,
+    registerBuiltinSessionOverlays,
+    updateCursorOverlays,
     syncAgentOverlaysManifest,
     setActiveAgentOverlays,
     toggleAgentOverlay,
@@ -93,10 +97,25 @@ function createMockElement(tagName, registry) {
 
     if (String(tagName).toLowerCase() === 'canvas') {
         el._putImageDataCalls = [];
+        el._drawOps = [];
         el.getContext = vi.fn(() => ({
-            clearRect: vi.fn(),
+            clearRect: vi.fn((...args) => { el._drawOps.push(['clearRect', ...args]); }),
             createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
-            putImageData: (imgData, x, y) => { el._putImageDataCalls.push({ imgData, x, y }); }
+            putImageData: (imgData, x, y) => { el._putImageDataCalls.push({ imgData, x, y }); },
+            save: vi.fn(() => { el._drawOps.push(['save']); }),
+            restore: vi.fn(() => { el._drawOps.push(['restore']); }),
+            beginPath: vi.fn(() => { el._drawOps.push(['beginPath']); }),
+            closePath: vi.fn(() => { el._drawOps.push(['closePath']); }),
+            moveTo: vi.fn((x, y) => { el._drawOps.push(['moveTo', x, y]); }),
+            lineTo: vi.fn((x, y) => { el._drawOps.push(['lineTo', x, y]); }),
+            arc: vi.fn((x, y, r) => { el._drawOps.push(['arc', x, y, r]); }),
+            stroke: vi.fn(() => { el._drawOps.push(['stroke']); }),
+            fill: vi.fn(() => { el._drawOps.push(['fill']); }),
+            fillRect: vi.fn((...args) => { el._drawOps.push(['fillRect', ...args]); }),
+            strokeRect: vi.fn((...args) => { el._drawOps.push(['strokeRect', ...args]); }),
+            fillText: vi.fn((txt) => { el._drawOps.push(['fillText', txt]); }),
+            setLineDash: vi.fn(),
+            measureText: vi.fn((txt) => ({ width: String(txt || '').length * 7 }))
         }));
     }
     return el;
@@ -400,6 +419,175 @@ describe('agent_overlays.js', () => {
 
         const plasmaHex = sampleColormapHex('plasma', 0.0);
         expect(plasmaHex).toBe('#0d0887');
+    });
+
+    it('interpolates cursor samples with 360-deg and signed +-180-deg wrapping and strict null gap preservation', () => {
+        const pts = [
+            { dist: 0, lat: 51.3, lng: 0.5, hdg: 358, yawOff: 179, val: 10 },
+            { dist: 10, lat: 51.301, lng: 0.502, hdg: 2, yawOff: -179, val: 20 },
+            { dist: 20, lat: 51.302, lng: 0.504, hdg: null, yawOff: null, val: null }
+        ];
+
+        const mid = interpolateCursorSample(pts, 5, ['hdg', 'yawOff', 'val'], ['hdg'], ['yawOff']);
+        expect(mid).not.toBeNull();
+        expect(mid.lat).toBeCloseTo(51.3005, 6);
+        expect(mid.val).toBeCloseTo(15, 6);
+        expect(mid.hdg).toBeCloseTo(0, 5);
+        expect(Math.abs(mid.yawOff)).toBeCloseTo(180, 5);
+
+        const ptsSigned = [
+            { dist: 0, lat: 51.3, lng: 0.5, yawOff: -170 },
+            { dist: 10, lat: 51.301, lng: 0.502, yawOff: 170 }
+        ];
+        const q1 = interpolateCursorSample(ptsSigned, 2.5, ['yawOff'], [], ['yawOff']);
+        expect(q1.yawOff).toBeCloseTo(-175, 5);
+
+        // Must never bridge across a null/blink bracket into zero
+        const gap = interpolateCursorSample(pts, 15, ['hdg', 'yawOff', 'val'], ['hdg'], ['yawOff']);
+        expect(gap).not.toBeNull();
+        expect(gap.hdg).toBeNull();
+        expect(gap.yawOff).toBeNull();
+        expect(gap.val).toBeNull();
+
+        expect(interpolateCursorSample(pts, 30, ['val'])).toBeNull();
+    });
+
+    it('auto-registers built-in fixed-length gaze_sightline overlay without trail and breaks custom trail jumps', async () => {
+        const prevWindow = globalThis.window;
+        vi.stubGlobal('window', {
+            location: { origin: 'http://127.0.0.1', search: '' },
+            KART_CONFIG: { getTrackPointsUrl: 'http://127.0.0.1/api/telemetry?track=Willow&date=2026-11-15' }
+        });
+
+        const encodeDeltaChannel = (values, scale) => {
+            const count = values.length;
+            const buf = new ArrayBuffer(20 + count * 2);
+            const view = new DataView(buf);
+            const firstFinite = values.find((v) => v !== null && v !== undefined);
+            const offset = firstFinite !== undefined ? firstFinite : 0;
+            view.setFloat64(0, offset, true);
+            view.setFloat64(8, scale, true);
+            view.setUint32(16, count, true);
+            let currentQuantized = 0;
+            for (let i = 0; i < count; i++) {
+                const v = values[i];
+                if (v === null || v === undefined) {
+                    view.setInt16(20 + i * 2, -32768, true);
+                } else {
+                    const targetQuantized = Math.round((v - offset) / scale);
+                    view.setInt16(20 + i * 2, targetQuantized - currentQuantized, true);
+                    currentQuantized = targetQuantized;
+                }
+            }
+            return buf;
+        };
+
+        const lapPoints = [
+            { dist: 0, lat: 51.3000, lng: 0.5000 },
+            { dist: 25, lat: 51.3002, lng: 0.5001 },
+            { dist: 50, lat: 51.3004, lng: 0.5002 }
+        ];
+        state.allSessionsData = [{
+            session_id: 's1',
+            csv_file: 's1.csv',
+            columns: ['Time', 'Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch'],
+            laps: [{ lap_num: 1, start_idx: 0 }]
+        }];
+        state.lapDataLookup = { 's1-1': { lapId: 's1-1', lap_num: 1, points: lapPoints } };
+        state.getActiveGroups = () => ['A'];
+        state.isGroupVisible = () => true;
+        state.getGroupSelections = () => ({ A: new Set(['s1-1']) });
+        state.currentTargetDist = 25;
+        state._builtinGazeAutoInitialized = false;
+
+        vi.stubGlobal('fetch', vi.fn(async (url) => {
+            const parsed = new URL(String(url));
+            if (parsed.pathname === '/api/telemetry/channel') {
+                const channel = parsed.searchParams.get('channel');
+                if (channel === 'Gaze Heading') {
+                    return { ok: true, arrayBuffer: async () => encodeDeltaChannel([10.0, 12.0, 14.0], 0.01) };
+                }
+                if (channel === 'Gaze Yaw Offset') {
+                    return { ok: true, arrayBuffer: async () => encodeDeltaChannel([-2.0, 5.0, 8.0], 0.01) };
+                }
+            }
+            if (String(url).includes('/api/overlay?id=jump_trail')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        schema: 'brbr.cursor_overlay.v1',
+                        id: 'jump_trail',
+                        label: 'Jump Trail',
+                        render: 'cursor',
+                        angle_channels: ['Gaze Heading'],
+                        primitives: [
+                            {
+                                type: 'trail',
+                                heading_channel: 'Gaze Heading',
+                                length_m: 60,
+                                lookback_m: 50,
+                                step_m: 25,
+                                max_jump_m: 25
+                            }
+                        ]
+                    })
+                };
+            }
+            return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+        }));
+
+        registerBuiltinSessionOverlays();
+        expect(state.agentOverlays.has('gaze_sightline')).toBe(true);
+        expect(state.activeOverlayIds.has('gaze_sightline')).toBe(true);
+
+        // Sidecar manifest sync must not erase built-in gaze_sightline
+        await syncAgentOverlaysManifest([], [], '');
+        expect(state.agentOverlays.has('gaze_sightline')).toBe(true);
+
+        const entry = state.agentOverlays.get('gaze_sightline');
+        expect(entry.cursorOverlay).not.toBeNull();
+        expect(lapPoints[1][cursorChannelFieldKey('Gaze Heading')]).toBeCloseTo(12.0, 2);
+        const canvas = entry.cursorOverlay.canvas;
+        expect(canvas).not.toBeNull();
+        expect(canvas._drawOps.some((op) => op[0] === 'fillText' && String(op[1]).includes('+5°'))).toBe(true);
+
+        // Redraw at dist=50 and confirm only cone (2) + ray (1) lineTo ops exist (zero trail strokes)
+        canvas._drawOps.length = 0;
+        updateCursorOverlays(50);
+        expect(canvas._drawOps.some((op) => op[0] === 'fillText' && String(op[1]).includes('+8°'))).toBe(true);
+        expect(canvas._drawOps.filter((op) => op[0] === 'lineTo')).toHaveLength(3);
+
+        // Verify custom trail max_jump_m breaks subpath on >25m discontinuous jumps
+        lapPoints[0][cursorChannelFieldKey('Gaze Heading')] = 0.0;
+        lapPoints[1][cursorChannelFieldKey('Gaze Heading')] = 180.0;
+        lapPoints[2][cursorChannelFieldKey('Gaze Heading')] = 180.0;
+        await syncAgentOverlaysManifest(
+            [{
+                id: 'jump_trail',
+                label: 'Jump Trail',
+                render: 'cursor',
+                url: 'http://127.0.0.1:38472/api/overlay?id=jump_trail',
+                mtime: 1
+            }],
+            [],
+            'study'
+        );
+        await setActiveAgentOverlays(['jump_trail']);
+        const trailEntry = state.agentOverlays.get('jump_trail');
+        expect(trailEntry).toBeTruthy();
+        expect(trailEntry.cursorOverlay).not.toBeNull();
+        const trailCanvas = trailEntry.cursorOverlay.canvas;
+        expect(trailCanvas._drawOps.filter((op) => op[0] === 'moveTo').length).toBeGreaterThanOrEqual(2);
+
+        // Switching to a non-gaze session removes built-in preset cleanly
+        state.allSessionsData = [{ session_id: 's2', columns: ['Time', 'Speed'], laps: [] }];
+        registerBuiltinSessionOverlays();
+        expect(state.agentOverlays.has('gaze_sightline')).toBe(false);
+        expect(state.activeOverlayIds.has('gaze_sightline')).toBe(false);
+
+        if (prevWindow !== undefined) {
+            vi.stubGlobal('window', prevWindow);
+        }
     });
 });
 

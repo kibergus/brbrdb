@@ -26,7 +26,7 @@ import { renderStatsPlots } from './stats_plots.js';
 import { initMap, loadTrackPoints, calculateBoundsZoom, updateAllPolylineColors, getReferenceLap, updateDistanceMarker, setMapType, setTrajectoryColorMode, matchesRequestedLap, createLapPolylines } from './map.js';
 import { debouncedUpdateURL } from './url_sync.js';
 import { GROUP_PALETTE, getGroupColor, hexToRgba } from './palette.js';
-import { setActiveAgentOverlays, toggleAgentOverlay } from './agent_overlays.js';
+import { setActiveAgentOverlays, toggleAgentOverlay, refreshActiveCursorOverlays } from './agent_overlays.js';
 import { normalizePlotGroupId, closePlotFolderPopover } from './plot_toolbar.js';
 import { setPlotHeatmapHighlightLap } from './plot_heatmap.js';
 
@@ -1732,6 +1732,7 @@ export function syncAllLapVisibilities() {
         }
     });
     candidateLapIds.forEach(lapId => updateLapVisibility(lapId));
+    refreshActiveCursorOverlays();
 }
 
 export function updateLapVisibility(lapId) {
@@ -2341,7 +2342,7 @@ export function handleReportTriggerAction(data) {
         state.activeStudy = nextStudy;
         if (studyChanged || data.overlays !== undefined) {
             import('./companion.js').then(m => {
-                if (typeof m.refreshWorkspaceManifest === 'function') {
+                if (typeof m.refreshWorkspaceManifest === 'function' && (state.companionHttpBase || (typeof m.isCompanionMode === 'function' && m.isCompanionMode()))) {
                     m.refreshWorkspaceManifest(nextStudy);
                 }
             }).catch(() => {});

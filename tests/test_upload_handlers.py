@@ -2042,6 +2042,34 @@ def test_process_telemetry_derivative_data_kartsim_quats_unaffected() -> None:
     assert 'Ori Quat X' in df_telemetry.columns
     assert 'Slip Angle Rear' in df_telemetry.columns
 
+    # Local Ori Quat X/Y/Z/W (Game NED + FRD) rotates to geodetic Ori Quat using origin alignment
+    local_records = [
+        {
+            'Time': f'2026-05-10T14:30:00.{i}00Z',
+            'Latitude': '51.343',
+            'Longitude': '0.501',
+            'Speed': '10.0',
+            'Local Ori Quat X': '0.0',
+            'Local Ori Quat Y': '0.0',
+            'Local Ori Quat Z': '0.0',
+            'Local Ori Quat W': '1.0',
+        }
+        for i in range(3)
+    ]
+    meta_local = CSVSessionMetadata(
+        track_name='Buckmore Park',
+        session_start_datetime=datetime.datetime(2026, 5, 10, 14, 30),
+        driver_name='Driver A',
+        league='kartsim',
+        class_name='cadet',
+        session_name='Practice',
+        origin=rfactor.get_track_origin('Buckmore Park'),
+    )
+    with patch('upload_handlers.db.get_track', return_value={}):
+        df_local, _, _ = upload_handlers.process_telemetry_derivative_data(local_records, meta_local, '/tmp')
+    assert float(df_local['Kart Heading'].iloc[0]) == pytest.approx(2.0, abs=0.05)
+    assert 'Ori Quat Z' in df_local.columns
+
 
 def test_process_telemetry_derivative_data_existing_raw_slip_unaffected() -> None:
     # When Slip Angle Rear is already in input, do not overwrite it with gyro calculation

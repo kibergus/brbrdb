@@ -494,8 +494,13 @@ def get_telemetry_data_impl(
         sliced = arr_c[mask]
         if norm_aux_stream is None and src_col.lower() == 'speed':
             sliced = sliced * 3.6
+        precision = (
+            8
+            if src_col.lower() in ('latitude', 'longitude')
+            else 4
+        )
         data_out[out_label] = [
-            round(float(v), 4) if math.isfinite(v) else None for v in sliced.tolist()
+            round(float(v), precision) if math.isfinite(v) else None for v in sliced.tolist()
         ]
 
     drv_final = resolved_driver or str(meta.get('driver_name') or driver_name or '')

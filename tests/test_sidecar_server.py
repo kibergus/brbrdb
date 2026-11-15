@@ -609,3 +609,58 @@ def test_mcp_stdio_bridge_forwards_workspace_cwd(
             srv_proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             srv_proc.kill()
+
+
+def test_sidecar_discovers_cursor_json_overlays_and_excludes_plot_groups(
+    sidecar_instance: tuple[str, int, Path], tmp_path: Path
+) -> None:
+    """Verify cursor JSON overlay discovery and plot_groups.json exclusion in python & node sidecars."""
+    _, port, workspace_dir = sidecar_instance
+    base_url = f'http://127.0.0.1:{port}'
+    studies_dir = workspace_dir / 'studies'
+
+    gaze_study = studies_dir / '2026-11-15_willow_gaze'
+    (gaze_study / 'overlays').mkdir(parents=True)
+    (gaze_study / 'overlays' / 'gaze_custom.json').write_text(
+        json.dumps(
+            {
+                'schema': 'brbr.cursor_overlay.v1',
+                'id': 'gaze_custom',
+                'label': 'Custom Cursor Gaze',
+                'render': 'cursor',
+                'primitives': [
+                    {'type': 'kart_marker', 'radius_px': 5},
+                    {'type': 'ray', 'heading_channel': 'Gaze Heading', 'length_m': 60},
+                ],
+            }
+        ),
+        encoding='utf-8',
+    )
+    (gaze_study / 'plot_groups.json').write_text(
+        json.dumps({'groups': []}),
+        encoding='utf-8',
+    )
+
+    status, _, raw = _http_request(f'{base_url}/api/workspace/manifest?study=2026-11-15_willow_gaze')
+    assert status == 200
+    manifest = json.loads(raw.decode('utf-8'))
+    overlays = manifest.get('overlays') or []
+    overlay_ids = [o['id'] for o in overlays]
+    assert 'gaze_custom' in overlay_ids
+    assert 'plot_groups' not in overlay_ids
+    desc = next(o for o in overlays if o['id'] == 'gaze_custom')
+    assert desc['render'] == 'cursor'
+    assert desc['label'] == 'Custom Cursor Gaze'
+    assert desc['path'] == '2026-11-15_willow_gaze/overlays/gaze_custom.json'
+
+    other_study = studies_dir / '2026-11-15_other'
+    other_study.mkdir(parents=True)
+    (other_study / 'README.md').write_text('other', encoding='utf-8')
+    status2, _, raw2 = _http_request(
+        f'{base_url}/api/workspace/manifest?study=2026-11-15_other&overlays=2026-11-15_willow_gaze/gaze_custom'
+    )
+    assert status2 == 200
+    manifest2 = json.loads(raw2.decode('utf-8'))
+    cross = next((o for o in manifest2.get('overlays') or [] if o['id'] == '2026-11-15_willow_gaze/gaze_custom'), None)
+    assert cross is not None
+    assert cross['render'] == 'cursor'

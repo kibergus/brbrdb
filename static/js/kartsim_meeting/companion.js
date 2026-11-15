@@ -26,6 +26,22 @@ import { syncAgentOverlaysManifest, setActiveAgentOverlays } from './agent_overl
 import { syncCustomChannelsManifest } from './custom_channels.js';
 import { debouncedUpdateURL } from './url_sync.js';
 
+/**
+ * Returns true when the page URL explicitly enables Antigravity Companion Mode.
+ */
+export function isCompanionMode(search = undefined) {
+    const rawSearch = search !== undefined
+        ? String(search || '')
+        : (typeof window !== 'undefined' && window.location && typeof window.location.search === 'string'
+            ? window.location.search
+            : '');
+    const params = new URLSearchParams(rawSearch);
+    return params.get('companion') === '1' ||
+           params.get('ws') === '1' ||
+           params.has('ws_url') ||
+           params.has('ws_port');
+}
+
 function deriveHttpBaseFromWsUrl(wsUrl, fallbackPort = '38472') {
     if (typeof wsUrl === 'string' && wsUrl.trim()) {
         try {
@@ -37,6 +53,20 @@ function deriveHttpBaseFromWsUrl(wsUrl, fallbackPort = '38472') {
         }
     }
     return `http://127.0.0.1:${fallbackPort || '38472'}`;
+}
+
+function resolveCompanionHttpBase() {
+    if (typeof state.companionHttpBase === 'string' && state.companionHttpBase.trim()) {
+        return state.companionHttpBase.trim().replace(/\/+$/, '');
+    }
+    if (isCompanionMode()) {
+        const rawSearch = (typeof window !== 'undefined' && window.location && typeof window.location.search === 'string')
+            ? window.location.search
+            : '';
+        const params = new URLSearchParams(rawSearch);
+        return deriveHttpBaseFromWsUrl(params.get('ws_url'), params.get('ws_port') || '38472').replace(/\/+$/, '');
+    }
+    return null;
 }
 
 function collectCurrentSessionQuery() {
@@ -65,7 +95,8 @@ function collectCurrentSessionQuery() {
 export async function refreshWorkspaceManifest(studyOverride = undefined) {
     if (typeof fetch !== 'function') return null;
 
-    const base = (state.companionHttpBase || 'http://127.0.0.1:38472').replace(/\/+$/, '');
+    const base = resolveCompanionHttpBase();
+    if (!base) return null;
     const targetStudy = studyOverride !== undefined ? String(studyOverride || '') : String(state.activeStudy || '');
     const qs = new URLSearchParams();
     if (targetStudy || studyOverride !== undefined) {
@@ -115,7 +146,8 @@ export async function refreshWorkspaceManifest(studyOverride = undefined) {
 export async function switchWorkspaceStudy(studyId) {
     const normalized = String(studyId || '').trim();
     state.activeStudy = normalized;
-    const base = (state.companionHttpBase || 'http://127.0.0.1:38472').replace(/\/+$/, '');
+    const base = resolveCompanionHttpBase();
+    if (!base) return null;
     if (typeof fetch === 'function') {
         try {
             await fetch(`${base}/api/workspace`, {
@@ -180,13 +212,9 @@ export function handleCompanionCommand(data) {
 export function initCompanionControl() {
     if (typeof window === 'undefined' || !window.location) return null;
 
-    const params = new URLSearchParams(window.location.search);
-    const isCompanionMode = params.get('companion') === '1' ||
-                            params.get('ws') === '1' ||
-                            params.has('ws_url') ||
-                            params.has('ws_port');
+    if (!isCompanionMode(window.location.search)) return null;
 
-    if (!isCompanionMode) return null;
+    const params = new URLSearchParams(window.location.search);
 
     // Automatically collapse the right sidebar in companion side panel mode
     if (typeof collapseSidePanel === 'function') {
@@ -249,6 +277,7 @@ export function initCompanionControl() {
         getSocket: () => ws,
         close: () => {
             isDestroyed = true;
+            state.companionHttpBase = null;
             if (reconnectTimeout) {
                 clearTimeout(reconnectTimeout);
                 reconnectTimeout = null;

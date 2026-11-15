@@ -199,7 +199,9 @@ Extract derivative calculations out of `upload_handlers.py` into a declarative `
 
 1. **`sim_local_to_gps` (`v1`)**: Simulator `(x, z)` + `track.origin` $\rightarrow$ `Latitude`, `Longitude` (when raw GPS is absent).
 2. **`track_lap_indexing` (`v1`)**: `Latitude`, `Longitude`, `Time` + `track_centerline_sha256` $\rightarrow$ `Lap`, `Lap Distance`, `laps[]` (`start_idx`, `end_idx`, `sector_times`, `turn_times`).
-3. **`sim_quat_kinematics` (`v1`)**: `Ori Quat X/Y/Z/W`, `Toe FL/FR` $\rightarrow$ `Kart Heading`, `Yaw`, `Slip Angle Rear`, `Slip Angle Front`.
+3. **`sim_local_quat_to_ned` (`v1`)**: `Local Ori Quat X/Y/Z/W` / `Local Cam Quat X/Y/Z/W` (`Game NED + FRD`) + `track.origin` yaw correction $\rightarrow$ Geodetic `Ori Quat X/Y/Z/W` / `Cam Quat X/Y/Z/W` (`True WGS84 NED + FRD`).
+4. **`sim_quat_kinematics` (`v2`)**: Geodetic `Ori Quat X/Y/Z/W` (`NED + FRD`), `Toe FL/FR` $\rightarrow$ `Kart Heading`, `Yaw`, `Slip Angle Rear`, `Slip Angle Front`.
+5. **`gaze_kinematics` (`v4`)**: Geodetic `Cam Quat X/Y/Z/W` (`NED + FRD`) + `tobii_gaze` `Gaze X`/`Gaze Y` + `camera_projection` $\rightarrow$ `Gaze Heading`, `Gaze Yaw Offset`, `Gaze Pitch`.
 4. **`gyro_rear_slip` (`v1`)**: `Yaw Rate`, `Speed`, `GForceLat` + `distance_to_rear_axle` $\rightarrow$ `Kart Heading`, `Yaw`, `Slip Angle Rear` *(skipped if `Slip Angle Rear` exists in `.primary.brtc`)*.
 5. **`gyro_axle_forces` (`v1`)**: `Yaw Rate`, `GForceLat`, `GForceLon`, `Steering` $\rightarrow$ `Lat Force Front/Rear`, `Long Force Front/Rear` *(skipped if native forces exist in `.primary.brtc`)*.
 

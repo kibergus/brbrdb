@@ -35,6 +35,7 @@ export const BUILTIN_PLOT_GROUPS = [
     { id: 'force', label: 'Force' },
     { id: 'tyre_load', label: 'Tyre Load' },
     { id: 'slip_angle', label: 'Slip Angle' },
+    { id: 'gaze', label: 'Gaze' },
     { id: 'eeg', label: 'EEG' },
     { id: 'ecg', label: 'ECG' },
     { id: 'emg', label: 'EMG' }
@@ -44,6 +45,7 @@ export const DEFAULT_PLOT_LAYOUT = [
     'pedals',
     'steering',
     'slip_angle',
+    'gaze',
     {
         folder: 'tyres',
         label: 'Tyres',
@@ -71,7 +73,8 @@ const GROUP_ID_ALIASES = {
     'lat_patch_vel': 'patch_vel',
     'long_patch_vel': 'patch_vel',
     'tyreload': 'tyre_load',
-    'slipangle': 'slip_angle'
+    'slipangle': 'slip_angle',
+    'driver_gaze': 'gaze'
 };
 
 /**

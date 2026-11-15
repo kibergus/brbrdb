@@ -16,7 +16,14 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { initCompanionControl, handleCompanionCommand } from './companion.js';
+import {
+    initCompanionControl,
+    handleCompanionCommand,
+    isCompanionMode,
+    refreshWorkspaceManifest,
+    switchWorkspaceStudy
+} from './companion.js';
+import { state } from './state.js';
 import * as lapSelection from './lap_selection.js';
 
 vi.mock('./lap_selection.js', async (importOriginal) => {
@@ -42,6 +49,9 @@ describe('companion.js', () => {
         vi.clearAllMocks();
         vi.useFakeTimers();
         createdSockets = [];
+        state.companionHttpBase = null;
+        state.activeStudy = '';
+        state.activeOverlayIds = new Set();
 
         mockWebSocket = vi.fn().mockImplementation(function (url) {
             this.url = url;
@@ -276,6 +286,59 @@ describe('companion.js', () => {
         });
         expect(assignMock).not.toHaveBeenCalled();
         expect(lapSelection.handleReportTriggerAction).toHaveBeenCalledTimes(1);
+    });
+
+    it('detects companion mode strictly from companion URL parameters', () => {
+        expect(isCompanionMode('')).toBe(false);
+        expect(isCompanionMode('?tab=map&overlays=gaze_sightline')).toBe(false);
+        expect(isCompanionMode('?study=2026-11-15_willow')).toBe(false);
+        expect(isCompanionMode('?companion=1')).toBe(true);
+        expect(isCompanionMode('?ws=1')).toBe(true);
+        expect(isCompanionMode('?ws_port=38472')).toBe(true);
+        expect(isCompanionMode('?ws_url=ws://127.0.0.1:38472/ws')).toBe(true);
+    });
+
+    it('skips loopback manifest and study fetches in regular browser sessions', async () => {
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+        vi.stubGlobal('window', {
+            location: { search: '?tab=map&overlays=gaze_sightline&study=2026-11-15_willow' }
+        });
+
+        const manifestRes = await refreshWorkspaceManifest();
+        const switchRes = await switchWorkspaceStudy('another_study');
+
+        expect(manifestRes).toBeNull();
+        expect(switchRes).toBeNull();
+        expect(state.activeStudy).toBe('another_study');
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('still fetches loopback workspace manifest when ?companion=1 is present', async () => {
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({
+                study: '2026-11-15_willow',
+                studies: [],
+                overlays: [],
+                channels: [],
+                plot_groups: []
+            })
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        vi.stubGlobal('document', {
+            getElementById: vi.fn().mockReturnValue(null),
+            querySelector: vi.fn().mockReturnValue(null),
+            querySelectorAll: vi.fn().mockReturnValue([])
+        });
+        vi.stubGlobal('window', {
+            location: { search: '?companion=1&tab=map' }
+        });
+
+        const manifest = await refreshWorkspaceManifest();
+        expect(manifest).not.toBeNull();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls[0][0]).toContain('http://127.0.0.1:38472/api/workspace/manifest');
     });
 });
 

@@ -257,12 +257,16 @@ def default_brt1_scale_for_channel(col_name: str) -> float:
         return 0.0001
     if col_name in ('Latitude', 'Longitude'):
         return 1e-8
+    if col_name in ('Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch'):
+        return 0.01
     if col_name in (
-        'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W',
         'q_x', 'q_y', 'q_z', 'q_w', 'Toe FL', 'Toe FR', 'toe_fl', 'toe_fr',
     ):
         return 1e-6
     if col_name in (
+        'Local Ori Quat X', 'Local Ori Quat Y', 'Local Ori Quat Z', 'Local Ori Quat W',
+        'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W',
+        'Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W',
         'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
         'Gaze X', 'Gaze Y', 'Gaze Unfiltered X', 'Gaze Unfiltered Y',
         'Left Gaze X', 'Left Gaze Y', 'Right Gaze X', 'Right Gaze Y',
@@ -270,7 +274,10 @@ def default_brt1_scale_for_channel(col_name: str) -> float:
         'Eye Wide Left', 'Eye Wide Right', 'Jaw Open',
     ):
         return 0.0001
-    if col_name in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Left Pupil', 'Right Pupil'):
+    if col_name in (
+        'Local Cam Pos X', 'Local Cam Pos Y', 'Local Cam Pos Z',
+        'Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Left Pupil', 'Right Pupil',
+    ):
         return 0.001
     if col_name in (
         'Head Pos X', 'Head Pos Y', 'Head Pos Z', 'Head Yaw', 'Head Pitch', 'Head Roll',
@@ -634,7 +641,9 @@ def _strip_baked_derived_columns(
     norm_meta: dict[str, Any],
 ) -> tuple[dict[str, np.ndarray], list[str]]:
     """Strip derived columns that were previously baked into RaceTools CSVs on disk."""
-    has_quat = any(k in cols for k in ('Ori Quat X', 'q_x', 'Ori Quat W'))
+    has_local_ori_quat = any(k in cols for k in ('Local Ori Quat X', 'Local Ori Quat W'))
+    has_local_cam_quat = any(k in cols for k in ('Local Cam Quat X', 'Local Cam Quat W'))
+    has_quat = has_local_ori_quat or any(k in cols for k in ('Ori Quat X', 'q_x', 'Ori Quat W'))
     has_gyro = 'Yaw Rate' in cols and bool(np.any(np.isfinite(cols['Yaw Rate'])))
     has_dist_rear = norm_meta.get('distance_to_rear_axle') is not None
     has_xz = 'x' in cols and 'z' in cols and bool(np.any(np.isfinite(cols['x'])))
@@ -657,6 +666,10 @@ def _strip_baked_derived_columns(
         resolved_track = str((resolved_info or {}).get('track_name') or norm_meta.get('track_name') or '')
         if telemetry_calculators.resolve_simulator_origin(norm_meta, resolved_track) is not None:
             to_drop.update({'Latitude', 'Longitude'})
+    if has_local_ori_quat:
+        to_drop.update({'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W'})
+    if has_local_cam_quat:
+        to_drop.update({'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'})
     if has_quat:
         to_drop.update({
             'Kart Heading', 'Yaw',
@@ -669,6 +682,14 @@ def _strip_baked_derived_columns(
 
     if not has_quat and has_gyro and not has_wheel_forces:
         to_drop.update({'Lat Force Front', 'Lat Force Rear', 'Long Force Front', 'Long Force Rear'})
+
+    has_cam_gaze = (
+        ('Local Cam Quat X' in cols or 'Cam Quat X' in cols)
+        and 'Gaze X' in cols
+        and 'Gaze Y' in cols
+    )
+    if has_cam_gaze:
+        to_drop.update(telemetry_brtc.DERIVED_GAZE_COLUMNS)
 
     filtered = {k: v for k, v in cols.items() if k not in to_drop}
     order = [h for h in header if h in filtered]
@@ -1920,7 +1941,9 @@ def export_session_csv(
             else:
                 base_col = col_name.split(':', 1)[-1]
                 if base_col in (
+                    'Local Ori Quat X', 'Local Ori Quat Y', 'Local Ori Quat Z', 'Local Ori Quat W',
                     'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W',
+                    'Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W',
                     'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
                     'Toe FL', 'Toe FR',
                 ):
@@ -1936,6 +1959,7 @@ def export_session_csv(
                     'GForceLat', 'GForceLon', 'GForceVert',
                     'Yaw Rate', 'Pitch Rate', 'Roll Rate',
                     'Lat Force Front', 'Lat Force Rear', 'Long Force Front', 'Long Force Rear',
+                    'Local Cam Pos X', 'Local Cam Pos Y', 'Local Cam Pos Z',
                     'Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Left Pupil', 'Right Pupil',
                 ):
                     row_out.append(f'{val:.3f}')

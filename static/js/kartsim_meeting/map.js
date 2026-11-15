@@ -22,7 +22,7 @@ import { state } from './state.js';
 import { findSegmentIndex, precalculateLapData, fetchTelemetryChannel, getPointAtDistance, getTurnTime } from './telemetry.js';
 import { parseLapTime, attachSmoothWheelZoom } from '../utils.js';
 import { debouncedUpdateURL } from './url_sync.js';
-import { reattachAgentOverlaysOnMapInit } from './agent_overlays.js';
+import { reattachAgentOverlaysOnMapInit, registerBuiltinSessionOverlays, updateCursorOverlays, refreshActiveCursorOverlays } from './agent_overlays.js';
 
 export const LAP_PALETTE = [
     '#00f0ff', // Lap 1: Vivid Electric Cyan
@@ -414,6 +414,7 @@ export function updateAllPolylineColors(mode) {
             createLapPolylines(lapId);
         }
     });
+    refreshActiveCursorOverlays();
 }
 
 export function setTrajectoryColorMode(mode) {
@@ -985,6 +986,7 @@ export function loadTrackPoints(overrideSessionId) {
             state.mapInitialized = true;
             isFetchingTrackPoints = false;
             state.isLoadingTelemetry = false;
+            registerBuiltinSessionOverlays();
             reattachAgentOverlaysOnMapInit();
 
             import('./lap_selection.js').then(ui => {
@@ -1526,6 +1528,7 @@ export function updateDistanceMarker(targetDist) {
     const points = state.trackData.center_line;
     state.currentTargetDist = targetDist;
     debouncedUpdateURL();
+    updateCursorOverlays(targetDist);
 
     import('./plots_sync.js').then(plots => {
         plots.updateExpandablePlotsIndicator();

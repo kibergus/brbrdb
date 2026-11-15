@@ -25,7 +25,7 @@ import { stepDistance } from './telemetry.js';
 import { initExpandablePlots, setVisiblePlots, updateExpandablePlotsVisibility } from './plots_sync.js';
 import { normalizePlotGroupId } from './plot_toolbar.js';
 import { debouncedUpdateURL } from './url_sync.js';
-import { initCompanionControl, refreshWorkspaceManifest } from './companion.js';
+import { initCompanionControl, isCompanionMode } from './companion.js';
 
 // Attach functions to window for HTML onclick handlers
 window.showTab = showTab;
@@ -158,18 +158,9 @@ document.addEventListener('DOMContentLoaded', () => {
     initReportInteractions();
     initCompanionControl();
 
-    const isCompanionMode = params.get('companion') === '1' ||
-                            params.get('ws') === '1' ||
-                            params.has('ws_url') ||
-                            params.has('ws_port');
+    const companionActive = isCompanionMode(window.location.search);
 
-    if (!isCompanionMode && (state.activeStudy || (state.activeOverlayIds && state.activeOverlayIds.size > 0))) {
-        const wsPort = params.get('ws_port') || '38472';
-        state.companionHttpBase = `http://127.0.0.1:${wsPort}`;
-        refreshWorkspaceManifest();
-    }
-
-    if (isReportMode && !isCompanionMode) {
+    if (isReportMode && !companionActive) {
         if (reportState.sidePanelWidth) {
             state.sidePanelWidth = reportState.sidePanelWidth;
             const sidePanel = document.getElementById('map-side-panel');

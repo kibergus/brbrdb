@@ -26,6 +26,7 @@ import { debouncedUpdateURL } from './url_sync.js';
 import { updateAllPolylineColors } from './map.js';
 import { getGroupColor, hexToRgba } from './palette.js';
 import { getSessionColor } from './lap_selection.js';
+import { updateCursorOverlays } from './agent_overlays.js';
 import { ensureCustomPlotGroupLoaded, customChannelFieldKey } from './custom_channels.js';
 import {
     BUILTIN_PLOT_GROUPS,
@@ -92,6 +93,8 @@ const COLUMN_MAPPINGS = {
     tl_rr: ['Tyre Load RR'],
     sa_front: ['Slip Angle Front (deg)', 'Slip Angle Front'],
     sa_rear: ['Slip Angle Rear (deg)', 'Slip Angle Rear'],
+    gaze_yaw: ['Gaze Yaw Offset', 'Gaze Yaw Offset (deg)'],
+    gaze_pitch: ['Gaze Pitch', 'Gaze Pitch (deg)'],
     eeg: ['EEG', 'spikerbit:EEG', 'SpikerBit EEG'],
     ecg: ['ECG', 'spikerbit:ECG', 'SpikerBit ECG'],
     emg: ['EMG', 'spikerbit:EMG', 'SpikerBit EMG']
@@ -114,6 +117,7 @@ const CHANNEL_AVAILABILITY = {
     force: { keys: ['lf_lat_fl', 'lf_lat_fr', 'lf_lat_rl', 'lf_lat_rr', 'lf_lon_fl', 'lf_lon_fr', 'lf_lon_rl', 'lf_lon_rr', 'lf_lat_f', 'lf_lat_r', 'lf_lon_f', 'lf_lon_r'] },
     tyre_load: { keys: ['tl_fl', 'tl_fr', 'tl_rl', 'tl_rr'] },
     slip_angle: { keys: ['sa_front', 'sa_rear'] },
+    gaze: { keys: ['gaze_yaw', 'gaze_pitch'] },
     eeg: { keys: ['eeg'] },
     ecg: { keys: ['ecg'] },
     emg: { keys: ['emg'] }
@@ -172,6 +176,7 @@ export function ensureChannelLoaded(channel) {
         ],
         tyre_load: ['tl_fl', 'tl_fr', 'tl_rl', 'tl_rr'],
         slip_angle: ['sa_front', 'sa_rear'],
+        gaze: ['gaze_yaw', 'gaze_pitch'],
         eeg: ['eeg'],
         ecg: ['ecg'],
         emg: ['emg']
@@ -1918,7 +1923,7 @@ export function renderSingleChannelPlot(activeTab) {
     const targetId = 'plot-area-' + activeTab;
     const targetEl = document.getElementById(targetId);
 
-    const lazyTabs = ['steering', 'rps', 'gforce', 'gyro', 'slide', 'patch_vel', 'force', 'tyre_load', 'slip_angle', 'eeg', 'ecg', 'emg'];
+    const lazyTabs = ['steering', 'rps', 'gforce', 'gyro', 'slide', 'patch_vel', 'force', 'tyre_load', 'slip_angle', 'gaze', 'eeg', 'ecg', 'emg'];
     const isCustomGroup = Boolean(state.customPlotGroups && state.customPlotGroups.has(activeTab));
 
     if (lazyTabs.includes(activeTab) || isCustomGroup) {
@@ -2478,6 +2483,42 @@ export function renderSingleChannelPlot(activeTab) {
                     addTrace(data, lap, 'sa_rear', `rgba(239, 68, 68, ${alpha})`, width, dash, `Rear${suffix}`, 'y', isA && i === 0);
                 });
             });
+        } else if (state.currentActivePlotTab === 'gaze') {
+            layout.showlegend = true;
+            layout.legend = {
+                x: 0.98, y: 0.98, xanchor: 'right', yanchor: 'top',
+                bgcolor: 'rgba(15, 23, 42, 0.8)', bordercolor: 'rgba(255, 255, 255, 0.1)', borderwidth: 1,
+                font: { size: 10, color: '#94a3b8' }
+            };
+            layout.yaxis.title = 'Gaze Yaw (deg)';
+            layout.yaxis.domain = [0.53, 1];
+            layout.yaxis.zeroline = true;
+            layout.yaxis.zerolinecolor = 'rgba(255, 255, 255, 0.18)';
+
+            layout.yaxis2 = {
+                domain: [0, 0.47],
+                title: 'Gaze Pitch (deg)',
+                gridcolor: 'rgba(255,255,255,0.05)',
+                zeroline: true,
+                zerolinecolor: 'rgba(255, 255, 255, 0.18)',
+                color: '#94a3b8',
+                fixedrange: true
+            };
+
+            activeGroups.forEach(g => {
+                const laps = groupLapsMap[g] || [];
+                const isA = (g === 'A');
+                const dash = isA ? 'solid' : 'dash';
+                const width = isA ? 2 : 1.5;
+                const baseAlpha = isA ? 1.0 : 0.8;
+                const suffix = isA ? '' : ` (${g})`;
+                const color = getGroupColor(g);
+                laps.forEach((lap, i) => {
+                    const rgba = hexToRgba(color, getLapAlpha(i, laps.length, baseAlpha));
+                    addTrace(data, lap, 'gaze_yaw', rgba, width, dash, `Yaw${suffix}`, 'y', isA && i === 0, 'Yaw', true);
+                    addTrace(data, lap, 'gaze_pitch', rgba, width, dash, `Pitch${suffix}`, 'y2', false, 'Pitch', true);
+                });
+            });
         } else if (state.currentActivePlotTab === 'eeg' || state.currentActivePlotTab === 'ecg' || state.currentActivePlotTab === 'emg') {
             const bioKey = state.currentActivePlotTab;
             const bioLabel = bioKey.toUpperCase();
@@ -2692,16 +2733,28 @@ export function renderSingleChannelPlot(activeTab) {
     }
 }
 
-export function addTrace(data, lap, field, color, width, dash = 'solid', customName = null, yaxis = 'y', showlegend = false, valueLabel = null) {
+export function addTrace(data, lap, field, color, width, dash = 'solid', customName = null, yaxis = 'y', showlegend = false, valueLabel = null, preserveGaps = false) {
     const x = [];
     const y = [];
+    let hasFinite = false;
     lap.points.forEach(p => {
-        if (p[field] !== undefined && p[field] !== null) {
+        const val = p[field];
+        const isFiniteNum = typeof val === 'number' && Number.isFinite(val);
+        if (preserveGaps) {
             x.push(p.dist);
-            y.push(p[field]);
+            if (isFiniteNum) {
+                y.push(val);
+                hasFinite = true;
+            } else {
+                y.push(null);
+            }
+        } else if (val !== undefined && val !== null) {
+            x.push(p.dist);
+            y.push(val);
+            hasFinite = true;
         }
     });
-    if (x.length === 0) return;
+    if (!hasFinite || x.length === 0) return;
     const currentTab = state.currentActivePlotTab;
     const plotId = 'plot-area-' + currentTab;
     state.bottomPlotIndices = state.bottomPlotIndices || {};
@@ -2772,14 +2825,18 @@ export function addTrace(data, lap, field, color, width, dash = 'solid', customN
         traceMeta.valueLabel = valueLabel;
     }
 
-    data.push({
+    const traceObj = {
         x: x, y: y, mode: 'lines',
         name: customName || `Lap ${lap.lap_num} ${field}`,
         line: { color: color, width: width, dash: dash },
         hoverinfo: 'none', yaxis: yaxis === 'y' ? 'y' : yaxis, showlegend: showlegend,
         visible: visible,
         meta: traceMeta
-    });
+    };
+    if (preserveGaps) {
+        traceObj.connectgaps = false;
+    }
+    data.push(traceObj);
 }
 
 function _interpAt(xs, ys, x) {
@@ -2791,8 +2848,10 @@ function _interpAt(xs, ys, x) {
         if (xs[mid] <= x) lo = mid; else hi = mid;
     }
     const x0 = xs[lo], x1 = xs[hi];
-    const y0 = Number(ys[lo]), y1 = Number(ys[hi]);
-    if (isNaN(y0) || isNaN(y1)) return null;
+    const raw0 = ys[lo], raw1 = ys[hi];
+    if (raw0 === null || raw0 === undefined || raw1 === null || raw1 === undefined) return null;
+    const y0 = Number(raw0), y1 = Number(raw1);
+    if (!Number.isFinite(y0) || !Number.isFinite(y1)) return null;
     if (x1 === x0) return y0;
     return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
 }
@@ -2897,6 +2956,7 @@ function _broadcastHover(dist) {
         if (p.offsetParent === null) return;
         if (dist === null) _hideHover(p); else _renderHover(p, dist);
     });
+    updateCursorOverlays(dist !== null ? dist : (state.currentTargetDist ?? null));
 }
 
 /**
@@ -3376,7 +3436,7 @@ export function updateChannelYLim(tab, skipRelayoutIfDragging = false) {
         return;
     }
 
-    const hasY2Series = tab === 'patch_vel' || Boolean(
+    const hasY2Series = tab === 'patch_vel' || tab === 'gaze' || Boolean(
         customGroup && (
             gd.data.some(t => t.yaxis === 'y2') ||
             (gd._heatmapState && Array.isArray(gd._heatmapState.series) && gd._heatmapState.series.some(s => s.yaxis === 'y2'))

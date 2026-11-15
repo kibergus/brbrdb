@@ -42,6 +42,7 @@ import session_time
 from plot_handlers import invalidate_plot_cache
 import _telemetry_native
 import telemetry_brtc
+import telemetry_calculators
 import telemetry_store
 
 logger = logging.getLogger(__name__)
@@ -975,10 +976,24 @@ def process_telemetry_derivative_data(
 
     speeds_ms = np.array([safe_float(r.get('Speed'), 0.0) for r in records], dtype=float)
 
-    has_quat = any(k in df_telemetry.columns for k in ('Ori Quat X', 'q_x', 'Ori Quat W'))
+    has_local_quat = all(
+        k in df_telemetry.columns
+        for k in ('Local Ori Quat X', 'Local Ori Quat Y', 'Local Ori Quat Z', 'Local Ori Quat W')
+    )
+    has_geo_quat = any(k in df_telemetry.columns for k in ('Ori Quat X', 'q_x', 'Ori Quat W'))
+    has_quat = has_local_quat or has_geo_quat
     has_toe = any(k in df_telemetry.columns for k in ('Toe FL', 'toe_fl'))
 
-    if has_quat:
+    if has_local_quat:
+        lq_x = np.array([safe_float(v, 0.0) for v in df_telemetry['Local Ori Quat X']], dtype=float)
+        lq_y = np.array([safe_float(v, 0.0) for v in df_telemetry['Local Ori Quat Y']], dtype=float)
+        lq_z = np.array([safe_float(v, 0.0) for v in df_telemetry['Local Ori Quat Z']], dtype=float)
+        lq_w = np.array([safe_float(v, 1.0) for v in df_telemetry['Local Ori Quat W']], dtype=float)
+        yaw_off = float(session_info.origin.local_ned_yaw_offset_deg()) if session_info.origin is not None else 0.0
+        q_x, q_y, q_z, q_w = telemetry_calculators.rotate_ned_quats_by_yaw_deg(
+            lq_x, lq_y, lq_z, lq_w, yaw_off
+        )
+    elif has_geo_quat:
         quat_x_col = df_telemetry['Ori Quat X'] if 'Ori Quat X' in df_telemetry.columns else df_telemetry.get('q_x', [])
         quat_y_col = df_telemetry['Ori Quat Y'] if 'Ori Quat Y' in df_telemetry.columns else df_telemetry.get('q_y', [])
         quat_z_col = df_telemetry['Ori Quat Z'] if 'Ori Quat Z' in df_telemetry.columns else df_telemetry.get('q_z', [])
@@ -1136,23 +1151,27 @@ def process_telemetry_derivative_data(
             for v in df_telemetry['Roll Rate']
         ]
 
-    for col_name in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z'):
+    for col_name in ('Local Cam Pos X', 'Local Cam Pos Y', 'Local Cam Pos Z', 'Cam Pos X', 'Cam Pos Y', 'Cam Pos Z'):
         if col_name in df_telemetry.columns:
             df_telemetry[col_name] = [
                 f'{val:.3f}' if (val := parse_optional_float(v)) is not None else ''
                 for v in df_telemetry[col_name]
             ]
 
-    for col_name in ('Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'):
+    for col_name in (
+        'Local Ori Quat X', 'Local Ori Quat Y', 'Local Ori Quat Z', 'Local Ori Quat W',
+        'Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W',
+        'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
+    ):
         if col_name in df_telemetry.columns:
             df_telemetry[col_name] = [
                 f'{val:.6f}' if (val := parse_optional_float(v)) is not None else ''
                 for v in df_telemetry[col_name]
             ]
 
-    # Orientation / Heading / Slip angles
+    # Orientation / Heading / Slip angles (NED + FRD)
     if has_quat:
-        siny_cosp = 2.0 * (q_w * q_y + q_x * q_z)
+        siny_cosp = 2.0 * (q_w * q_z + q_x * q_y)
         cosy_cosp = 1.0 - 2.0 * (q_y * q_y + q_z * q_z)
         kart_heading = np.degrees(np.arctan2(siny_cosp, cosy_cosp)) % 360.0
         course_val = course % 360.0

@@ -323,9 +323,11 @@ Auxiliary streams can define arbitrary numeric channel names alongside `Time` (f
 | `Lap` | `lap` | No | Current lap number (auto-detected from track start/finish line if omitted). |
 | `Lap Distance` | `LapDistance`, `lap_distance` | No | Distance along track centerline in meters (computed from centerline projection). |
 | `Toe FL` / `Toe FR` | `toe_fl`, `toe_fr` | No | Front wheel toe angles in radians. |
-| `Ori Quat X` / `Y` / `Z` / `W` | `q_x`, `q_y`, `q_z`, `q_w` | No | Chassis orientation quaternion components. |
-| `Cam Pos X` / `Y` / `Z` | - | No | Camera world position in meters (`NaN` for non-driving cameras). |
-| `Cam Quat X` / `Y` / `Z` / `W` | - | No | Camera orientation quaternion components (`NaN` for non-driving cameras). |
+| `Local Ori Quat X` / `Y` / `Z` / `W` | - | No | In-game chassis orientation quaternion (`Game NED + Body FRD`; recommended `scale: 0.0001`). Aligned to Geodetic WGS84 North server-side. |
+| `Ori Quat X` / `Y` / `Z` / `W` | `q_x`, `q_y`, `q_z`, `q_w` | No | Geodetic chassis orientation quaternion (`True WGS84 NED + Body FRD`). Computed server-side in `.derived.brtc` when `Local Ori Quat *` is uploaded, or uploaded directly by GPS/INS hardware. |
+| `Local Cam Pos X` / `Y` / `Z` | - | No | Camera position in simulator local Cartesian coordinates in meters (`NaN` for non-driving cameras; `scale: 0.001`). |
+| `Local Cam Quat X` / `Y` / `Z` / `W` | - | No | In-game camera orientation quaternion (`Game NED + Camera FRD`; `NaN` for non-driving cameras; `scale: 0.0001`). Aligned to Geodetic WGS84 North server-side. |
+| `Cam Quat X` / `Y` / `Z` / `W` | - | No | Geodetic camera orientation quaternion (`True WGS84 NED + Camera FRD`). Computed server-side in `.derived.brtc` when `Local Cam Quat *` is uploaded, or uploaded directly. |
 | `RPS FL` / `FR` / `RL` / `RR` | `rps_fl`, `rps_fr`, `rps_rl`, `rps_rr` | No | Wheel rotational speeds in rotations per second. |
 | `Lat Patch Vel FL`..`RR` | - | No | Per-wheel lateral contact patch velocity. |
 | `Long Patch Vel FL`..`RR` | - | No | Per-wheel longitudinal contact patch velocity. |
@@ -335,6 +337,34 @@ Auxiliary streams can define arbitrary numeric channel names alongside `Time` (f
 | `Slide Pct FL`..`RR` | - | No | Per-wheel slip/slide percentage. |
 
 *\* Primary streams require either (`Latitude` & `Longitude`) OR (`x` & `z` with a known track origin) so the server can filter off-track coordinates, project centerline distances, and split laps.*
+
+#### Quaternion Orientation Convention (`NED + FRD`)
+
+Every orientation quaternion in the telemetry platform (`Local Ori Quat`, `Ori Quat`, `Local Cam Quat`, `Cam Quat`, and any future rigid-body sensor quaternion) follows **one universal convention** — **right-handed Hamilton quaternion in `NED + FRD` (`North-East-Down` reference, `Forward-Right-Down` body/camera)**:
+
+- **Algebra (Active Rotation Matrix)**:
+  A unit quaternion $q = (q_x, q_y, q_z, q_w)$ ($q_x^2 + q_y^2 + q_z^2 + q_w^2 = 1$) maps any vector from the local `FRD` frame to the `NED` reference frame via active multiplication $\mathbf{v}_{\text{NED}} = \mathbf{R}(q)\,\mathbf{v}_{\text{FRD}}$:
+  $$\mathbf{R}(q) = \begin{bmatrix} 1 - 2(q_y^2 + q_z^2) & 2(q_x q_y - q_w q_z) & 2(q_x q_z + q_w q_y) \\ 2(q_x q_y + q_w q_z) & 1 - 2(q_x^2 + q_z^2) & 2(q_y q_z - q_w q_x) \\ 2(q_x q_z - q_w q_y) & 2(q_y q_z + q_w q_x) & 1 - 2(q_x^2 + q_y^2) \end{bmatrix}$$
+  Columns `0`, `1`, `2` of $\mathbf{R}(q)$ are the body/camera Forward ($+x$), Right ($+y$), and Down ($+z$) unit axes expressed in `NED`.
+- **Reference Frame (`NED`, Right-Handed)**:
+  - **`+X` North**: **Game North** for `Local * Quat *` (`+Z` in rFactor 2; `-Z` in Assetto Corsa / ACEVO / ACR); **True WGS84 Geodetic North** for `Ori Quat *` / `Cam Quat *`.
+  - **`+Y` East**: **Game East** (`+X` in rFactor 2 / AC / ACEVO / ACR) or **True WGS84 Geodetic East**.
+  - **`+Z` Down**: Downward (`-Elevation`, `-Y` in sim engines).
+- **Body & Camera Frame (`FRD`, Right-Handed — Identical for Chassis and Camera)**:
+  - **`+x` Forward**: Vehicle nose / camera optical axis.
+  - **`+y` Right**: Driver's right / right edge of rendered viewport (`u = 1`).
+  - **`+z` Down**: Vehicle floor / bottom edge of rendered viewport (`v = 1`).
+- **Identity & Standard Euler Angles (Intrinsic $Z\text{–}Y\text{–}X$)**:
+  - Identity $q = (0, 0, 0, 1)$ = level, facing North (`0°` compass bearing).
+  - **Yaw** (`+` clockwise around $+Z_{\text{Down}}$): $+90^\circ$ facing East is $(0, 0, +\sin 45^\circ, \cos 45^\circ)$; compass heading $\psi = \operatorname{atan2}(R_{10}, R_{00}) \bmod 360^\circ$.
+  - **Pitch** (`+` nose/camera up around $+Y_{\text{Right}}$): $(0, +\sin\frac{\theta}{2}, 0, \cos\frac{\theta}{2})$; pitch $\theta = \arcsin(\operatorname{clip}(-R_{20}, -1, 1))$.
+  - **Roll** (`+` right side down around $+X_{\text{Fwd}}$): $(+\sin\frac{\phi}{2}, 0, 0, \cos\frac{\phi}{2})$; roll $\phi = \operatorname{atan2}(R_{21}, R_{22})$.
+- **Simulator-to-Geodetic Server Alignment**:
+  Simulator clients never need geodetic track alignment tables and emit `Local * Quat *` in `Game NED`. The server resolves track alignment $\Delta\psi = -(\text{angle\_deg} - \text{heading})$ and derives geodetic `Ori Quat *` / `Cam Quat *` via left-multiplication:
+  $$q_{\text{geo}} = q_Z(\Delta\psi) \otimes q_{\text{local}}, \qquad q_Z(\Delta\psi) = \left(0,\ 0,\ \sin\frac{\Delta\psi}{2},\ \cos\frac{\Delta\psi}{2}\right)$$
+  When track alignment corrections are tuned on the server, derived geodetic orientations and headings regenerate automatically without touching raw `.primary.brtc` uploads.
+- **Hemisphere Continuity & `NaN` Gating**:
+  Streaming clients must normalize quaternions and maintain consecutive-sample hemisphere continuity ($q_t \cdot q_{t-1} \ge 0$, starting with $q_w \ge 0$) so crossing $180^\circ$ South never flips $q \leftrightarrow -q$ in delta chunks. Unavailable samples (e.g., trackside/spectator cameras) must emit `NaN` (`-32768` in `BRT1` `0x04` delta chunks), never `(0, 0, 0, 0)`.
 
 ---
 

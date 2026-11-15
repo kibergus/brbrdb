@@ -495,6 +495,25 @@ def compute_gyro_force_arrays(
 def _deps_sim_local_to_gps(
     metadata: dict[str, Any], track_info: dict[str, Any], _aux: dict[str, str]
 ) -> str:
+    resolved_track_name = str(
+        (track_info or {}).get('track_name') or metadata.get('track_name') or ''
+    )
+    try:
+        origin = resolve_simulator_origin(metadata, resolved_track_name)
+    except ValueError:
+        origin = None
+    resolved_origin = (
+        [
+            origin.lat,
+            origin.lon,
+            origin.heading,
+            origin.correction.north_m,
+            origin.correction.east_m,
+            origin.correction.angle_deg,
+        ]
+        if origin is not None
+        else None
+    )
     return _stable_sha256({
         'league': metadata.get('league'),
         'track_name': metadata.get('track_name'),
@@ -503,6 +522,7 @@ def _deps_sim_local_to_gps(
         'origin_lon': metadata.get('track_origin_lon'),
         'origin_heading': metadata.get('track_origin_heading'),
         'db_origin': track_info.get('origin') if track_info else None,
+        'resolved_origin': resolved_origin,
     })
 
 
@@ -596,39 +616,217 @@ def _calc_track_lap_indexing(ctx: CalculatorContext) -> list[str]:
     return written
 
 
+def _canonical_negate_mask(
+    qx: float, qy: float, qz: float, qw: float
+) -> bool:
+    eps = 1e-12
+    for comp in (qw, qz, qy, qx):
+        if abs(comp) > eps:
+            return comp < 0.0
+    return False
+
+
+def rotate_ned_quats_by_yaw_deg(
+    qx: np.ndarray,
+    qy: np.ndarray,
+    qz: np.ndarray,
+    qw: np.ndarray,
+    yaw_offset_deg: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate NED + FRD quaternions clockwise around +Z Down with hemisphere continuity."""
+    n = len(qx)
+    nan_arr = np.full(n, np.nan, dtype=np.float64)
+    ox = nan_arr.copy()
+    oy = nan_arr.copy()
+    oz = nan_arr.copy()
+    ow = nan_arr.copy()
+    if n == 0:
+        return ox, oy, oz, ow
+
+    valid = np.isfinite(qx) & np.isfinite(qy) & np.isfinite(qz) & np.isfinite(qw)
+    q_norm = np.sqrt(np.where(valid, qx * qx + qy * qy + qz * qz + qw * qw, 1.0))
+    valid &= q_norm > 1e-6
+    if not np.any(valid):
+        return ox, oy, oz, ow
+
+    safe_norm = np.where(valid, q_norm, 1.0)
+    iqx = np.where(valid, qx / safe_norm, 0.0)
+    iqy = np.where(valid, qy / safe_norm, 0.0)
+    iqz = np.where(valid, qz / safe_norm, 0.0)
+    iqw = np.where(valid, qw / safe_norm, 1.0)
+
+    if yaw_offset_deg != 0.0:
+        half = 0.5 * math.radians(yaw_offset_deg)
+        s = math.sin(half)
+        c = math.cos(half)
+        rx = c * iqx - s * iqy
+        ry = c * iqy + s * iqx
+        rz = c * iqz + s * iqw
+        rw = c * iqw - s * iqz
+    else:
+        rx, ry, rz, rw = iqx, iqy, iqz, iqw
+
+    if n > 1:
+        pair_valid = valid[:-1] & valid[1:]
+        dots = rx[:-1] * rx[1:] + ry[:-1] * ry[1:] + rz[:-1] * rz[1:] + rw[:-1] * rw[1:]
+        neg_steps = np.zeros(n, dtype=np.int8)
+        neg_steps[1:] = np.where(pair_valid & (dots < 0.0), 1, 0)
+        sign_arr = 1.0 - 2.0 * (np.cumsum(neg_steps) & 1)
+    else:
+        sign_arr = np.ones(n, dtype=np.float64)
+
+    rx = rx * sign_arr
+    ry = ry * sign_arr
+    rz = rz * sign_arr
+    rw = rw * sign_arr
+
+    prev_valid = np.concatenate(([False], valid[:-1]))
+    next_valid = np.concatenate((valid[1:], [False]))
+    seg_starts = np.flatnonzero(valid & ~prev_valid)
+    seg_ends = np.flatnonzero(valid & ~next_valid) + 1
+    for s_idx, e_idx in zip(seg_starts, seg_ends):
+        if _canonical_negate_mask(
+            float(rx[s_idx]), float(ry[s_idx]), float(rz[s_idx]), float(rw[s_idx])
+        ):
+            rx[s_idx:e_idx] = -rx[s_idx:e_idx]
+            ry[s_idx:e_idx] = -ry[s_idx:e_idx]
+            rz[s_idx:e_idx] = -rz[s_idx:e_idx]
+            rw[s_idx:e_idx] = -rw[s_idx:e_idx]
+
+    ox[valid] = rx[valid]
+    oy[valid] = ry[valid]
+    oz[valid] = rz[valid]
+    ow[valid] = rw[valid]
+    return ox, oy, oz, ow
+
+
+def _resolve_local_ned_yaw_offset_deg(ctx: CalculatorContext) -> float:
+    """Resolve clockwise yaw offset (deg) from Game North to True WGS84 Geodetic North."""
+    resolved_track = str((ctx.track_info or {}).get('track_name') or ctx.metadata.get('track_name') or '')
+    try:
+        origin = resolve_simulator_origin(ctx.metadata, resolved_track)
+    except ValueError:
+        origin = None
+    if origin is not None:
+        return float(origin.local_ned_yaw_offset_deg())
+
+    lat_arr = ctx.derived_cols.get('Latitude', ctx.primary_cols.get('Latitude'))
+    lon_arr = ctx.derived_cols.get('Longitude', ctx.primary_cols.get('Longitude'))
+    x_arr = ctx.primary_cols.get('x')
+    z_arr = ctx.primary_cols.get('z')
+    affine = _build_local_xz_to_gps_affine(ctx.metadata, resolved_track, lat_arr, lon_arr, x_arr, z_arr)
+    if affine is not None:
+        league = str(ctx.metadata.get('league') or '').lower()
+        gn_z = -1.0 if league in ('ac', 'acevo', 'acr') else 1.0
+        brg = _world_xz_to_gps_bearing(
+            np.array([0.0], dtype=np.float64),
+            np.array([gn_z], dtype=np.float64),
+            affine,
+        )
+        if np.isfinite(brg[0]):
+            return float(brg[0])
+    return 0.0
+
+
+def _ned_quat_to_heading_deg(
+    qx: np.ndarray,
+    qy: np.ndarray,
+    qz: np.ndarray,
+    qw: np.ndarray,
+) -> np.ndarray:
+    """Compute compass heading [0, 360) clockwise from North for NED + FRD quaternions."""
+    n = len(qx)
+    out = np.full(n, np.nan, dtype=np.float64)
+    valid = np.isfinite(qx) & np.isfinite(qy) & np.isfinite(qz) & np.isfinite(qw)
+    q_norm = np.sqrt(np.where(valid, qx * qx + qy * qy + qz * qz + qw * qw, 1.0))
+    valid &= q_norm > 1e-6
+    if not np.any(valid):
+        return out
+
+    iqx = qx[valid] / q_norm[valid]
+    iqy = qy[valid] / q_norm[valid]
+    iqz = qz[valid] / q_norm[valid]
+    iqw = qw[valid] / q_norm[valid]
+
+    d_north = 1.0 - 2.0 * (iqy * iqy + iqz * iqz)
+    d_east = 2.0 * (iqw * iqz + iqx * iqy)
+    h_ok = np.hypot(d_east, d_north) > 1e-9
+    out[valid] = np.where(h_ok, np.degrees(np.arctan2(d_east, d_north)) % 360.0, np.nan)
+    return out
+
+
+@register_calculator('sim_local_quat_to_ned', version=1, deps_fn=_deps_sim_local_to_gps)
+def _calc_sim_local_quat_to_ned(ctx: CalculatorContext) -> list[str]:
+    p = ctx.primary_cols
+    has_ori = all(k in p for k in ('Local Ori Quat X', 'Local Ori Quat Y', 'Local Ori Quat Z', 'Local Ori Quat W'))
+    has_cam = all(k in p for k in ('Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W'))
+    if not has_ori and not has_cam:
+        return []
+
+    yaw_offset_deg = _resolve_local_ned_yaw_offset_deg(ctx)
+    written: list[str] = []
+
+    if has_ori:
+        ox, oy, oz, ow = rotate_ned_quats_by_yaw_deg(
+            p['Local Ori Quat X'], p['Local Ori Quat Y'], p['Local Ori Quat Z'], p['Local Ori Quat W'],
+            yaw_offset_deg,
+        )
+        if any(np.any(np.isfinite(arr)) for arr in (ox, oy, oz, ow)):
+            ctx.derived_cols['Ori Quat X'] = ox
+            ctx.derived_cols['Ori Quat Y'] = oy
+            ctx.derived_cols['Ori Quat Z'] = oz
+            ctx.derived_cols['Ori Quat W'] = ow
+            written.extend(['Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W'])
+
+    if has_cam:
+        cx, cy, cz, cw = rotate_ned_quats_by_yaw_deg(
+            p['Local Cam Quat X'], p['Local Cam Quat Y'], p['Local Cam Quat Z'], p['Local Cam Quat W'],
+            yaw_offset_deg,
+        )
+        if any(np.any(np.isfinite(arr)) for arr in (cx, cy, cz, cw)):
+            ctx.derived_cols['Cam Quat X'] = cx
+            ctx.derived_cols['Cam Quat Y'] = cy
+            ctx.derived_cols['Cam Quat Z'] = cz
+            ctx.derived_cols['Cam Quat W'] = cw
+            written.extend(['Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'])
+
+    return written
+
+
 def _deps_sim_quat_kinematics(
     metadata: dict[str, Any], track_info: dict[str, Any], _aux: dict[str, str]
 ) -> str:
     return _deps_sim_local_to_gps(metadata, track_info, _aux)
 
 
-@register_calculator('sim_quat_kinematics', version=1, deps_fn=_deps_sim_quat_kinematics)
+@register_calculator('sim_quat_kinematics', version=2, deps_fn=_deps_sim_quat_kinematics)
 def _calc_sim_quat_kinematics(ctx: CalculatorContext) -> list[str]:
     p = ctx.primary_cols
-    has_quat = any(k in p for k in ('Ori Quat X', 'q_x', 'Ori Quat W'))
+    d = ctx.derived_cols
+    has_quat = any(k in d or k in p for k in ('Ori Quat X', 'q_x', 'Ori Quat W'))
     if not has_quat:
         return []
     n = len(p.get('Time', np.zeros(0)))
     if n == 0:
         return []
 
-    def _col(primary_key: str, alt_key: str, default_val: float) -> np.ndarray:
-        arr = p.get(primary_key)
-        if arr is None:
-            arr = p.get(alt_key)
-        if arr is None:
-            return np.full(n, default_val, dtype=np.float64)
-        return np.where(np.isfinite(arr), arr, default_val)
+    def _col(primary_key: str, alt_key: str) -> np.ndarray | None:
+        if primary_key in d:
+            return d[primary_key]
+        if primary_key in p:
+            return p[primary_key]
+        return p.get(alt_key)
 
-    q_x = _col('Ori Quat X', 'q_x', 0.0)
-    q_y = _col('Ori Quat Y', 'q_y', 0.0)
-    q_z = _col('Ori Quat Z', 'q_z', 0.0)
-    q_w = _col('Ori Quat W', 'q_w', 1.0)
+    q_x = _col('Ori Quat X', 'q_x')
+    q_y = _col('Ori Quat Y', 'q_y')
+    q_z = _col('Ori Quat Z', 'q_z')
+    q_w = _col('Ori Quat W', 'q_w')
+    if q_x is None or q_y is None or q_z is None or q_w is None:
+        return []
 
-    siny_cosp = 2.0 * (q_w * q_y + q_x * q_z)
-    cosy_cosp = 1.0 - 2.0 * (q_y * q_y + q_z * q_z)
-    kart_heading = np.degrees(np.arctan2(siny_cosp, cosy_cosp)) % 360.0
     course_val = (ctx.course_deg if ctx.course_deg is not None else np.zeros(n)) % 360.0
+    quat_hdg = _ned_quat_to_heading_deg(q_x, q_y, q_z, q_w)
+    kart_heading = np.where(np.isfinite(quat_hdg), quat_hdg, course_val)
 
     ctx.derived_cols['Kart Heading'] = kart_heading
     ctx.derived_cols['Yaw'] = kart_heading.copy()
@@ -636,8 +834,10 @@ def _calc_sim_quat_kinematics(ctx: CalculatorContext) -> list[str]:
 
     has_toe = any(k in p for k in ('Toe FL', 'toe_fl'))
     if has_toe:
-        toe_fl = _col('Toe FL', 'toe_fl', 0.0)
-        toe_fr = _col('Toe FR', 'toe_fr', 0.0)
+        toe_fl = np.where(np.isfinite(p.get('Toe FL', p.get('toe_fl', np.zeros(n)))),
+                          p.get('Toe FL', p.get('toe_fl', np.zeros(n))), 0.0)
+        toe_fr = np.where(np.isfinite(p.get('Toe FR', p.get('toe_fr', np.zeros(n)))),
+                          p.get('Toe FR', p.get('toe_fr', np.zeros(n))), 0.0)
         wa_fl = np.degrees(toe_fl)
         wa_fr = np.degrees(toe_fr)
         slip_front = (course_val - (kart_heading + (wa_fl + wa_fr) / 2.0) + 360.0) % 360.0 - 180.0
@@ -670,7 +870,8 @@ def _deps_gyro_rear_slip(
 @register_calculator('gyro_rear_slip', version=1, deps_fn=_deps_gyro_rear_slip)
 def _calc_gyro_rear_slip(ctx: CalculatorContext) -> list[str]:
     p = ctx.primary_cols
-    if any(k in p for k in ('Ori Quat X', 'q_x', 'Ori Quat W')):
+    quat_keys = ('Local Ori Quat X', 'Ori Quat X', 'q_x', 'Local Ori Quat W', 'Ori Quat W')
+    if any(k in p or k in ctx.derived_cols for k in quat_keys):
         return []
     time_arr = p.get('Time')
     yaw_arr = p.get('Yaw Rate')
@@ -710,7 +911,8 @@ def _deps_gyro_axle_forces(
 @register_calculator('gyro_axle_forces', version=1, deps_fn=_deps_gyro_axle_forces)
 def _calc_gyro_axle_forces(ctx: CalculatorContext) -> list[str]:
     p = ctx.primary_cols
-    if any(k in p for k in ('Ori Quat X', 'q_x', 'Ori Quat W')):
+    quat_keys = ('Local Ori Quat X', 'Ori Quat X', 'q_x', 'Local Ori Quat W', 'Ori Quat W')
+    if any(k in p or k in ctx.derived_cols for k in quat_keys):
         return []
     time_arr = p.get('Time')
     yaw_arr = p.get('Yaw Rate')
@@ -958,6 +1160,270 @@ def _calc_aux_stream_align(ctx: CalculatorContext) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Gaze Kinematics Calculator
+# ---------------------------------------------------------------------------
+
+_DEFAULT_CAMERA_PROJECTION = {'vfov_deg': 50.0, 'resolution_px': (1920, 1080)}
+
+AffineXZToGPS = tuple[float, float, float, float, float, float, float, float]
+
+
+def _build_local_xz_to_gps_affine(
+    metadata: dict[str, Any],
+    resolved_track: str,
+    lat_arr: np.ndarray | None,
+    lon_arr: np.ndarray | None,
+    x_arr: np.ndarray | None,
+    z_arr: np.ndarray | None,
+) -> AffineXZToGPS | None:
+    """Build affine mapping (x, z) -> (lat, lon) from TrackOrigin or least-squares fit."""
+    try:
+        origin = resolve_simulator_origin(metadata, resolved_track)
+    except ValueError:
+        origin = None
+
+    if origin is not None:
+        lat0, lon0 = origin.to_gps(0.0, 0.0)
+        lat_x, lon_x = origin.to_gps(1.0, 0.0)
+        lat_z, lon_z = origin.to_gps(0.0, 1.0)
+        m_lat, m_lon = rt_track_data.wgs84_meters_per_degree(lat0)
+        return (
+            lat0,
+            lat_x - lat0,
+            lat_z - lat0,
+            lon0,
+            lon_x - lon0,
+            lon_z - lon0,
+            m_lat,
+            m_lon,
+        )
+
+    if x_arr is None or z_arr is None or lat_arr is None or lon_arr is None:
+        return None
+    valid = (
+        np.isfinite(x_arr)
+        & np.isfinite(z_arr)
+        & np.isfinite(lat_arr)
+        & np.isfinite(lon_arr)
+        & ~((lat_arr == 0.0) & (lon_arr == 0.0))
+    )
+    if int(np.count_nonzero(valid)) < 10:
+        return None
+
+    xv = x_arr[valid].astype(np.float64)
+    zv = z_arr[valid].astype(np.float64)
+    latv = lat_arr[valid].astype(np.float64)
+    lonv = lon_arr[valid].astype(np.float64)
+
+    mx = float(np.mean(xv))
+    mz = float(np.mean(zv))
+    dx = xv - mx
+    dz = zv - mz
+    cov_xx = float(np.mean(dx * dx))
+    cov_zz = float(np.mean(dz * dz))
+    cov_xz = float(np.mean(dx * dz))
+    if abs(cov_xx * cov_zz - cov_xz * cov_xz) < 1.0:
+        return None
+
+    design = np.column_stack([np.ones(len(xv), dtype=np.float64), dx, dz])
+    c_lat = np.linalg.lstsq(design, latv, rcond=None)[0]
+    c_lon = np.linalg.lstsq(design, lonv, rcond=None)[0]
+    a0 = float(c_lat[0] - c_lat[1] * mx - c_lat[2] * mz)
+    b0 = float(c_lon[0] - c_lon[1] * mx - c_lon[2] * mz)
+    m_lat, m_lon = rt_track_data.wgs84_meters_per_degree(float(np.median(latv)))
+    return (a0, float(c_lat[1]), float(c_lat[2]), b0, float(c_lon[1]), float(c_lon[2]), m_lat, m_lon)
+
+
+def _world_xz_to_gps_bearing(
+    dx: np.ndarray,
+    dz: np.ndarray,
+    affine: AffineXZToGPS | None,
+) -> np.ndarray:
+    """Convert rFactor world Cartesian horizontal vectors (dx, dz) to GPS compass bearing [0, 360)."""
+    if affine is not None:
+        _, ax, az, _, bx, bz, m_lat, m_lon = affine
+        north_m = (ax * dx + az * dz) * m_lat
+        east_m = (bx * dx + bz * dz) * m_lon
+    else:
+        north_m = dz
+        east_m = dx
+    h_ok = np.hypot(east_m, north_m) > 1e-9
+    return np.where(h_ok, np.degrees(np.arctan2(east_m, north_m)) % 360.0, np.nan)
+
+
+def reconstruct_gaze_arrays(
+    qx: np.ndarray,
+    qy: np.ndarray,
+    qz: np.ndarray,
+    qw: np.ndarray,
+    gaze_u: np.ndarray,
+    gaze_v: np.ndarray,
+    camera_projection: dict[str, Any] | None = None,
+    ref_heading_deg: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Reconstruct derived gaze kinematics from geodetic NED + FRD camera quaternion and 2D gaze UV."""
+    n = len(qx)
+
+    def _nan_arr() -> np.ndarray:
+        return np.full(n, np.nan, dtype=np.float64)
+
+    gaze_heading = _nan_arr()
+    gaze_yaw_offset = _nan_arr()
+    gaze_pitch = _nan_arr()
+
+    proj = telemetry_brtc.normalize_camera_projection(camera_projection) or dict(_DEFAULT_CAMERA_PROJECTION)
+    vfov_deg = float(proj['vfov_deg'])
+    res_w, res_h = proj['resolution_px']
+    tan_half_vfov = math.tan(0.5 * math.radians(vfov_deg))
+    tan_half_hfov = tan_half_vfov * (float(res_w) / float(res_h))
+
+    valid = (
+        np.isfinite(qx)
+        & np.isfinite(qy)
+        & np.isfinite(qz)
+        & np.isfinite(qw)
+        & np.isfinite(gaze_u)
+        & np.isfinite(gaze_v)
+    )
+    q_norm = np.sqrt(
+        np.where(valid, qx * qx + qy * qy + qz * qz + qw * qw, 1.0)
+    )
+    valid &= q_norm > 1e-6
+    if not np.any(valid):
+        return {
+            'Gaze Heading': gaze_heading,
+            'Gaze Yaw Offset': gaze_yaw_offset,
+            'Gaze Pitch': gaze_pitch,
+        }
+
+    # Canonical camera-local FRD unit ray: +x Forward, +y Right, +z Down
+    # Normalized display UV: (0,0) top-left -> (1,1) bottom-right
+    lx = np.ones_like(gaze_u[valid], dtype=np.float64)
+    ly = (2.0 * gaze_u[valid] - 1.0) * tan_half_hfov
+    lz = (2.0 * gaze_v[valid] - 1.0) * tan_half_vfov
+    l_norm = np.sqrt(lx * lx + ly * ly + lz * lz)
+    lx /= l_norm
+    ly /= l_norm
+    lz /= l_norm
+
+    iqx = qx[valid] / q_norm[valid]
+    iqy = qy[valid] / q_norm[valid]
+    iqz = qz[valid] / q_norm[valid]
+    iqw = qw[valid] / q_norm[valid]
+
+    # Active rotation R(q) * v_frd -> v_ned (North, East, Down)
+    dnorth = (
+        (1.0 - 2.0 * (iqy * iqy + iqz * iqz)) * lx
+        + 2.0 * (iqx * iqy - iqw * iqz) * ly
+        + 2.0 * (iqx * iqz + iqw * iqy) * lz
+    )
+    deast = (
+        2.0 * (iqx * iqy + iqw * iqz) * lx
+        + (1.0 - 2.0 * (iqx * iqx + iqz * iqz)) * ly
+        + 2.0 * (iqy * iqz - iqw * iqx) * lz
+    )
+    ddown = (
+        2.0 * (iqx * iqz - iqw * iqy) * lx
+        + 2.0 * (iqy * iqz + iqw * iqx) * ly
+        + (1.0 - 2.0 * (iqx * iqx + iqy * iqy)) * lz
+    )
+
+    horiz = np.hypot(deast, dnorth)
+    hdg_valid = np.where(horiz > 1e-9, np.degrees(np.arctan2(deast, dnorth)) % 360.0, np.nan)
+    gaze_heading[valid] = hdg_valid
+    gaze_pitch[valid] = np.degrees(np.arcsin(np.clip(-ddown, -1.0, 1.0)))
+
+    if ref_heading_deg is not None:
+        ref_v = ref_heading_deg[valid]
+        ref_ok = np.isfinite(ref_v) & np.isfinite(hdg_valid)
+        yaw_out = np.full(len(hdg_valid), np.nan, dtype=np.float64)
+        yaw_out[ref_ok] = (hdg_valid[ref_ok] - ref_v[ref_ok] + 180.0) % 360.0 - 180.0
+        gaze_yaw_offset[valid] = yaw_out
+
+    return {
+        'Gaze Heading': gaze_heading,
+        'Gaze Yaw Offset': gaze_yaw_offset,
+        'Gaze Pitch': gaze_pitch,
+    }
+
+
+def _deps_gaze_kinematics(
+    metadata: dict[str, Any], track_info: dict[str, Any], aux_brtc_paths: dict[str, str]
+) -> str:
+    return _stable_sha256({
+        'sim_deps': _deps_sim_local_to_gps(metadata, track_info, aux_brtc_paths),
+        'aux_deps': _deps_aux_stream_align(metadata, track_info, aux_brtc_paths),
+        'camera_projection': metadata.get('camera_projection'),
+    })
+
+
+@register_calculator('gaze_kinematics', version=4, deps_fn=_deps_gaze_kinematics)
+def _calc_gaze_kinematics(ctx: CalculatorContext) -> list[str]:
+    p = ctx.primary_cols
+    d = ctx.derived_cols
+
+    def _get_geo(name: str) -> np.ndarray | None:
+        return d[name] if name in d else p.get(name)
+
+    def _get_aux(name: str, aux_prefix: str) -> np.ndarray | None:
+        if name in p:
+            return p[name]
+        if f'{aux_prefix}:{name}' in d:
+            return d[f'{aux_prefix}:{name}']
+        return d.get(name)
+
+    qx = _get_geo('Cam Quat X')
+    qy = _get_geo('Cam Quat Y')
+    qz = _get_geo('Cam Quat Z')
+    qw = _get_geo('Cam Quat W')
+    gaze_u = _get_aux('Gaze X', 'tobii_gaze')
+    gaze_v = _get_aux('Gaze Y', 'tobii_gaze')
+
+    if any(arr is None for arr in (qx, qy, qz, qw, gaze_u, gaze_v)):
+        return []
+    assert qx is not None and qy is not None and qz is not None and qw is not None
+    assert gaze_u is not None and gaze_v is not None
+
+    ref_heading: np.ndarray | None = ctx.course_deg
+    kart_hdg = d.get('Kart Heading')
+    if kart_hdg is not None:
+        ref_heading = (
+            np.where(np.isfinite(kart_hdg), kart_hdg, ctx.course_deg)
+            if ctx.course_deg is not None
+            else kart_hdg
+        )
+    else:
+        oq_x = _get_geo('Ori Quat X')
+        oq_y = _get_geo('Ori Quat Y')
+        oq_z = _get_geo('Ori Quat Z')
+        oq_w = _get_geo('Ori Quat W')
+        if oq_x is not None and oq_y is not None and oq_z is not None and oq_w is not None:
+            quat_kh = _ned_quat_to_heading_deg(oq_x, oq_y, oq_z, oq_w)
+            ref_heading = (
+                np.where(np.isfinite(quat_kh), quat_kh, ctx.course_deg)
+                if ctx.course_deg is not None
+                else quat_kh
+            )
+
+    out = reconstruct_gaze_arrays(
+        qx=qx,
+        qy=qy,
+        qz=qz,
+        qw=qw,
+        gaze_u=gaze_u,
+        gaze_v=gaze_v,
+        camera_projection=ctx.metadata.get('camera_projection'),
+        ref_heading_deg=ref_heading,
+    )
+    written: list[str] = []
+    for col_name, col_arr in out.items():
+        if np.any(np.isfinite(col_arr)):
+            ctx.derived_cols[col_name] = col_arr
+            written.append(col_name)
+    return written
+
+
+# ---------------------------------------------------------------------------
 # Execution & Staleness Verification
 # ---------------------------------------------------------------------------
 
@@ -991,11 +1457,18 @@ def is_derived_manifest_fresh(
     recorded = derived_manifest.get('calculators')
     if not isinstance(recorded, dict):
         return False
-    expected = expected_calculator_provenance(metadata, track_info, aux_brtc_paths)
-    has_aux = bool(aux_brtc_paths)
+    aux_map = aux_brtc_paths or {}
+    expected = expected_calculator_provenance(metadata, track_info, aux_map)
+    has_aux = bool(aux_map)
     for name, exp_info in expected.items():
         rec_info = recorded.get(name)
         if not isinstance(rec_info, dict):
+            if (
+                name == 'gaze_kinematics'
+                and 'tobii_gaze' not in aux_map
+                and metadata.get('camera_projection') is None
+            ):
+                continue
             return False
         if rec_info.get('deps_hash') != exp_info['deps_hash']:
             return False

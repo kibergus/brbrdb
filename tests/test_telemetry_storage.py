@@ -32,6 +32,7 @@ import pytest
 import _telemetry_native
 import app as flask_app
 from mcp_server import image_tools, server as mcp_server
+from race_tools import rfactor
 import telemetry_brtc
 import telemetry_calculators
 import telemetry_store
@@ -859,19 +860,19 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
         {'name': 'Lap Distance', 'scale': 0.01},
     ]
     cam_channels = [
-        {'name': 'Cam Pos X', 'scale': 0.001},
-        {'name': 'Cam Pos Y', 'scale': 0.001},
-        {'name': 'Cam Pos Z', 'scale': 0.001},
-        {'name': 'Cam Quat X', 'scale': 0.0001},
-        {'name': 'Cam Quat Y', 'scale': 0.0001},
-        {'name': 'Cam Quat Z', 'scale': 0.0001},
-        {'name': 'Cam Quat W', 'scale': 0.0001},
+        {'name': 'Local Cam Pos X', 'scale': 0.001},
+        {'name': 'Local Cam Pos Y', 'scale': 0.001},
+        {'name': 'Local Cam Pos Z', 'scale': 0.001},
+        {'name': 'Local Cam Quat X', 'scale': 0.0001},
+        {'name': 'Local Cam Quat Y', 'scale': 0.0001},
+        {'name': 'Local Cam Quat Z', 'scale': 0.0001},
+        {'name': 'Local Cam Quat W', 'scale': 0.0001},
     ]
     rows_68 = [
         [0.00, 51.31000, 0.50000, 30.0, 1.0, 0.0, 10.000, 1.500, -5.000, 0.0, 0.0, 0.0, 1.0],
         # mCameraType > 2 -> all 7 camera channels emit NaN (-32768 sentinel in 0x04 delta)
         [0.01, 51.31001, 0.50001, 31.0, 1.0, 2.0, math.nan, math.nan, math.nan, math.nan, math.nan, math.nan, math.nan],
-        # Switch back to driving camera -> automatic 0x03 Baseline keyframe, Cam Quat X/Y/Z all 0.0!
+        # Switch back to driving camera -> automatic 0x03 Baseline keyframe, Local Cam Quat X/Y/Z all 0.0!
         [0.02, 51.31002, 0.50002, 32.0, 1.0, 4.0, 1.234, 0.567, -8.901, 0.0, 0.0, 0.0, 1.0],
         [0.03, 51.31003, 0.50003, 33.0, 1.0, 6.0, 1.334, 0.577, -8.801, 0.0, 0.0, 0.0, 1.0],
     ]
@@ -929,15 +930,22 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
 
     prim_man = telemetry_brtc.read_brtc_manifest(str(tel_dir / f'{stem_68}.primary.brtc'))
     assert prim_man['metadata']['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
-    for cam_col in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'):
+    for cam_col in (
+        'Local Cam Pos X', 'Local Cam Pos Y', 'Local Cam Pos Z',
+        'Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W',
+    ):
         assert prim_man['columns'][cam_col]['has_data'] is True
 
     prim_cols = telemetry_brtc.read_brtc_columns(str(tel_dir / f'{stem_68}.primary.brtc'), manifest=prim_man)
-    assert np.isnan(prim_cols['Cam Pos X'][1])
-    assert np.isnan(prim_cols['Cam Quat W'][1])
-    assert prim_cols['Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
-    assert prim_cols['Cam Quat X'][2] == pytest.approx(0.0, abs=1e-4)
-    assert prim_cols['Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
+    assert np.isnan(prim_cols['Local Cam Pos X'][1])
+    assert np.isnan(prim_cols['Local Cam Quat W'][1])
+    assert prim_cols['Local Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
+    assert prim_cols['Local Cam Quat X'][2] == pytest.approx(0.0, abs=1e-4)
+    assert prim_cols['Local Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
+
+    deriv_cols_cam = telemetry_brtc.read_brtc_columns(str(tel_dir / f'{stem_68}.derived.brtc'))
+    assert np.isnan(deriv_cols_cam['Cam Quat W'][1])
+    assert deriv_cols_cam['Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
 
     mock_s68 = MagicMock()
     mock_s68.session_id = '12_30_practice'
@@ -981,7 +989,11 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
             'vfov_deg': 50.0,
             'resolution_px': [1920, 1080],
         }
-        for c_name in ('Cam Pos X', 'Cam Pos Y', 'Cam Pos Z', 'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W'):
+        for c_name in (
+            'Local Cam Pos X', 'Local Cam Pos Y', 'Local Cam Pos Z',
+            'Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W',
+            'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
+        ):
             assert c_name in by_sid['12_30_practice']['columns']
         assert 'camera_projection' not in by_sid['13_00_qualifying']
 
@@ -995,14 +1007,17 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
         assert 'camera_resolution_px,1920x1080' in csv_text
         csv_lines = [line for line in csv_text.splitlines() if line.strip()]
         header_cols = csv_lines[-5].split(',')
-        idx_cpx = header_cols.index('Cam Pos X')
-        idx_cqw = header_cols.index('Cam Quat W')
+        idx_cpx = header_cols.index('Local Cam Pos X')
+        idx_cqw = header_cols.index('Local Cam Quat W')
+        idx_gcqw = header_cols.index('Cam Quat W')
         row1_cells = csv_lines[-3].split(',')
         row2_cells = csv_lines[-2].split(',')
         assert row1_cells[idx_cpx] == ''
         assert row1_cells[idx_cqw] == ''
+        assert row1_cells[idx_gcqw] == ''
         assert row2_cells[idx_cpx] == '1.234'
         assert row2_cells[idx_cqw] == '1.000000'
+        assert row2_cells[idx_gcqw] == '1.000000'
 
     # Verify MCP list_sessions + get_telemetry_data expose camera_projection & NaN-preserving camera pose
     with (
@@ -1029,7 +1044,7 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
                         'session_id': '12_30_practice',
                         'track': 'Buckmore Park',
                         'date': '2026-11-15',
-                        'channels': ['Cam Pos X', 'Cam Quat X', 'Cam Quat W'],
+                        'channels': ['Local Cam Pos X', 'Local Cam Quat X', 'Local Cam Quat W', 'Cam Quat W'],
                     },
                 },
             },
@@ -1038,8 +1053,10 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
         assert resp_mcp.status_code == 200
         mcp_payload = json.loads(resp_mcp.get_json()['result']['content'][0]['text'])
         assert mcp_payload['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
-        assert mcp_payload['data']['Cam Pos X'][1] is None
-        assert mcp_payload['data']['Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
+        assert mcp_payload['data']['Local Cam Pos X'][1] is None
+        assert mcp_payload['data']['Cam Quat W'][1] is None
+        assert mcp_payload['data']['Local Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
+        assert mcp_payload['data']['Local Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
         assert mcp_payload['data']['Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
 
 
@@ -1287,3 +1304,319 @@ def test_tobii_gaze_and_face_streams_retention_rollover_and_alignment(tmp_path: 
             assert raw_payload['aux_stream'] == stream_name
             for rc in req_cols:
                 assert rc in raw_payload['columns']
+
+
+def _ned_yaw_quat(yaw_deg: float) -> tuple[float, float, float, float]:
+    """Create canonical Game/Geodetic NED + FRD quaternion for clockwise yaw_deg around +Z Down."""
+    half = 0.5 * math.radians(yaw_deg)
+    return (0.0, 0.0, math.sin(half), math.cos(half))
+
+
+def test_gaze_kinematics_derived_channels_and_mcp_exposure(tmp_path: Path) -> None:
+    """Verify NED + FRD local->geodetic quats, Kart Heading, Gaze channels, invalidation, and MCP."""
+    meeting_dir = tmp_path / 'meetings' / '2026_11_15_buckmore_park'
+    tel_dir = meeting_dir / 'telemetry'
+    tel_dir.mkdir(parents=True)
+    origin = rfactor.get_track_origin('Buckmore Park')
+    proj = rfactor.RFactorCameraProjection(vfov_deg=50.0, resolution_px=(1920, 1080))
+
+    # Clockwise right-turn sequence in Game NED + FRD (North 0 -> East 90 -> South 180 -> West 270 deg)
+    # Using Buckmore Park (angle_deg=-2.0 => local_ned_yaw_offset_deg = +2.0 deg):
+    # Geodetic bearings become 2.0 -> 92.0 -> 182.0 -> 272.0 deg!
+    q_north = _ned_yaw_quat(0.0)
+    q_east = _ned_yaw_quat(90.0)
+    q_south = _ned_yaw_quat(180.0)
+    q_west = _ned_yaw_quat(270.0)
+    ori_quats = [q_north, q_east, q_south, q_west, q_north, q_north]
+    cam_quats = ori_quats[:5] + [(math.nan, math.nan, math.nan, math.nan)]
+    gaze_u_vals = [0.5, 0.85, 0.15, 0.5, math.nan, 0.5]
+    gaze_v_vals = [0.5, 0.5, 0.1, 0.9, math.nan, 0.5]
+
+    xs = [float(i) for i in range(len(ori_quats))]
+    zs = [float(i) * 2.0 for i in range(len(ori_quats))]
+    lats, lons = zip(*(origin.to_gps(x, z) for x, z in zip(xs, zs)))
+
+    primary_cols = {
+        'Time': np.array([i * 0.01 for i in range(len(ori_quats))], dtype=np.float64),
+        'Latitude': np.array(lats, dtype=np.float64),
+        'Longitude': np.array(lons, dtype=np.float64),
+        'Speed': np.full(len(ori_quats), 40.0, dtype=np.float64),
+        'Lap': np.ones(len(ori_quats), dtype=np.float64),
+        'Lap Distance': np.array([float(i) * 2.0 for i in range(len(ori_quats))], dtype=np.float64),
+        'x': np.array(xs, dtype=np.float64),
+        'z': np.array(zs, dtype=np.float64),
+        'Local Ori Quat X': np.array([q[0] for q in ori_quats], dtype=np.float64),
+        'Local Ori Quat Y': np.array([q[1] for q in ori_quats], dtype=np.float64),
+        'Local Ori Quat Z': np.array([q[2] for q in ori_quats], dtype=np.float64),
+        'Local Ori Quat W': np.array([q[3] for q in ori_quats], dtype=np.float64),
+        'Local Cam Pos X': np.array(xs, dtype=np.float64),
+        'Local Cam Pos Y': np.full(len(ori_quats), 0.85, dtype=np.float64),
+        'Local Cam Pos Z': np.array(zs, dtype=np.float64),
+        'Local Cam Quat X': np.array([q[0] for q in cam_quats], dtype=np.float64),
+        'Local Cam Quat Y': np.array([q[1] for q in cam_quats], dtype=np.float64),
+        'Local Cam Quat Z': np.array([q[2] for q in cam_quats], dtype=np.float64),
+        'Local Cam Quat W': np.array([q[3] for q in cam_quats], dtype=np.float64),
+    }
+    prim_scales = {
+        k: telemetry_store.default_brt1_scale_for_channel(k)
+        for k in primary_cols
+    }
+    prim_meta = {
+        'track_name': 'Buckmore Park',
+        'league': 'kartsim',
+        'driver_name': 'Driver A',
+        'session_start_date': '2026-11-15',
+        'camera_projection': {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]},
+    }
+    stem = '15_30_practice_driver_a'
+    prim_path = tel_dir / f'{stem}.primary.brtc'
+    telemetry_brtc.write_brtc(
+        str(prim_path),
+        columns=primary_cols,
+        preferred_scales=prim_scales,
+        metadata=prim_meta,
+        column_order=list(primary_cols.keys()),
+    )
+
+    aux_cols = {
+        'Time': np.array([i * 0.01 for i in range(len(ori_quats))], dtype=np.float64),
+        'Gaze X': np.array(gaze_u_vals, dtype=np.float64),
+        'Gaze Y': np.array(gaze_v_vals, dtype=np.float64),
+    }
+    aux_path = tel_dir / f'{stem}.aux.tobii_gaze.brtc'
+    telemetry_brtc.write_brtc(
+        str(aux_path),
+        columns=aux_cols,
+        preferred_scales={'Time': 0.0001, 'Gaze X': 0.0001, 'Gaze Y': 0.0001},
+        metadata={'stream': 'tobii_gaze', 'session_start_date': '2026-11-15'},
+        column_order=['Time', 'Gaze X', 'Gaze Y'],
+    )
+
+    loaded_cols, _order, loaded_meta = telemetry_store.read_driver_columns(
+        str(tel_dir),
+        stem,
+        track_data={'track_name': 'Buckmore Park', 'lap_length': 1200.0},
+    )
+    assert loaded_meta is not None
+    expected_deriv = [
+        'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W',
+        'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
+        'Kart Heading', 'Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch',
+    ]
+    for col in expected_deriv:
+        assert col in loaded_cols
+    for removed_col in ('Gaze Target Lat', 'Gaze Target Lon', 'Gaze Lookahead'):
+        assert removed_col not in loaded_cols
+
+    # Verify exact agreement with race_tools NED + FRD reference math across all valid orientations
+    for idx in range(4):
+        exp_kart = rfactor.reconstruct_kart_heading(ori_quats[idx], origin)
+        exp_gaze = rfactor.reconstruct_gaze_map_yaw(
+            gaze_u_vals[idx], gaze_v_vals[idx], cam_quats[idx], proj, origin
+        )
+        exp_yaw_off = (exp_gaze - exp_kart + 180.0) % 360.0 - 180.0
+        exp_pitch = rfactor.reconstruct_gaze_pitch_deg(
+            gaze_u_vals[idx], gaze_v_vals[idx], cam_quats[idx], proj
+        )
+        assert loaded_cols['Kart Heading'][idx] == pytest.approx(exp_kart, abs=0.05)
+        assert loaded_cols['Gaze Heading'][idx] == pytest.approx(exp_gaze, abs=0.05)
+        assert loaded_cols['Gaze Yaw Offset'][idx] == pytest.approx(exp_yaw_off, abs=0.05)
+        assert loaded_cols['Gaze Pitch'][idx] == pytest.approx(exp_pitch, abs=0.05)
+
+    # Verify clockwise right-turn progression (North->East->South->West + 2 deg Buckmore offset)
+    for k, exp_deg in enumerate((2.0, 92.0, 182.0, 272.0)):
+        assert float(loaded_cols['Kart Heading'][k]) == pytest.approx(exp_deg, abs=0.02)
+
+    geo_turn_quats = [
+        telemetry_calculators.rt_track_data.local_ned_quat_to_geodetic_ned(q, origin)
+        for q in ori_quats[:4]
+    ]
+    center_turn_out = telemetry_calculators.reconstruct_gaze_arrays(
+        qx=np.array([q[0] for q in geo_turn_quats], dtype=np.float64),
+        qy=np.array([q[1] for q in geo_turn_quats], dtype=np.float64),
+        qz=np.array([q[2] for q in geo_turn_quats], dtype=np.float64),
+        qw=np.array([q[3] for q in geo_turn_quats], dtype=np.float64),
+        gaze_u=np.full(4, 0.5, dtype=np.float64),
+        gaze_v=np.full(4, 0.5, dtype=np.float64),
+        camera_projection={'vfov_deg': 50.0, 'resolution_px': [1920, 1080]},
+    )
+    for k, exp_deg in enumerate((2.0, 92.0, 182.0, 272.0)):
+        assert float(center_turn_out['Gaze Heading'][k]) == pytest.approx(exp_deg, abs=0.01)
+
+    # Specific physical expectations
+    assert loaded_cols['Gaze Yaw Offset'][0] == pytest.approx(0.0, abs=0.05)
+    assert loaded_cols['Gaze Pitch'][0] == pytest.approx(0.0, abs=0.05)
+    assert loaded_cols['Gaze Yaw Offset'][1] > 15.0  # u=0.85 -> looking right
+    assert loaded_cols['Gaze Pitch'][1] == pytest.approx(0.0, abs=0.05)
+    assert loaded_cols['Gaze Yaw Offset'][2] < -15.0  # u=0.15 -> looking left
+    assert loaded_cols['Gaze Pitch'][2] > 10.0  # v=0.1 -> looking up
+    assert loaded_cols['Gaze Yaw Offset'][3] == pytest.approx(0.0, abs=0.05)
+    assert loaded_cols['Gaze Pitch'][3] < -10.0  # v=0.9 -> looking down
+
+    # Rows 4 (blink) & 5 (trackside NaN quat) must stay NaN for gaze outputs (and Cam Quat at row 5)
+    for gap_idx in (4, 5):
+        for col in ('Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch'):
+            assert math.isnan(float(loaded_cols[col][gap_idx]))
+    assert math.isnan(float(loaded_cols['Cam Quat W'][5]))
+
+    # Verify version provenance (sim_local_quat_to_ned=1, sim_quat_kinematics=2, gaze_kinematics=4)
+    deriv_path = tel_dir / f'{stem}.derived.brtc'
+    deriv_man = telemetry_brtc.read_brtc_manifest(str(deriv_path))
+    assert deriv_man['calculators']['sim_local_quat_to_ned']['version'] == 1
+    assert deriv_man['calculators']['sim_quat_kinematics']['version'] == 2
+    assert deriv_man['calculators']['gaze_kinematics']['version'] == 4
+    assert deriv_man['columns']['Gaze Heading']['preferred_scale'] == pytest.approx(0.01, abs=1e-6)
+    deriv_cols = telemetry_brtc.read_brtc_columns(str(deriv_path), manifest=deriv_man)
+    for removed_col in ('Gaze Target Lat', 'Gaze Target Lon', 'Gaze Lookahead'):
+        assert removed_col not in deriv_cols
+
+    # Verify stale version=3 gaze_kinematics manifest triggers regeneration to version=4
+    stale_man = dict(deriv_man)
+    stale_man['calculators'] = dict(deriv_man['calculators'])
+    stale_man['calculators']['gaze_kinematics'] = {
+        'version': 3,
+        'deps_hash': deriv_man['calculators']['gaze_kinematics']['deps_hash'],
+        'columns': ['Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch'],
+    }
+    assert not telemetry_calculators.is_derived_manifest_fresh(
+        stale_man,
+        len(ori_quats),
+        prim_meta,
+        {'track_name': 'Buckmore Park', 'lap_length': 1200.0},
+        {'tobii_gaze': str(aux_path)},
+    )
+
+    # Verify changing TrackOrigin angle_deg invalidates derived provenance automatically
+    shifted_origin = rfactor.RFactorTrackOrigin(
+        lat=origin.lat,
+        lon=origin.lon,
+        correction=telemetry_calculators.rt_track_data.Correction(
+            north_m=origin.correction.north_m,
+            east_m=origin.correction.east_m,
+            angle_deg=origin.correction.angle_deg + 5.0,
+        ),
+        heading=origin.heading,
+    )
+    with patch('telemetry_calculators.resolve_simulator_origin', return_value=shifted_origin):
+        assert not telemetry_calculators.is_derived_manifest_fresh(
+            deriv_man,
+            len(ori_quats),
+            prim_meta,
+            {'track_name': 'Buckmore Park', 'lap_length': 1200.0},
+            {'tobii_gaze': str(aux_path)},
+        )
+
+    # Verify MCP get_telemetry_data exposes derived gaze channels cleanly with None for blinks
+    mock_sess = MagicMock()
+    mock_sess.session_id = '15_30_practice'
+    mock_sess.session_name = 'Practice'
+    mock_sess.short_name = 'Practice'
+    mock_sess.track_name = 'Buckmore Park'
+    mock_sess.date = '2026-11-15'
+    mock_sess.league = 'kartsim'
+    mock_sess.class_name = ['25_ksp_senior_max']
+    mock_sess.meeting_dir = str(meeting_dir)
+    mock_sess.meeting_folder = '2026_11_15_buckmore_park'
+    mock_sess.camera_projection = {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+
+    client = flask_app.app.test_client()
+    mock_keys = {
+        'gaze_key': {
+            'see_leagues': ['*'],
+            'see_telemetry': True,
+        }
+    }
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('race_db.RaceDB.find_sessions', return_value=[mock_sess]),
+        patch('race_db.RaceDB.get_session_drivers', return_value=['Driver A']),
+        patch('race_db.RaceDB.get_track', return_value={'track_name': 'Buckmore Park', 'lap_length': 1200.0}),
+        patch('race_db.RaceDB.load', return_value=pd.DataFrame()),
+    ):
+        resp_mcp = client.post(
+            '/api/mcp',
+            headers={'X-API-Key': 'gaze_key'},
+            json={
+                'jsonrpc': '2.0',
+                'id': 103,
+                'method': 'tools/call',
+                'params': {
+                    'name': 'get_telemetry_data',
+                    'arguments': {
+                        'session_id': '15_30_practice',
+                        'track': 'Buckmore Park',
+                        'date': '2026-11-15',
+                        'channels': ['Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch', 'Kart Heading'],
+                    },
+                },
+            },
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp_mcp.status_code == 200
+        mcp_data = json.loads(resp_mcp.get_json()['result']['content'][0]['text'])
+        assert mcp_data['data']['Kart Heading'][0] == pytest.approx(2.0, abs=0.05)
+        assert mcp_data['data']['Gaze Yaw Offset'][0] == pytest.approx(0.0, abs=0.05)
+        assert mcp_data['data']['Gaze Pitch'][2] > 10.0
+        assert mcp_data['data']['Gaze Yaw Offset'][4] is None
+        assert mcp_data['data']['Gaze Pitch'][5] is None
+
+
+def test_gaze_kinematics_unknown_track_affine_and_pitch_symmetry() -> None:
+    """Verify least-squares affine local->NED alignment on unlisted tracks and symmetric yaw/pitch."""
+    n = 20
+    xs = np.linspace(0.0, 60.0, n) + 5.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, n))
+    zs = np.linspace(0.0, 80.0, n) + 7.0 * np.cos(np.linspace(0.0, 2.0 * math.pi, n))
+    origin_ref = rfactor.RFactorTrackOrigin(lat=34.87, lon=-118.26, heading=25.0)
+    lats, lons = zip(*(origin_ref.to_gps(float(x), float(z)) for x, z in zip(xs, zs)))
+    lat_arr = np.array(lats, dtype=np.float64)
+    lon_arr = np.array(lons, dtype=np.float64)
+
+    proj_dict = {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
+    prim_cols = {
+        'Time': np.linspace(0.0, 0.2, n, dtype=np.float64),
+        'Latitude': lat_arr,
+        'Longitude': lon_arr,
+        'x': xs,
+        'z': zs,
+        'Speed': np.full(n, 30.0, dtype=np.float64),
+        'Local Ori Quat X': np.zeros(n, dtype=np.float64),
+        'Local Ori Quat Y': np.zeros(n, dtype=np.float64),
+        'Local Ori Quat Z': np.zeros(n, dtype=np.float64),
+        'Local Ori Quat W': np.ones(n, dtype=np.float64),
+        'Local Cam Quat X': np.zeros(n, dtype=np.float64),
+        'Local Cam Quat Y': np.zeros(n, dtype=np.float64),
+        'Local Cam Quat Z': np.zeros(n, dtype=np.float64),
+        'Local Cam Quat W': np.ones(n, dtype=np.float64),
+        'Gaze X': np.concatenate([np.array([0.5, 0.85, 0.15]), np.full(n - 3, 0.5)]),
+        'Gaze Y': np.concatenate([np.array([0.5, 0.1, 0.9]), np.full(n - 3, 0.5)]),
+    }
+    meta_unlisted = {
+        'league': 'kartsim',
+        'track_name': 'Synthetic Unlisted Test Circuit',
+        'camera_projection': proj_dict,
+    }
+    d_cols, _, _, _ = telemetry_calculators.compute_derived_columns_and_laps(
+        primary_cols=prim_cols,
+        metadata=meta_unlisted,
+        track_info={'track_name': 'Synthetic Unlisted Test Circuit', 'lap_length': 1000.0},
+    )
+
+    # Game North (0, +1) under heading=25 deg points at compass bearing 25.0 deg!
+    assert float(d_cols['Kart Heading'][0]) == pytest.approx(25.0, abs=0.02)
+    assert float(d_cols['Gaze Heading'][0]) == pytest.approx(25.0, abs=0.02)
+    assert float(d_cols['Gaze Yaw Offset'][0]) == pytest.approx(0.0, abs=0.01)
+    assert float(d_cols['Gaze Yaw Offset'][1]) > 15.0
+    assert float(d_cols['Gaze Yaw Offset'][2]) == pytest.approx(-float(d_cols['Gaze Yaw Offset'][1]), abs=0.01)
+    assert float(d_cols['Gaze Pitch'][1]) > 10.0
+    assert float(d_cols['Gaze Pitch'][2]) == pytest.approx(-float(d_cols['Gaze Pitch'][1]), abs=0.01)
+
+    # Also verify hemisphere continuity when rotating across 180 deg South
+    half_south = 0.5 * math.radians(179.0)
+    qx_seq = np.array([0.0, 0.0], dtype=np.float64)
+    qy_seq = np.array([0.0, 0.0], dtype=np.float64)
+    qz_seq = np.array([math.sin(half_south), math.sin(half_south + 0.05)], dtype=np.float64)
+    qw_seq = np.array([math.cos(half_south), math.cos(half_south + 0.05)], dtype=np.float64)
+    rx, ry, rz, rw = telemetry_calculators.rotate_ned_quats_by_yaw_deg(
+        qx_seq, qy_seq, qz_seq, qw_seq, 5.0
+    )
+    assert float(rx[0] * rx[1] + ry[0] * ry[1] + rz[0] * rz[1] + rw[0] * rw[1]) > 0.99

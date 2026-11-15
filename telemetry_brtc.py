@@ -49,7 +49,14 @@ BRTC_FOOTER_SIZE = BRTC_FOOTER_STRUCT.size  # 16 bytes
 DEFAULT_TIME_ENCODE_SCALE = 0.0001
 CORE_ALWAYS_ACTIVE_COLUMNS = frozenset({'Record', 'Time', 'Latitude', 'Longitude', 'Lap'})
 SPIKERBIT_ACTIVE_COLUMNS = frozenset({'EEG', 'ECG', 'EMG'})
+ORIENTATION_QUAT_COLUMNS = frozenset({
+    'Local Ori Quat X', 'Local Ori Quat Y', 'Local Ori Quat Z', 'Local Ori Quat W',
+    'Ori Quat X', 'Ori Quat Y', 'Ori Quat Z', 'Ori Quat W',
+    'q_x', 'q_y', 'q_z', 'q_w',
+})
 RFACTOR_CAMERA_COLUMNS = frozenset({
+    'Local Cam Pos X', 'Local Cam Pos Y', 'Local Cam Pos Z',
+    'Local Cam Quat X', 'Local Cam Quat Y', 'Local Cam Quat Z', 'Local Cam Quat W',
     'Cam Pos X', 'Cam Pos Y', 'Cam Pos Z',
     'Cam Quat X', 'Cam Quat Y', 'Cam Quat Z', 'Cam Quat W',
 })
@@ -68,11 +75,16 @@ TOBII_FACE_COLUMNS = frozenset({
     'Eye Wide Left', 'Eye Wide Right',
     'Jaw Open',
 })
+DERIVED_GAZE_COLUMNS = frozenset({
+    'Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch',
+})
 FINITE_ACTIVE_COLUMNS = (
     SPIKERBIT_ACTIVE_COLUMNS
+    | ORIENTATION_QUAT_COLUMNS
     | RFACTOR_CAMERA_COLUMNS
     | TOBII_GAZE_COLUMNS
     | TOBII_FACE_COLUMNS
+    | DERIVED_GAZE_COLUMNS
 )
 
 

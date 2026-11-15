@@ -22,6 +22,8 @@
  */
 import { state } from './state.js';
 import { debouncedUpdateURL } from './url_sync.js';
+import { fetchTelemetryChannel } from './telemetry.js';
+import { getGroupColor } from './palette.js';
 
 const COLORMAP_STOPS = {
     turbo: [
@@ -168,14 +170,20 @@ function resolveOverlayEntry(overlayRef) {
     if (state.agentOverlays.has(raw)) {
         return state.agentOverlays.get(raw);
     }
-    const stripped = raw.replace(/\.geojson$/i, '');
+    const stripped = raw.replace(/\.(?:geo)?json$/i, '');
     if (state.agentOverlays.has(stripped)) {
         return state.agentOverlays.get(stripped);
     }
     for (const entry of state.agentOverlays.values()) {
         const d = entry.descriptor;
         if (!d) continue;
-        if (d.meta_id === raw || d.meta_id === stripped || d.path === raw || d.path === `${stripped}.geojson`) {
+        if (
+            d.meta_id === raw ||
+            d.meta_id === stripped ||
+            d.path === raw ||
+            d.path === `${stripped}.geojson` ||
+            d.path === `${stripped}.json`
+        ) {
             return entry;
         }
     }
@@ -189,8 +197,8 @@ function isOverlayEntryActive(entry) {
     if (d.meta_id && state.activeOverlayIds.has(d.meta_id)) return true;
     if (d.path && state.activeOverlayIds.has(d.path)) return true;
     for (const reqId of state.activeOverlayIds) {
-        const cleaned = String(reqId).trim().replace(/\.geojson$/i, '');
-        if (cleaned === d.id || (d.path && d.path.replace(/\.geojson$/i, '') === cleaned)) {
+        const cleaned = String(reqId).trim().replace(/\.(?:geo)?json$/i, '');
+        if (cleaned === d.id || (d.path && d.path.replace(/\.(?:geo)?json$/i, '') === cleaned)) {
             return true;
         }
     }
@@ -218,6 +226,16 @@ function detachOverlayLayers(entry) {
             // Ignore teardown errors
         }
         entry.heatmapOverlay = null;
+    }
+    if (entry.cursorOverlay) {
+        try {
+            if (typeof entry.cursorOverlay.setMap === 'function') {
+                entry.cursorOverlay.setMap(null);
+            }
+        } catch {
+            // Ignore teardown errors
+        }
+        entry.cursorOverlay = null;
     }
 }
 
@@ -680,11 +698,780 @@ function attachHeatmapLayer(entry) {
     entry.heatmapOverlay = overlay;
 }
 
+const BUILTIN_GAZE_SIGHTLINE_SPEC = {
+    schema: 'brbr.cursor_overlay.v1',
+    id: 'gaze_sightline',
+    label: 'Driver Gaze',
+    render: 'cursor',
+    angle_channels: ['Gaze Heading'],
+    signed_angle_channels: ['Gaze Yaw Offset'],
+    primitives: [
+        {
+            type: 'kart_marker',
+            radius_px: 5
+        },
+        {
+            type: 'ray',
+            heading_channel: 'Gaze Heading',
+            length_m: 60,
+            cone_deg: 6,
+            width: 2,
+            opacity: 0.9
+        },
+        {
+            type: 'target',
+            heading_channel: 'Gaze Heading',
+            length_m: 60,
+            radius_px: 4.5,
+            badge_template: '{Gaze Yaw Offset:+.0f}°'
+        }
+    ]
+};
+
+let _CursorOverlayClass = null;
+let _CursorOverlayBaseRef = null;
+const _cursorChannelCache = new WeakMap();
+
+export function cursorChannelFieldKey(channelName) {
+    return `_ov_ch_${String(channelName).trim().toLowerCase()}`;
+}
+
+function offsetLatLngMeters(lat, lng, distanceM, headingDeg) {
+    const radLat = (lat * Math.PI) / 180;
+    const radBrng = (headingDeg * Math.PI) / 180;
+    const mPerDegLat = 111132.954 - 559.822 * Math.cos(2 * radLat) + 1.175 * Math.cos(4 * radLat);
+    const mPerDegLng = Math.max(1.0, (Math.PI / 180) * 6378137.0 * Math.cos(radLat));
+    return {
+        lat: lat + (distanceM * Math.cos(radBrng)) / mPerDegLat,
+        lng: lng + (distanceM * Math.sin(radBrng)) / mPerDegLng
+    };
+}
+
+function approxHeadingDeg(lat1, lng1, lat2, lng2) {
+    const midLat = (((lat1 + lat2) * 0.5) * Math.PI) / 180;
+    const dNorth = (lat2 - lat1) * 111132.954;
+    const dEast = (lng2 - lng1) * ((Math.PI / 180) * 6378137.0 * Math.cos(midLat));
+    const distM = Math.hypot(dNorth, dEast);
+    if (distM < 1e-3) return null;
+    return {
+        distM,
+        headingDeg: ((Math.atan2(dEast, dNorth) * 180) / Math.PI + 360) % 360
+    };
+}
+
+export function interpolateCursorSample(points, targetDist, fields = [], angleFields = [], signedAngleFields = []) {
+    if (!Array.isArray(points) || points.length === 0 || !Number.isFinite(targetDist)) {
+        return null;
+    }
+    const n = points.length;
+    const firstDist = points[0].dist;
+    const lastDist = points[n - 1].dist;
+    if (!Number.isFinite(firstDist) || !Number.isFinite(lastDist)) {
+        return null;
+    }
+    if (targetDist < firstDist - 0.5 || targetDist > lastDist + 0.5) {
+        return null;
+    }
+
+    const clampedDist = Math.max(firstDist, Math.min(lastDist, targetDist));
+    let lo = 0;
+    let hi = n - 1;
+    if (n > 1) {
+        while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (points[mid].dist <= clampedDist) lo = mid;
+            else hi = mid;
+        }
+    }
+
+    const p0 = points[lo];
+    const p1 = points[hi];
+    const lat0 = p0.lat;
+    const lat1 = p1.lat;
+    const lng0 = p0.lng !== undefined ? p0.lng : p0.lon;
+    const lng1 = p1.lng !== undefined ? p1.lng : p1.lon;
+    if (
+        typeof lat0 !== 'number' || !Number.isFinite(lat0) ||
+        typeof lat1 !== 'number' || !Number.isFinite(lat1) ||
+        typeof lng0 !== 'number' || !Number.isFinite(lng0) ||
+        typeof lng1 !== 'number' || !Number.isFinite(lng1)
+    ) {
+        return null;
+    }
+
+    const span = p1.dist - p0.dist;
+    const frac = span > 0 ? Math.max(0, Math.min(1, (clampedDist - p0.dist) / span)) : 0;
+    const out = {
+        dist: clampedDist,
+        lat: lat0 + frac * (lat1 - lat0),
+        lng: lng0 + frac * (lng1 - lng0)
+    };
+
+    const angleSet = new Set(Array.isArray(angleFields) ? angleFields : []);
+    const signedAngleSet = new Set(Array.isArray(signedAngleFields) ? signedAngleFields : []);
+    for (const f of fields || []) {
+        const v0 = p0[f];
+        const v1 = p1[f];
+        const ok0 = typeof v0 === 'number' && Number.isFinite(v0);
+        const ok1 = typeof v1 === 'number' && Number.isFinite(v1);
+        if (lo === hi || clampedDist === p0.dist) {
+            out[f] = ok0 ? v0 : null;
+        } else if (clampedDist === p1.dist) {
+            out[f] = ok1 ? v1 : null;
+        } else if (!ok0 || !ok1) {
+            out[f] = null;
+        } else if (angleSet.has(f)) {
+            const delta = ((((v1 - v0) % 360) + 540) % 360) - 180;
+            out[f] = ((v0 + frac * delta) % 360 + 360) % 360;
+        } else if (signedAngleSet.has(f)) {
+            const delta = ((((v1 - v0) % 360) + 540) % 360) - 180;
+            out[f] = ((((v0 + frac * delta) + 180) % 360) + 360) % 360 - 180;
+        } else {
+            out[f] = v0 + frac * (v1 - v0);
+        }
+    }
+    return out;
+}
+
+function getSpecPrimitives(spec) {
+    if (!spec || typeof spec !== 'object') return [];
+    if (Array.isArray(spec.primitives)) return spec.primitives;
+    const fallback = [];
+    if (spec.target_lat_channel || spec.target_lon_channel || spec.heading_channel) {
+        fallback.push({
+            type: 'kart_marker',
+            radius_px: 5
+        });
+        fallback.push({
+            type: 'ray',
+            lat_channel: spec.target_lat_channel,
+            lon_channel: spec.target_lon_channel,
+            heading_channel: spec.heading_channel,
+            length_channel: spec.length_channel,
+            length_m: spec.length_m,
+            cone_deg: spec.cone_deg
+        });
+        fallback.push({
+            type: 'target',
+            lat_channel: spec.target_lat_channel,
+            lon_channel: spec.target_lon_channel,
+            heading_channel: spec.heading_channel,
+            length_channel: spec.length_channel,
+            length_m: spec.length_m,
+            value_channel: spec.value_channel,
+            colormap: spec.colormap,
+            domain: spec.domain,
+            badge_template: spec.badge_template
+        });
+    }
+    return fallback;
+}
+
+function collectCursorSpecChannels(spec) {
+    const names = new Set();
+    const primitives = getSpecPrimitives(spec);
+    const channelProps = [
+        'lat_channel', 'lon_channel', 'heading_channel', 'length_channel', 'value_channel'
+    ];
+    for (const prim of primitives) {
+        if (!prim || typeof prim !== 'object') continue;
+        for (const prop of channelProps) {
+            if (prim[prop]) names.add(String(prim[prop]).trim());
+        }
+        if (typeof prim.badge_template === 'string') {
+            const re = /\{([^}:]+)(?::[^}]*)?\}/g;
+            let m;
+            while ((m = re.exec(prim.badge_template)) !== null) {
+                if (m[1]) names.add(String(m[1]).trim());
+            }
+        }
+    }
+    return Array.from(names).filter(Boolean);
+}
+
+async function ensureCursorChannelsLoaded(spec) {
+    const channelNames = collectCursorSpecChannels(spec);
+    if (channelNames.length === 0 || !Array.isArray(state.allSessionsData)) return;
+
+    const tasks = [];
+    for (const session of state.allSessionsData) {
+        if (!session || !session.session_id || !Array.isArray(session.columns) || !Array.isArray(session.laps)) {
+            continue;
+        }
+        for (const chName of channelNames) {
+            const propKey = cursorChannelFieldKey(chName);
+            const targetLower = chName.toLowerCase();
+            const exactCol = session.columns.find((c) => String(c).toLowerCase() === targetLower);
+            if (!exactCol) continue;
+
+            const needsPopulate = session.laps.some((lapMeta) => {
+                const lapId = `${session.session_id}-${lapMeta.lap_num}`;
+                const lap = state.lapDataLookup && state.lapDataLookup[lapId];
+                return Boolean(lap && Array.isArray(lap.points) && lap.points.length > 0 && lap.points[0][propKey] === undefined);
+            });
+            if (!needsPopulate) continue;
+
+            let sessionMap = _cursorChannelCache.get(session);
+            if (!sessionMap) {
+                sessionMap = new Map();
+                _cursorChannelCache.set(session, sessionMap);
+            }
+            let valsPromise = sessionMap.get(exactCol);
+            if (!valsPromise) {
+                valsPromise = fetchTelemetryChannel(session.session_id, exactCol, session.csv_file)
+                    .catch((err) => {
+                        sessionMap.delete(exactCol);
+                        console.warn(`[Overlays] Failed to load cursor channel ${exactCol}:`, err);
+                        return null;
+                    });
+                sessionMap.set(exactCol, valsPromise);
+            }
+
+            tasks.push(
+                valsPromise.then((values) => {
+                    if (!Array.isArray(values)) return;
+                    for (const lapMeta of session.laps) {
+                        const lapId = `${session.session_id}-${lapMeta.lap_num}`;
+                        const lap = state.lapDataLookup && state.lapDataLookup[lapId];
+                        if (!lap || !Array.isArray(lap.points)) continue;
+                        const startIdx = Number(lapMeta.start_idx) || 0;
+                        for (let i = 0; i < lap.points.length; i++) {
+                            const gIdx = startIdx + i;
+                            const rawV = gIdx < values.length ? values[gIdx] : null;
+                            lap.points[i][propKey] = (typeof rawV === 'number' && Number.isFinite(rawV)) ? rawV : null;
+                        }
+                    }
+                })
+            );
+        }
+    }
+
+    if (tasks.length > 0) {
+        await Promise.all(tasks);
+    }
+}
+
+function getCursorVisibleLaps() {
+    if (!state.lapDataLookup) return [];
+    const activeGroups = typeof state.getActiveGroups === 'function' ? state.getActiveGroups() : ['A', 'B'];
+    const mapSelections = typeof state.getGroupSelections === 'function'
+        ? state.getGroupSelections('map')
+        : (state.groupSelectionsMap || state.groupSelections);
+    const out = [];
+    const seen = new Set();
+
+    for (const g of activeGroups) {
+        const isVis = typeof state.isGroupVisible === 'function'
+            ? state.isGroupVisible(g, 'map')
+            : (state.groupVisibilityMap ? Boolean(state.groupVisibilityMap[g]) : true);
+        if (!isVis) continue;
+
+        const sel = mapSelections && mapSelections[g];
+        if (!sel || typeof sel[Symbol.iterator] !== 'function') continue;
+
+        const color = getGroupColor(g);
+        const lapIds = Array.from(sel);
+        lapIds.forEach((lapId, idx) => {
+            if (seen.has(lapId)) return;
+            const lap = state.lapDataLookup[lapId];
+            if (!lap || !Array.isArray(lap.points) || lap.points.length === 0) return;
+            seen.add(lapId);
+            const alpha = idx === 0 ? 0.95 : Math.max(0.4, 0.8 - idx * 0.12);
+            out.push({ lapId, lap, group: g, color, alpha });
+        });
+    }
+    return out;
+}
+
+function resolvePointFieldKey(samplePoint, channelName) {
+    if (!channelName) return null;
+    const raw = String(channelName).trim();
+    if (samplePoint && samplePoint[raw] !== undefined) return raw;
+    const ovKey = cursorChannelFieldKey(raw);
+    if (samplePoint && samplePoint[ovKey] !== undefined) return ovKey;
+    const customKey = `_custom_${raw}`;
+    if (samplePoint && samplePoint[customKey] !== undefined) return customKey;
+    return ovKey;
+}
+
+function formatBadgeTemplate(template, sample, fieldMap) {
+    if (!template || !sample) return '';
+    return String(template).replace(/\{([^}:]+)(?::([^}]*))?\}/g, (_match, rawName, fmtSpec) => {
+        const key = fieldMap.get(String(rawName).trim());
+        const val = key ? sample[key] : null;
+        if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+        if (!fmtSpec) {
+            return Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(1);
+        }
+        const m = String(fmtSpec).match(/^(\+?)\.?(\d+)?f$/i);
+        if (!m) {
+            return String(val);
+        }
+        const showPlus = m[1] === '+';
+        const decimals = m[2] !== undefined ? parseInt(m[2], 10) : 1;
+        const prefix = showPlus && val >= 0 ? '+' : '';
+        return `${prefix}${val.toFixed(decimals)}`;
+    });
+}
+
+function getCursorOverlayClass() {
+    if (typeof google === 'undefined' || !google.maps || !google.maps.OverlayView) {
+        return null;
+    }
+    if (_CursorOverlayClass && _CursorOverlayBaseRef === google.maps.OverlayView) {
+        return _CursorOverlayClass;
+    }
+
+    class AgentCanvasCursorOverlay extends google.maps.OverlayView {
+        constructor(spec, targetDist = 0) {
+            super();
+            this.spec = spec || {};
+            this.targetDist = Number.isFinite(targetDist) ? targetDist : 0;
+            this.canvas = null;
+            this._mapListeners = [];
+        }
+
+        setTargetDistance(targetDist) {
+            if (!Number.isFinite(targetDist)) return;
+            this.targetDist = targetDist;
+            this.draw();
+        }
+
+        onAdd() {
+            const doc = typeof document !== 'undefined' ? document : null;
+            if (!doc) return;
+            const canvas = doc.createElement('canvas');
+            canvas.className = 'agent-cursor-canvas';
+            canvas.style.position = 'absolute';
+            canvas.style.pointerEvents = 'none';
+            canvas.style.left = '0px';
+            canvas.style.top = '0px';
+            canvas.style.zIndex = '40';
+            this.canvas = canvas;
+
+            const panes = typeof this.getPanes === 'function' ? this.getPanes() : null;
+            const targetPane = panes && (panes.overlayMouseTarget || panes.overlayLayer || panes.mapPane);
+            if (targetPane && typeof targetPane.appendChild === 'function') {
+                targetPane.appendChild(canvas);
+            }
+
+            const map = typeof this.getMap === 'function' ? this.getMap() : null;
+            if (map && typeof map.addListener === 'function') {
+                this._mapListeners.push(map.addListener('bounds_changed', () => this.draw()));
+                this._mapListeners.push(map.addListener('zoom_changed', () => this.draw()));
+            }
+        }
+
+        draw() {
+            if (!this.canvas) return;
+            const projection = typeof this.getProjection === 'function' ? this.getProjection() : null;
+            const map = typeof this.getMap === 'function' ? this.getMap() : null;
+            if (!projection || !map) return;
+
+            const mapDiv = (typeof map.getDiv === 'function' && map.getDiv()) ||
+                (typeof document !== 'undefined' ? document.getElementById('map') : null);
+            const width = Math.max(1, (mapDiv && mapDiv.clientWidth) || 512);
+            const height = Math.max(1, (mapDiv && mapDiv.clientHeight) || 512);
+
+            if (this.canvas.width !== width) this.canvas.width = width;
+            if (this.canvas.height !== height) this.canvas.height = height;
+            this.canvas.style.width = `${width}px`;
+            this.canvas.style.height = `${height}px`;
+
+            const centerObj = typeof map.getCenter === 'function' ? map.getCenter() : null;
+            const centerLat = centerObj ? (typeof centerObj.lat === 'function' ? centerObj.lat() : Number(centerObj.lat || 0)) : 0;
+            const centerLng = centerObj ? (typeof centerObj.lng === 'function' ? centerObj.lng() : Number(centerObj.lng || 0)) : 0;
+
+            let originX = 0;
+            let originY = 0;
+            if (typeof projection.fromLatLngToDivPixel === 'function') {
+                const centerLatLng = (google.maps.LatLng && !(centerObj && typeof centerObj.lat === 'function'))
+                    ? new google.maps.LatLng(centerLat, centerLng)
+                    : (centerObj || { lat: () => centerLat, lng: () => centerLng });
+                const centerPx = projection.fromLatLngToDivPixel(centerLatLng);
+                if (centerPx && Number.isFinite(centerPx.x) && Number.isFinite(centerPx.y)) {
+                    originX = Math.round(centerPx.x - width / 2);
+                    originY = Math.round(centerPx.y - height / 2);
+                }
+            }
+            this.canvas.style.left = `${originX}px`;
+            this.canvas.style.top = `${originY}px`;
+
+            const ctx = typeof this.canvas.getContext === 'function' ? this.canvas.getContext('2d') : null;
+            if (!ctx) return;
+            if (typeof ctx.clearRect === 'function') {
+                ctx.clearRect(0, 0, width, height);
+            }
+
+            const toCanvasPx = (lat, lng) => {
+                if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) {
+                    return null;
+                }
+                const ll = google.maps.LatLng
+                    ? new google.maps.LatLng(lat, lng)
+                    : { lat: () => lat, lng: () => lng };
+                const pt = projection.fromLatLngToDivPixel(ll);
+                if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return null;
+                return { x: pt.x - originX, y: pt.y - originY };
+            };
+
+            const visibleLaps = getCursorVisibleLaps();
+            if (visibleLaps.length === 0) return;
+
+            const primitives = getSpecPrimitives(this.spec);
+            const rawChannels = collectCursorSpecChannels(this.spec);
+            const explicitAngleSet = new Set(
+                Array.isArray(this.spec.angle_channels) ? this.spec.angle_channels.map(String) : []
+            );
+            const explicitSignedAngleSet = new Set(
+                Array.isArray(this.spec.signed_angle_channels) ? this.spec.signed_angle_channels.map(String) : []
+            );
+            for (const prim of primitives) {
+                if (prim && prim.heading_channel) {
+                    explicitAngleSet.add(String(prim.heading_channel));
+                }
+            }
+
+            const resolvePrimEndpoint = (sample, prim, fieldMap) => {
+                const latKey = prim.lat_channel ? fieldMap.get(String(prim.lat_channel).trim()) : null;
+                const lonKey = prim.lon_channel ? fieldMap.get(String(prim.lon_channel).trim()) : null;
+                if (latKey && lonKey) {
+                    const tLat = sample[latKey];
+                    const tLon = sample[lonKey];
+                    if (typeof tLat === 'number' && Number.isFinite(tLat) && typeof tLon === 'number' && Number.isFinite(tLon)) {
+                        return { lat: tLat, lng: tLon };
+                    }
+                }
+                const hdgKey = prim.heading_channel ? fieldMap.get(String(prim.heading_channel).trim()) : null;
+                const lenKey = prim.length_channel ? fieldMap.get(String(prim.length_channel).trim()) : null;
+                const fixedLen = Number(prim.length_m);
+                const lenM = lenKey && typeof sample[lenKey] === 'number' && Number.isFinite(sample[lenKey])
+                    ? sample[lenKey]
+                    : (Number.isFinite(fixedLen) ? fixedLen : null);
+                if (hdgKey && typeof sample[hdgKey] === 'number' && Number.isFinite(sample[hdgKey]) && lenM !== null && lenM > 0) {
+                    return offsetLatLngMeters(sample.lat, sample.lng, lenM, sample[hdgKey]);
+                }
+                return null;
+            };
+
+            for (const { lap, color, alpha } of visibleLaps) {
+                const pts = lap.points;
+                const firstPt = pts[0];
+                const fieldMap = new Map();
+                const interpFields = [];
+                const angleFields = [];
+                const signedAngleFields = [];
+                for (const ch of rawChannels) {
+                    const pk = resolvePointFieldKey(firstPt, ch);
+                    fieldMap.set(ch, pk);
+                    if (pk && !interpFields.includes(pk)) {
+                        interpFields.push(pk);
+                        if (explicitAngleSet.has(ch)) {
+                            angleFields.push(pk);
+                        } else if (explicitSignedAngleSet.has(ch)) {
+                            signedAngleFields.push(pk);
+                        }
+                    }
+                }
+
+                const curSample = interpolateCursorSample(
+                    pts, this.targetDist, interpFields, angleFields, signedAngleFields
+                );
+                if (!curSample) continue;
+                const kartPx = toCanvasPx(curSample.lat, curSample.lng);
+                if (!kartPx) continue;
+
+                for (const prim of primitives) {
+                    if (!prim || !prim.type) continue;
+                    const strokeStyle = String((prim.style && prim.style.color) || color);
+
+                    if (prim.type === 'trail') {
+                        const lookback = Number.isFinite(Number(prim.lookback_m)) ? Number(prim.lookback_m) : 35;
+                        const stepM = Math.max(0.5, Number.isFinite(Number(prim.step_m)) ? Number(prim.step_m) : 2.5);
+                        const maxJumpM = Number.isFinite(Number(prim.max_jump_m)) ? Number(prim.max_jump_m) : 25;
+                        const dStart = Math.max(pts[0].dist, this.targetDist - lookback);
+                        if (this.targetDist <= dStart) continue;
+
+                        ctx.save();
+                        ctx.strokeStyle = strokeStyle;
+                        ctx.lineWidth = Number(prim.width) || 2.5;
+                        ctx.globalAlpha = (Number.isFinite(Number(prim.opacity)) ? Number(prim.opacity) : 0.45) * alpha;
+                        ctx.lineCap = 'round';
+                        ctx.lineJoin = 'round';
+                        ctx.beginPath();
+                        let drawing = false;
+                        let prevCoord = null;
+                        for (let d = dStart; d <= this.targetDist + 1e-6; d += stepM) {
+                            const queryD = Math.min(d, this.targetDist);
+                            const trSample = interpolateCursorSample(
+                                pts, queryD, interpFields, angleFields, signedAngleFields
+                            );
+                            const endCoord = trSample ? resolvePrimEndpoint(trSample, prim, fieldMap) : null;
+                            const endPx = endCoord ? toCanvasPx(endCoord.lat, endCoord.lng) : null;
+                            if (!endPx) {
+                                drawing = false;
+                                prevCoord = null;
+                            } else {
+                                if (drawing && prevCoord) {
+                                    const seg = approxHeadingDeg(
+                                        prevCoord.lat, prevCoord.lng, endCoord.lat, endCoord.lng
+                                    );
+                                    if (seg && seg.distM > maxJumpM) {
+                                        drawing = false;
+                                    }
+                                }
+                                if (!drawing) {
+                                    ctx.moveTo(endPx.x, endPx.y);
+                                    drawing = true;
+                                } else {
+                                    ctx.lineTo(endPx.x, endPx.y);
+                                }
+                                prevCoord = endCoord;
+                            }
+                            if (queryD >= this.targetDist) break;
+                        }
+                        ctx.stroke();
+                        ctx.restore();
+                    } else if (prim.type === 'kart_marker') {
+                        const r = Number(prim.radius_px) || 5;
+                        ctx.save();
+                        ctx.globalAlpha = alpha;
+                        ctx.beginPath();
+                        ctx.arc(kartPx.x, kartPx.y, r, 0, Math.PI * 2);
+                        ctx.fillStyle = strokeStyle;
+                        ctx.fill();
+                        ctx.lineWidth = 2;
+                        ctx.strokeStyle = '#0f172a';
+                        ctx.stroke();
+                        ctx.restore();
+                    } else if (prim.type === 'ray') {
+                        const endCoord = resolvePrimEndpoint(curSample, prim, fieldMap);
+                        if (!endCoord) continue;
+                        const endPx = toCanvasPx(endCoord.lat, endCoord.lng);
+                        if (!endPx) continue;
+
+                        const rayOpacity = (Number.isFinite(Number(prim.opacity)) ? Number(prim.opacity) : 0.9) * alpha;
+                        const coneDeg = Number(prim.cone_deg);
+                        if (Number.isFinite(coneDeg) && coneDeg > 0) {
+                            const vec = approxHeadingDeg(curSample.lat, curSample.lng, endCoord.lat, endCoord.lng);
+                            if (vec && vec.distM > 0.2) {
+                                const leftCoord = offsetLatLngMeters(curSample.lat, curSample.lng, vec.distM, vec.headingDeg - coneDeg * 0.5);
+                                const rightCoord = offsetLatLngMeters(curSample.lat, curSample.lng, vec.distM, vec.headingDeg + coneDeg * 0.5);
+                                const leftPx = toCanvasPx(leftCoord.lat, leftCoord.lng);
+                                const rightPx = toCanvasPx(rightCoord.lat, rightCoord.lng);
+                                if (leftPx && rightPx) {
+                                    ctx.save();
+                                    ctx.globalAlpha = 0.14 * rayOpacity;
+                                    ctx.fillStyle = strokeStyle;
+                                    ctx.beginPath();
+                                    ctx.moveTo(kartPx.x, kartPx.y);
+                                    ctx.lineTo(leftPx.x, leftPx.y);
+                                    ctx.lineTo(rightPx.x, rightPx.y);
+                                    ctx.closePath();
+                                    ctx.fill();
+                                    ctx.restore();
+                                }
+                            }
+                        }
+
+                        ctx.save();
+                        ctx.globalAlpha = rayOpacity;
+                        ctx.strokeStyle = strokeStyle;
+                        ctx.lineWidth = Number(prim.width) || 2;
+                        if (typeof ctx.setLineDash === 'function') {
+                            ctx.setLineDash([6, 4]);
+                        }
+                        ctx.beginPath();
+                        ctx.moveTo(kartPx.x, kartPx.y);
+                        ctx.lineTo(endPx.x, endPx.y);
+                        ctx.stroke();
+                        ctx.restore();
+                    } else if (prim.type === 'target') {
+                        const endCoord = resolvePrimEndpoint(curSample, prim, fieldMap);
+                        if (!endCoord) continue;
+                        const endPx = toCanvasPx(endCoord.lat, endCoord.lng);
+                        if (!endPx) continue;
+
+                        let targetColor = strokeStyle;
+                        if (prim.value_channel) {
+                            const vKey = fieldMap.get(String(prim.value_channel).trim());
+                            const rawVal = vKey ? curSample[vKey] : null;
+                            if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+                                const dom = Array.isArray(prim.domain) && prim.domain.length === 2 ? prim.domain : [0, 100];
+                                const span = (Number(dom[1]) - Number(dom[0])) || 1;
+                                targetColor = sampleColormapHex(prim.colormap || 'turbo', (rawVal - Number(dom[0])) / span);
+                            }
+                        }
+
+                        const r = Number(prim.radius_px) || 6;
+                        ctx.save();
+                        ctx.globalAlpha = alpha;
+                        ctx.beginPath();
+                        ctx.arc(endPx.x, endPx.y, r + 3, 0, Math.PI * 2);
+                        ctx.strokeStyle = targetColor;
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+
+                        ctx.beginPath();
+                        ctx.arc(endPx.x, endPx.y, Math.max(2.5, r * 0.55), 0, Math.PI * 2);
+                        ctx.fillStyle = targetColor;
+                        ctx.fill();
+
+                        if (prim.badge_template) {
+                            const badgeText = formatBadgeTemplate(prim.badge_template, curSample, fieldMap);
+                            if (badgeText) {
+                                ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+                                const textW = typeof ctx.measureText === 'function' ? ctx.measureText(badgeText).width : badgeText.length * 6.5;
+                                const padX = 6;
+                                const boxW = textW + padX * 2;
+                                const boxH = 18;
+                                const bx = endPx.x + r + 7;
+                                const by = endPx.y - boxH / 2;
+                                ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+                                ctx.fillRect(bx, by, boxW, boxH);
+                                ctx.strokeStyle = targetColor;
+                                ctx.lineWidth = 1;
+                                ctx.strokeRect(bx, by, boxW, boxH);
+                                ctx.fillStyle = '#f8fafc';
+                                ctx.textBaseline = 'middle';
+                                ctx.fillText(badgeText, bx + padX, endPx.y);
+                            }
+                        }
+                        ctx.restore();
+                    }
+                }
+            }
+        }
+
+        onRemove() {
+            if (this._mapListeners && this._mapListeners.length > 0) {
+                this._mapListeners.forEach((l) => {
+                    if (l && typeof l.remove === 'function') l.remove();
+                    else if (typeof google !== 'undefined' && google.maps && google.maps.event && google.maps.event.removeListener) {
+                        google.maps.event.removeListener(l);
+                    }
+                });
+                this._mapListeners = [];
+            }
+            if (this.canvas && this.canvas.parentNode) {
+                this.canvas.parentNode.removeChild(this.canvas);
+            }
+            this.canvas = null;
+        }
+    }
+
+    _CursorOverlayClass = AgentCanvasCursorOverlay;
+    _CursorOverlayBaseRef = google.maps.OverlayView;
+    return _CursorOverlayClass;
+}
+
+async function attachCursorLayer(entry, spec) {
+    if (!state.map) return;
+    await ensureCursorChannelsLoaded(spec);
+    if (!isOverlayEntryActive(entry) || !state.map) return;
+    detachOverlayLayers(entry);
+
+    const CursorCls = getCursorOverlayClass();
+    if (!CursorCls) return;
+    const initDist = Number.isFinite(state.currentTargetDist) ? state.currentTargetDist : 0;
+    const overlay = new CursorCls(spec, initDist);
+    overlay.setMap(state.map);
+    entry.cursorOverlay = overlay;
+}
+
+export function registerBuiltinSessionOverlays() {
+    state.agentOverlays = state.agentOverlays || new Map();
+    state.activeOverlayIds = state.activeOverlayIds || new Set();
+    const sessions = Array.isArray(state.allSessionsData) ? state.allSessionsData : [];
+    const hasGazeTargets = sessions.some((s) => {
+        if (!s || !Array.isArray(s.columns)) return false;
+        const lower = new Set(s.columns.map((c) => String(c).toLowerCase()));
+        return lower.has('gaze heading');
+    });
+
+    if (hasGazeTargets) {
+        const existing = state.agentOverlays.get('gaze_sightline');
+        const descriptor = {
+            id: 'gaze_sightline',
+            label: 'Driver Gaze',
+            render: 'cursor',
+            builtin: true,
+            mtime: 1
+        };
+        if (!existing || existing.builtin) {
+            state.agentOverlays.set('gaze_sightline', {
+                descriptor,
+                builtin: true,
+                spec: BUILTIN_GAZE_SIGHTLINE_SPEC,
+                geojson: BUILTIN_GAZE_SIGHTLINE_SPEC,
+                loadedMtime: 1,
+                dataLayer: null,
+                heatmapOverlay: null,
+                cursorOverlay: existing ? existing.cursorOverlay : null,
+                computedDomain: null,
+                usesColormap: false,
+                colormap: 'turbo',
+                unit: '',
+                error: null
+            });
+        }
+        if (!state._builtinGazeAutoInitialized) {
+            const searchParams = (typeof window !== 'undefined' && window.location && typeof window.location.search === 'string')
+                ? new URLSearchParams(window.location.search)
+                : null;
+            const hasExplicitOv = Boolean(searchParams && (searchParams.has('overlays') || searchParams.has('ov')));
+            if (!hasExplicitOv) {
+                state.activeOverlayIds.add('gaze_sightline');
+            }
+            state._builtinGazeAutoInitialized = true;
+        }
+    } else {
+        const existing = state.agentOverlays.get('gaze_sightline');
+        if (existing && existing.builtin) {
+            detachOverlayLayers(existing);
+            state.agentOverlays.delete('gaze_sightline');
+            state.activeOverlayIds.delete('gaze_sightline');
+        }
+        state._builtinGazeAutoInitialized = false;
+    }
+}
+
+export function updateCursorOverlays(targetDist) {
+    if (!state.agentOverlays || !Number.isFinite(targetDist)) return;
+    for (const entry of state.agentOverlays.values()) {
+        if (entry && entry.cursorOverlay && typeof entry.cursorOverlay.setTargetDistance === 'function') {
+            entry.cursorOverlay.setTargetDistance(targetDist);
+        }
+    }
+}
+
+export async function refreshActiveCursorOverlays() {
+    if (!state.agentOverlays) return;
+    for (const entry of state.agentOverlays.values()) {
+        if (!entry || !isOverlayEntryActive(entry)) continue;
+        const doc = entry.spec || entry.geojson;
+        const isCursor = Boolean(
+            entry.cursorOverlay ||
+            (doc && (doc.render === 'cursor' || doc.schema === 'brbr.cursor_overlay.v1' || (doc.metadata && doc.metadata.render === 'cursor'))) ||
+            (entry.descriptor && entry.descriptor.render === 'cursor')
+        );
+        if (!isCursor || !doc) continue;
+        await ensureCursorChannelsLoaded(doc);
+        if (entry.cursorOverlay && typeof entry.cursorOverlay.draw === 'function') {
+            entry.cursorOverlay.draw();
+        }
+    }
+}
+
 async function ensureAndAttachOverlayEntry(entry) {
     if (!entry || !entry.descriptor) return;
     const desc = entry.descriptor;
 
-    if (!entry.geojson || entry.loadedMtime !== desc.mtime) {
+    if (entry.spec) {
+        entry.geojson = entry.spec;
+        entry.loadedMtime = desc.mtime || 1;
+        entry.error = null;
+    } else if (!entry.geojson || entry.loadedMtime !== desc.mtime) {
         if (!desc.url || typeof fetch !== 'function') return;
         try {
             const resp = await fetch(desc.url, { cache: 'no-store' });
@@ -710,8 +1497,14 @@ async function ensureAndAttachOverlayEntry(entry) {
     detachOverlayLayers(entry);
     if (!state.map) return;
 
-    const metaRender = (entry.geojson && entry.geojson.metadata && entry.geojson.metadata.render) || desc.render;
-    if (metaRender === 'heatmap') {
+    const doc = entry.spec || entry.geojson;
+    const metaRender = (doc && doc.schema === 'brbr.cursor_overlay.v1' ? 'cursor' : null) ||
+        (doc && doc.render) ||
+        (doc && doc.metadata && doc.metadata.render) ||
+        desc.render;
+    if (metaRender === 'cursor') {
+        await attachCursorLayer(entry, doc);
+    } else if (metaRender === 'heatmap') {
         attachHeatmapLayer(entry);
     } else {
         attachVectorLayer(entry);
@@ -879,7 +1672,7 @@ export function renderOverlaysDropdownUI() {
         for (const entry of overlayEntries) {
             const d = entry.descriptor;
             const checked = isOverlayEntryActive(entry) ? 'checked' : '';
-            const badge = d.render === 'heatmap' ? 'heatmap' : 'vector';
+            const badge = d.render === 'cursor' ? 'cursor' : (d.render === 'heatmap' ? 'heatmap' : 'vector');
             html += `
                 <label class="agent-overlay-item" data-overlay-id="${escapeHtml(d.id)}">
                     <input type="checkbox" data-overlay-id="${escapeHtml(d.id)}" ${checked}>
@@ -940,9 +1733,9 @@ export async function syncAgentOverlaysManifest(manifestOverlays = [], available
         incomingById.set(String(desc.id), desc);
     }
 
-    // Remove overlays no longer present in the manifest, detaching any active layers
+    // Remove overlays no longer present in the manifest, preserving built-in overlays
     for (const [id, existing] of Array.from(state.agentOverlays.entries())) {
-        if (!incomingById.has(id)) {
+        if (!incomingById.has(id) && !existing.builtin) {
             detachOverlayLayers(existing);
             state.agentOverlays.delete(id);
         }
@@ -954,6 +1747,8 @@ export async function syncAgentOverlaysManifest(manifestOverlays = [], available
         if (prev) {
             const changed = prev.loadedMtime !== desc.mtime || (prev.descriptor && prev.descriptor.url !== desc.url);
             prev.descriptor = desc;
+            prev.builtin = false;
+            prev.spec = null;
             if (changed) {
                 prev.geojson = null;
                 prev.loadedMtime = null;
@@ -961,10 +1756,13 @@ export async function syncAgentOverlaysManifest(manifestOverlays = [], available
         } else {
             state.agentOverlays.set(id, {
                 descriptor: desc,
+                builtin: false,
+                spec: null,
                 geojson: null,
                 loadedMtime: null,
                 dataLayer: null,
                 heatmapOverlay: null,
+                cursorOverlay: null,
                 computedDomain: null,
                 usesColormap: false,
                 colormap: 'turbo',
