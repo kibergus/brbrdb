@@ -1479,11 +1479,11 @@ def test_gaze_kinematics_derived_channels_and_mcp_exposure(tmp_path: Path) -> No
             assert math.isnan(float(loaded_cols[col][gap_idx]))
     assert math.isnan(float(loaded_cols['Cam Quat W'][5]))
 
-    # Verify version provenance (sim_local_quat_to_ned=1, sim_quat_kinematics=2, gaze_kinematics=4)
+    # Verify version provenance (sim_local_quat_to_ned=1, sim_quat_kinematics=3, gaze_kinematics=4)
     deriv_path = tel_dir / f'{stem}.derived.brtc'
     deriv_man = telemetry_brtc.read_brtc_manifest(str(deriv_path))
     assert deriv_man['calculators']['sim_local_quat_to_ned']['version'] == 1
-    assert deriv_man['calculators']['sim_quat_kinematics']['version'] == 2
+    assert deriv_man['calculators']['sim_quat_kinematics']['version'] == 3
     assert deriv_man['calculators']['gaze_kinematics']['version'] == 4
     assert deriv_man['columns']['Gaze Heading']['preferred_scale'] == pytest.approx(0.01, abs=1e-6)
     deriv_cols = telemetry_brtc.read_brtc_columns(str(deriv_path), manifest=deriv_man)
@@ -1641,3 +1641,66 @@ def test_gaze_kinematics_unknown_track_affine_and_pitch_symmetry() -> None:
         qx_seq, qy_seq, qz_seq, qw_seq, 5.0
     )
     assert float(rx[0] * rx[1] + ry[0] * ry[1] + rz[0] * rz[1] + rw[0] * rw[1]) > 0.99
+
+
+def test_sim_quat_kinematics_slip_angles_ned_frd() -> None:
+    """Slip Angle Front/Rear must be centered around 0 deg (not +-180 deg) for NED+FRD quats."""
+    # Sample 0->1: moving due North (course=0) with heading=0 (straight) -> rear slip=0
+    # Sample 2: moving at 5 deg with heading=355 (course=5, heading=355 -> +10 deg wrap across 0/360)
+    # Sample 3: moving at 355 deg with heading=5 (course=355, heading=5 -> -10 deg wrap across 0/360)
+    # Sample 4: moving due East (course=90) with heading=90, toe=+10 deg (right steer) -> front slip=-10 deg
+    n = 5
+    lats = np.array([51.0, 51.0001, 51.0002, 51.0003, 51.0003], dtype=np.float64)
+    # Construct course_deg directly via lat/lon steps:
+    # 0->1: North (dlat>0, dlon=0 -> 0 deg)
+    # 1->2: 5 deg clockwise from North
+    # 2->3: 355 deg (-5 deg) clockwise from North
+    # 3->4: East (dlat=0, dlon>0 -> 90 deg)
+    cos_lat = math.cos(math.radians(51.0))
+    dlat_step = 0.0001
+    lats = np.array([
+        51.0,
+        51.0 + dlat_step,
+        51.0 + dlat_step + dlat_step * math.cos(math.radians(5.0)),
+        51.0 + dlat_step + dlat_step * math.cos(math.radians(5.0)) + dlat_step * math.cos(math.radians(355.0)),
+        51.0 + dlat_step + dlat_step * math.cos(math.radians(5.0)) + dlat_step * math.cos(math.radians(355.0)),
+    ], dtype=np.float64)
+    lons = np.array([
+        0.0,
+        0.0,
+        (dlat_step * math.sin(math.radians(5.0))) / cos_lat,
+        (dlat_step * math.sin(math.radians(5.0)) + dlat_step * math.sin(math.radians(355.0))) / cos_lat,
+        (dlat_step * math.sin(math.radians(5.0)) + dlat_step * math.sin(math.radians(355.0)) + dlat_step) / cos_lat,
+    ], dtype=np.float64)
+
+    headings_deg = [0.0, 0.0, 355.0, 5.0, 90.0]
+    qx = np.zeros(n, dtype=np.float64)
+    qy = np.zeros(n, dtype=np.float64)
+    qz = np.array([math.sin(0.5 * math.radians(h)) for h in headings_deg], dtype=np.float64)
+    qw = np.array([math.cos(0.5 * math.radians(h)) for h in headings_deg], dtype=np.float64)
+    toe = np.array([0.0, 0.0, 0.0, 0.0, math.radians(10.0)], dtype=np.float64)
+
+    prim_cols = {
+        'Time': np.linspace(0.0, 0.4, n, dtype=np.float64),
+        'Latitude': lats,
+        'Longitude': lons,
+        'Speed': np.full(n, 20.0, dtype=np.float64),
+        'Ori Quat X': qx,
+        'Ori Quat Y': qy,
+        'Ori Quat Z': qz,
+        'Ori Quat W': qw,
+        'Toe FL': toe,
+        'Toe FR': toe,
+    }
+    d_cols, _, _, _ = telemetry_calculators.compute_derived_columns_and_laps(
+        primary_cols=prim_cols,
+        metadata={'league': 'kartsim', 'track_name': 'Rowrah'},
+        track_info={'track_name': 'Rowrah', 'lap_length': 1000.0},
+    )
+
+    assert float(d_cols['Slip Angle Rear'][1]) == pytest.approx(0.0, abs=0.05)
+    assert float(d_cols['Slip Angle Front'][1]) == pytest.approx(0.0, abs=0.05)
+    assert float(d_cols['Slip Angle Rear'][2]) == pytest.approx(10.0, abs=0.1)
+    assert float(d_cols['Slip Angle Rear'][3]) == pytest.approx(-10.0, abs=0.1)
+    assert float(d_cols['Slip Angle Rear'][4]) == pytest.approx(0.0, abs=0.05)
+    assert float(d_cols['Slip Angle Front'][4]) == pytest.approx(-10.0, abs=0.05)

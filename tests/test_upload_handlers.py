@@ -3246,3 +3246,42 @@ def test_camera_projection_json_and_csv_parsing_and_files_upload(tmp_path: Any) 
         assert resp2.status_code == 200
         saved2 = json.loads(meta_path.read_text(encoding='utf-8'))
         assert saved2['camera_projection'] == {'vfov_deg': 55.0, 'resolution_px': [2560, 1440]}
+
+
+def test_process_telemetry_derivative_data_ned_quat_slip_angles() -> None:
+    """Verify NED+FRD Ori Quat slip angles center around 0 deg rather than +-180 deg."""
+    # Moving due North (lat increasing, lon constant -> course=0 deg) with heading=0 deg (identity quat)
+    # and on the last point heading=355 deg (+5 deg course-heading wrap) with +5 deg toe.
+    records = [
+        {
+            'Time': f'2026-11-15T14:00:0{i}.000Z',
+            'Latitude': f'{51.0 + i * 0.0001:.6f}',
+            'Longitude': '0.000000',
+            'Speed': '20.0',
+            'Ori Quat X': '0.0',
+            'Ori Quat Y': '0.0',
+            'Ori Quat Z': str(math.sin(0.5 * math.radians(355.0 if i == 3 else 0.0))),
+            'Ori Quat W': str(math.cos(0.5 * math.radians(355.0 if i == 3 else 0.0))),
+            'Toe FL': str(math.radians(5.0 if i == 3 else 0.0)),
+            'Toe FR': str(math.radians(5.0 if i == 3 else 0.0)),
+        }
+        for i in range(4)
+    ]
+    meta = CSVSessionMetadata(
+        track_name='Rowrah',
+        session_start_datetime=datetime.datetime(2026, 11, 15, 14, 0),
+        driver_name='Driver A',
+        league='kartsim',
+        class_name='cadet',
+        session_name='Practice',
+    )
+
+    with patch('upload_handlers.db.get_track', return_value={}):
+        df_telemetry, _, _ = upload_handlers.process_telemetry_derivative_data(records, meta, '/tmp')
+
+    assert float(df_telemetry.iloc[1]['Slip Angle Rear']) == pytest.approx(0.0, abs=0.05)
+    assert float(df_telemetry.iloc[1]['Slip Angle Front']) == pytest.approx(0.0, abs=0.05)
+    assert float(df_telemetry.iloc[2]['Slip Angle Rear']) == pytest.approx(0.0, abs=0.05)
+    # course=0, heading=355 -> rear slip = +5.0 deg; wheel heading = 355+5=360=0 -> front slip = 0.0 deg
+    assert float(df_telemetry.iloc[3]['Slip Angle Rear']) == pytest.approx(5.0, abs=0.05)
+    assert float(df_telemetry.iloc[3]['Slip Angle Front']) == pytest.approx(0.0, abs=0.05)

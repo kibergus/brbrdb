@@ -1190,8 +1190,8 @@ def process_telemetry_derivative_data(
             toe_fr_arr = np.array([safe_float(v, 0.0) for v in toe_fr_col])
             wa_fl_arr = np.degrees(toe_fl_arr)
             wa_fr_arr = np.degrees(toe_fr_arr)
-            slip_front = (course_val - (kart_heading + (wa_fl_arr + wa_fr_arr) / 2.0) + 360.0) % 360.0 - 180.0
-            slip_rear = (course_val - kart_heading + 360.0) % 360.0 - 180.0
+            slip_front = (course_val - (kart_heading + (wa_fl_arr + wa_fr_arr) / 2.0) + 180.0) % 360.0 - 180.0
+            slip_rear = (course_val - kart_heading + 180.0) % 360.0 - 180.0
 
             df_telemetry['Toe FL'] = [f'{x:.6f}' for x in toe_fl_arr]
             df_telemetry['Toe FR'] = [f'{x:.6f}' for x in toe_fr_arr]
@@ -1202,7 +1202,7 @@ def process_telemetry_derivative_data(
             df_telemetry['Slip Angle Front'] = [f'{x:.2f}' for x in slip_front]
             df_telemetry['Slip Angle Rear'] = [f'{x:.2f}' for x in slip_rear]
         else:
-            slip_rear = (course_val - kart_heading + 360.0) % 360.0 - 180.0
+            slip_rear = (course_val - kart_heading + 180.0) % 360.0 - 180.0
             df_telemetry['Slip Angle Rear'] = [f'{x:.2f}' for x in slip_rear]
     elif can_compute_gyro_slip:
         df_telemetry['Kart Heading'] = [f'{x:.2f}' for x in gyro_heading_arr]

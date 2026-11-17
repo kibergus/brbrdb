@@ -799,7 +799,7 @@ def _deps_sim_quat_kinematics(
     return _deps_sim_local_to_gps(metadata, track_info, _aux)
 
 
-@register_calculator('sim_quat_kinematics', version=2, deps_fn=_deps_sim_quat_kinematics)
+@register_calculator('sim_quat_kinematics', version=3, deps_fn=_deps_sim_quat_kinematics)
 def _calc_sim_quat_kinematics(ctx: CalculatorContext) -> list[str]:
     p = ctx.primary_cols
     d = ctx.derived_cols
@@ -840,8 +840,8 @@ def _calc_sim_quat_kinematics(ctx: CalculatorContext) -> list[str]:
                           p.get('Toe FR', p.get('toe_fr', np.zeros(n))), 0.0)
         wa_fl = np.degrees(toe_fl)
         wa_fr = np.degrees(toe_fr)
-        slip_front = (course_val - (kart_heading + (wa_fl + wa_fr) / 2.0) + 360.0) % 360.0 - 180.0
-        slip_rear = (course_val - kart_heading + 360.0) % 360.0 - 180.0
+        slip_front = (course_val - (kart_heading + (wa_fl + wa_fr) / 2.0) + 180.0) % 360.0 - 180.0
+        slip_rear = (course_val - kart_heading + 180.0) % 360.0 - 180.0
         ctx.derived_cols['Wheel Angle FL'] = wa_fl
         ctx.derived_cols['Wheel Angle FR'] = wa_fr
         ctx.derived_cols['Wheel Heading FL'] = (kart_heading + wa_fl) % 360.0
@@ -854,7 +854,7 @@ def _calc_sim_quat_kinematics(ctx: CalculatorContext) -> list[str]:
             'Slip Angle Front', 'Slip Angle Rear',
         ])
     else:
-        slip_rear = (course_val - kart_heading + 360.0) % 360.0 - 180.0
+        slip_rear = (course_val - kart_heading + 180.0) % 360.0 - 180.0
         ctx.derived_cols['Slip Angle Rear'] = slip_rear
         written.append('Slip Angle Rear')
 
