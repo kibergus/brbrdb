@@ -59,6 +59,12 @@ def _load_all_telemetry_laps(
             if session_id and (session_id != csv_file and session_id != stem and not csv_file.startswith(session_id)):
                 continue
 
+            # Ensure each telemetry file is processed under its own matching session_id
+            # so _override_with_official_laps receives the right session on day-wide queries.
+            matched_sid = location_handlers._match_session(stem, raw_sessions)
+            if matched_sid is not None and matched_sid != s.session_id:
+                continue
+
             csv_path = os.path.join(tel_dir, csv_file)
             if csv_path in seen_csv_paths:
                 continue

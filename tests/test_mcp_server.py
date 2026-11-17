@@ -1175,3 +1175,111 @@ def test_get_stats_and_aggregates_nan_handling_and_steering(monkeypatch: pytest.
     assert t1["min_speed_std_kmh"] == 0.0
     assert t1["max_steering_avg_deg"] == 24.5
     assert t1["max_steering_std_deg"] == 0.0
+
+
+def test_get_pace_summary_day_wide_matches_single_session_lap_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Day-wide get_pace_summary(session_id=None) must match each CSV to its own session_id
+    so _override_with_official_laps applies the right official lap numbers and times."""
+    tel_dir = tmp_path / "telemetry"
+    tel_dir.mkdir()
+
+    def _make_csv(laps_spec: list[tuple[int, float]]) -> str:
+        lines = [
+            "Format,RaceTools CSV",
+            "Driver name,Driver A",
+            "",
+            "Time,Latitude,Longitude,Record,Lap,Lap Distance (m),Speed",
+        ]
+        t_cur = 0.0
+        rec = 1
+        for lap_num, dur in laps_spec:
+            for frac, dist in [(0.0, 0.0), (0.5, 100.0), (1.0, 200.0)]:
+                ts = pd.Timestamp("2026-11-16T18:00:00Z") + pd.Timedelta(seconds=t_cur + dur * frac)
+                ts_str = ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                lines.append(f"{ts_str},52.275,-1.095,{rec},{lap_num},{dist},20.0")
+                rec += 1
+            t_cur += dur
+        return "\n".join(lines) + "\n"
+
+    (tel_dir / "17_00_practice_driver_a.csv").write_text(_make_csv([(1, 11.0), (2, 11.2), (3, 11.4)]))
+    (tel_dir / "18_06_practice_driver_a.csv").write_text(_make_csv([(1, 12.0), (2, 10.0), (3, 9.5)]))
+
+    class DummySession:
+        def __init__(self, sid: str) -> None:
+            self.meeting_dir = str(tmp_path)
+            self.meeting_folder = "2026-11-16_willow"
+            self.session_id = sid
+            self.league = "kartsim"
+            self.class_name = ["ka100"]
+            self.date = "2026-11-16"
+            self.track_name = "Willow Springs Reverse"
+
+    sessions = [DummySession("17_00_practice"), DummySession("18_06_practice")]
+    df_official = pd.DataFrame([
+        {
+            "SessionID": "17_00_practice", "Name": "Driver A", "Lap": 1,
+            "LapTimeSeconds": 11.02, "LapTime": "11.020", "LapTimeDeleted": False,
+        },
+        {
+            "SessionID": "17_00_practice", "Name": "Driver A", "Lap": 2,
+            "LapTimeSeconds": 11.22, "LapTime": "11.220", "LapTimeDeleted": False,
+        },
+        {
+            "SessionID": "17_00_practice", "Name": "Driver A", "Lap": 3,
+            "LapTimeSeconds": 11.42, "LapTime": "11.420", "LapTimeDeleted": False,
+        },
+        {
+            "SessionID": "18_06_practice", "Name": "Driver A", "Lap": 2,
+            "LapTimeSeconds": 12.01, "LapTime": "12.010", "LapTimeDeleted": False,
+        },
+        {
+            "SessionID": "18_06_practice", "Name": "Driver A", "Lap": 3,
+            "LapTimeSeconds": 10.01, "LapTime": "10.010", "LapTimeDeleted": False,
+        },
+        {
+            "SessionID": "18_06_practice", "Name": "Driver A", "Lap": 4,
+            "LapTimeSeconds": 9.51, "LapTime": "9.510", "LapTimeDeleted": False,
+        },
+    ])
+    mock_track = {
+        "lap_length": 200.0,
+        "sector_end": [100.0, 200.0],
+        "turns": [
+            {"name": "Turn 1", "start": 0.0, "apex": [50.0], "end": 100.0},
+            {"name": "Turn 2", "start": 100.0, "apex": [150.0], "end": 200.0},
+        ],
+    }
+
+    def _find_sessions(self: object, **kwargs: object) -> list[DummySession]:
+        sid = kwargs.get("session_id")
+        if sid:
+            return [s for s in sessions if s.session_id == sid]
+        return list(sessions)
+
+    monkeypatch.setattr("race_db.RaceDB.find_sessions", _find_sessions)
+    monkeypatch.setattr("race_db.RaceDB.get_track", lambda self, track: mock_track)
+    monkeypatch.setattr("race_db.RaceDB.get_session_drivers", lambda self, sid, mf=None: ["Driver A"])
+    monkeypatch.setattr("race_db.RaceDB.load", lambda self, **kwargs: df_official)
+    monkeypatch.setattr(lap_tools, "is_lap_valid", lambda dists, turns, length: True)
+
+    single = server.get_pace_summary(
+        track="Willow Springs Reverse",
+        date="2026-11-16",
+        session_id="18_06_practice",
+        driver_name="Driver A",
+    )
+    day_wide = server.get_pace_summary(
+        track="Willow Springs Reverse",
+        date="2026-11-16",
+        session_id=None,
+        driver_name="Driver A",
+    )
+
+    assert single["actual_best_lap"] == 4
+    assert single["actual_best_s"] == pytest.approx(9.51, abs=0.001)
+    assert day_wide["actual_best_lap"] == single["actual_best_lap"]
+    assert day_wide["actual_best_s"] == pytest.approx(single["actual_best_s"], abs=0.001)
+    assert day_wide["actual_best_session"] == "18_06_practice_driver_a.csv"
+    assert [t["best_lap"] for t in day_wide["turns"]] == [4, 4]
