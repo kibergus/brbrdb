@@ -817,13 +817,22 @@ def test_get_telemetry_data_raw_aux_stream(tmp_path: Path, monkeypatch: pytest.M
         class_name = ["senior"]
         date = "2026-04-12"
         track_name = "Buckmore Park"
+        short_name = "Practice"
+        session_name = "Practice"
 
     monkeypatch.setattr("race_db.RaceDB.find_sessions", lambda self, **kwargs: [DummyAuxSession()])
+    monkeypatch.setattr("race_db.RaceDB.get_session_drivers", lambda self, sid, mf: ["kibergus"])
     monkeypatch.setattr(
         "race_db.RaceDB.get_track",
         lambda self, track: {"lap_length": 24.0, "sector_end": [24.0], "turns": []},
     )
     monkeypatch.setattr("race_db.RaceDB.load", lambda self, **kwargs: pd.DataFrame())
+
+    listed = json.loads(server.list_sessions(track="Buckmore Park", date="2026-04-12"))
+    assert len(listed) == 1
+    assert listed[0]["aux_streams"]["spikerbit"]["channels"] == ["EEG"]
+    assert listed[0]["aux_streams"]["spikerbit"]["sample_rate_hz"] == pytest.approx(500.0, rel=0.02)
+    assert listed[0]["aux_streams"]["spikerbit"]["row_count"] == n_aux
 
     # Normalized Lap 1 corresponds to flying raw Lap 2 (30 m/s over 1.0..2.0s)
     res = server.get_telemetry_data(

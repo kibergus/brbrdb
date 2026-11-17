@@ -54,6 +54,10 @@ def list_sessions(
     - class_name: e.g. "iame_waterswift_restricted_cadet_uk"
 
     Returns JSON array string of session descriptors.
+    Each session includes `telemetry_channels` (aligned to the primary ~100 Hz timeline) and,
+    when secondary high-frequency streams were recorded, `aux_streams` mapping each stream name
+    (e.g. "spikerbit") to `{"channels": [...], "sample_rate_hz": ..., "row_count": ...}` so you
+    can pass `raw_aux_stream` to `get_telemetry_data` for native-rate samples.
     """
     raw_sessions = db.find_sessions(
         leagues=league,
@@ -79,6 +83,11 @@ def list_sessions(
         cam_proj = session_tools.resolve_session_camera_projection(
             s, tel_dir, driver_filter=driver_name
         )
+        aux_streams = session_tools.collect_session_aux_streams(
+            tel_dir=tel_dir,
+            session_id=s.session_id,
+            driver_filter=driver_name,
+        )
         entry: dict[str, Any] = {
             'session_id': s.session_id,
             'date': s.date,
@@ -89,6 +98,8 @@ def list_sessions(
             'driver_names': drivers,
             'telemetry_channels': telemetry_channels,
         }
+        if aux_streams:
+            entry['aux_streams'] = aux_streams
         if cam_proj is not None:
             entry['camera_projection'] = cam_proj
         results.append(entry)
@@ -211,9 +222,10 @@ def get_telemetry_data(
     - laps: Optional list of lap numbers to filter rows (e.g. [2, 3]). Omit for all rows in the session.
     - start_m: Optional minimum Lap Distance (metres) filter.
     - end_m: Optional maximum Lap Distance (metres) filter.
-    - raw_aux_stream: Optional auxiliary stream name (e.g. "spikerbit", "tobii_gaze", "tobii_face")
-      to read native high-frequency samples directly from <stem>.aux.<stream>.brtc with Lap and
-      Lap Distance interpolated from the primary timeline.
+    - raw_aux_stream: Optional auxiliary stream name (a key from `list_sessions` `aux_streams`,
+      e.g. "spikerbit", "tobii_gaze", "tobii_face") to read native high-frequency samples
+      directly from <stem>.aux.<stream>.brtc instead of the 100 Hz resampled primary timeline,
+      with Lap and Lap Distance interpolated from the primary timeline.
     """
     return session_tools.get_telemetry_data_impl(
         session_id=session_id,

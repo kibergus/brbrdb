@@ -83,6 +83,97 @@ def collect_session_telemetry_channels_and_drivers(
     return telemetry_channels, updated_drivers
 
 
+def _aux_stream_sample_rate_hz(aux_path: str, aux_manifest: dict[str, Any]) -> float | None:
+    """Resolve native sample rate (Hz) from an auxiliary .brtc manifest or its Time column."""
+    cached = aux_manifest.get('sample_rate_hz')
+    if isinstance(cached, (int, float)) and not isinstance(cached, bool) and cached > 0:
+        return round(float(cached), 2)
+    try:
+        cols = telemetry_brtc.read_brtc_columns(aux_path, channel_names=['Time'], manifest=aux_manifest)
+        t_arr = cols.get('Time')
+        if t_arr is not None:
+            return telemetry_brtc.estimate_sample_rate_hz(t_arr)
+    except Exception:
+        pass
+    return None
+
+
+def collect_session_aux_streams(
+    tel_dir: str,
+    session_id: str,
+    driver_filter: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect auxiliary stream descriptors (channels, sample_rate_hz, row_count) for a session."""
+    aux_streams: dict[str, dict[str, Any]] = {}
+    if not tel_dir or not os.path.exists(tel_dir) or not session_id:
+        return aux_streams
+
+    target_drv = driver_filter.strip().lower() if driver_filter else None
+    skip_cols = {'record', 'time', 'lap', 'lap distance', 'lap distance (m)', 'lapdistance'}
+
+    for stem in telemetry_store.list_driver_stems(tel_dir):
+        if not (stem.startswith(session_id) or session_id in stem):
+            continue
+        if target_drv:
+            tel_driver = telemetry_store.extract_driver_name(tel_dir, stem)
+            if tel_driver and tel_driver.strip().lower() != target_drv:
+                continue
+
+        avail_aux_map = dict(telemetry_store.list_aux_brtc_files(tel_dir, stem))
+        brtc_pair = telemetry_store.ensure_readable_brtc(tel_dir, stem)
+        if brtc_pair is not None:
+            prim_dir = os.path.dirname(brtc_pair[0])
+            if os.path.realpath(prim_dir) != os.path.realpath(tel_dir):
+                avail_aux_map.update(telemetry_store.list_aux_brtc_files(prim_dir, stem))
+
+        for stream_name, aux_path in sorted(avail_aux_map.items()):
+            if not aux_path or not os.path.exists(aux_path):
+                continue
+            try:
+                aux_manifest = telemetry_brtc.read_brtc_manifest(aux_path)
+            except Exception:
+                continue
+            aux_cols_meta = aux_manifest.get('columns') or {}
+            aux_col_order = [
+                str(c) for c in aux_manifest.get('column_order', list(aux_cols_meta.keys()))
+                if c in aux_cols_meta
+            ]
+            channels: list[str] = []
+            for col_h in aux_col_order:
+                if col_h.lower() in skip_cols:
+                    continue
+                col_entry = aux_cols_meta.get(col_h)
+                if isinstance(col_entry, dict) and not col_entry.get('has_data', True):
+                    continue
+                channels.append(col_h)
+
+            if not channels:
+                continue
+
+            sr_hz = _aux_stream_sample_rate_hz(aux_path, aux_manifest)
+            row_count = int(aux_manifest.get('row_count') or 0)
+
+            existing = aux_streams.get(stream_name)
+            if existing is None:
+                info: dict[str, Any] = {
+                    'channels': channels,
+                    'row_count': row_count,
+                }
+                if sr_hz is not None:
+                    info['sample_rate_hz'] = sr_hz
+                aux_streams[stream_name] = info
+            else:
+                for ch in channels:
+                    if ch not in existing['channels']:
+                        existing['channels'].append(ch)
+                if row_count > existing.get('row_count', 0):
+                    existing['row_count'] = row_count
+                if 'sample_rate_hz' not in existing and sr_hz is not None:
+                    existing['sample_rate_hz'] = sr_hz
+
+    return aux_streams
+
+
 def resolve_session_camera_projection(
     s: Any,
     tel_dir: str,
@@ -145,6 +236,11 @@ def list_sessions_impl(
             driver_filter=driver_name,
         )
         cam_proj = resolve_session_camera_projection(s, tel_dir, driver_filter=driver_name)
+        aux_streams = collect_session_aux_streams(
+            tel_dir=tel_dir,
+            session_id=s.session_id,
+            driver_filter=driver_name,
+        )
 
         entry: dict[str, Any] = {
             'session_id': s.session_id,
@@ -156,6 +252,8 @@ def list_sessions_impl(
             'driver_names': drivers,
             'telemetry_channels': telemetry_channels,
         }
+        if aux_streams:
+            entry['aux_streams'] = aux_streams
         if cam_proj is not None:
             entry['camera_projection'] = cam_proj
         results.append(entry)
@@ -612,14 +710,9 @@ def _prepare_telemetry_slice(
         dist_arr = col_arrays.get(dist_col) if dist_col else None
         sample_rate_hz = 100.0
 
-    valid_t_all = time_arr[np.isfinite(time_arr)]
-    if valid_t_all.size > 1:
-        dt_diffs = np.diff(valid_t_all)
-        dt_diffs = dt_diffs[dt_diffs > 0.0]
-        if dt_diffs.size > 0:
-            med_dt = float(np.median(dt_diffs))
-            if med_dt > 0.0:
-                sample_rate_hz = round(1.0 / med_dt, 2)
+    est_sr = telemetry_brtc.estimate_sample_rate_hz(time_arr)
+    if est_sr is not None:
+        sample_rate_hz = est_sr
 
     mask = np.isfinite(time_arr)
     if laps is not None:

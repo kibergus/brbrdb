@@ -187,6 +187,22 @@ def resolve_column_name(manifest: dict[str, Any], requested_name: str) -> str | 
     return None
 
 
+def estimate_sample_rate_hz(time_arr: np.ndarray) -> float | None:
+    """Compute median sample rate in Hz from positive finite Time steps."""
+    arr = np.asarray(time_arr, dtype=np.float64)
+    valid_t = arr[np.isfinite(arr)]
+    if valid_t.size <= 1:
+        return None
+    dt_diffs = np.diff(valid_t)
+    dt_diffs = dt_diffs[dt_diffs > 0.0]
+    if dt_diffs.size == 0:
+        return None
+    med_dt = float(np.median(dt_diffs))
+    if med_dt <= 0.0:
+        return None
+    return round(1.0 / med_dt, 2)
+
+
 def write_brtc(
     path: str,
     columns: dict[str, np.ndarray],
@@ -256,6 +272,10 @@ def write_brtc(
         manifest['laps'] = laps
     if calculators is not None:
         manifest['calculators'] = calculators
+    if 'Time' in columns:
+        sr_hz = estimate_sample_rate_hz(columns['Time'])
+        if sr_hz is not None:
+            manifest['sample_rate_hz'] = sr_hz
 
     manifest_json_bytes = json.dumps(manifest, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     manifest_compressed: bytes = brotli.compress(manifest_json_bytes, quality=4)
