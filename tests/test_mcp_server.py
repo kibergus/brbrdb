@@ -1105,3 +1105,73 @@ def test_telemetry_npz_dtypes_precision_and_security(tmp_path: Path, monkeypatch
         environ_base={"REMOTE_ADDR": "192.168.1.100"},
     )
     assert resp_expired.status_code == 403
+
+
+def test_get_stats_and_aggregates_nan_handling_and_steering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Partial NaNs should not poison min/max/aggregates; all-missing should serialize as JSON null."""
+    turns_def = [{"name": "Hairpin 1", "start": 10.0, "end": 50.0, "apexes_m": [30.0]}]
+    laps_fixture = [
+        {
+            "session_id": "s1.csv",
+            "date": "2026-11-16",
+            "driver_name": "Driver A",
+            "lap": 1,
+            "time_s": 50.0,
+            "points": [
+                {"dist": 0.0, "time": 0.0, "speed": 60.0, "steering": 2.0},
+                {"dist": 10.0, "time": 0.5, "speed": None, "steering": -15.0},
+                {"dist": 30.0, "time": 1.5, "speed": 35.0, "steering": -24.5},
+                {"dist": 50.0, "time": 2.5, "speed": None, "steering": 5.0},
+                {"dist": 70.0, "time": 3.5, "speed": 70.0, "steering": 0.0},
+            ],
+            "sector_times": [50.0],
+            "turn_times": [2.0],
+            "turns_def": turns_def,
+        },
+        {
+            "session_id": "s1.csv",
+            "date": "2026-11-16",
+            "driver_name": "Driver A",
+            "lap": 2,
+            "time_s": 51.0,
+            "points": [
+                {"dist": 0.0, "time": 0.0, "speed": None, "steering": None},
+                {"dist": 30.0, "time": 1.5, "speed": None, "steering": None},
+                {"dist": 70.0, "time": 3.5, "speed": None, "steering": None},
+            ],
+            "sector_times": [51.0],
+            "turn_times": [2.5],
+            "turns_def": turns_def,
+        },
+    ]
+
+    monkeypatch.setattr(lap_tools, "_load_all_telemetry_laps", lambda *args, **kwargs: laps_fixture)
+
+    stats_json = server.get_stats(track="TestTrack", turn_index=1)
+
+    def _reject_nonfinite(const: str) -> None:
+        raise ValueError(f"Non-standard JSON constant: {const}")
+
+    stats = json.loads(stats_json, parse_constant=_reject_nonfinite)
+    assert len(stats) == 2
+
+    # Lap 1 has finite samples around NaNs: interpolated speeds and apex min/max must be finite.
+    assert stats[0]["entry_speed_kmh"] == 51.7
+    assert stats[0]["exit_speed_kmh"] == 52.5
+    assert stats[0]["apexes"][0]["min_speed_kmh"] == 35.0
+    assert stats[0]["apexes"][0]["max_steering_deg"] == 24.5
+
+    # Lap 2 has all-missing speed & steering: must be represented as None (JSON null).
+    assert stats[1]["entry_speed_kmh"] is None
+    assert stats[1]["exit_speed_kmh"] is None
+    assert stats[1]["apexes"][0]["min_speed_kmh"] is None
+    assert stats[1]["apexes"][0]["max_steering_deg"] is None
+
+    aggs = server.get_aggregates(track="TestTrack")
+    aggs_json = json.dumps(aggs, allow_nan=False)
+    aggs_parsed = json.loads(aggs_json, parse_constant=_reject_nonfinite)
+    t1 = aggs_parsed["Turn Hairpin 1"]
+    assert t1["min_speed_avg_kmh"] == 35.0
+    assert t1["min_speed_std_kmh"] == 0.0
+    assert t1["max_steering_avg_deg"] == 24.5
+    assert t1["max_steering_std_deg"] == 0.0

@@ -194,7 +194,7 @@
             if (normCh === 'speed' || normCh === 'speed (km/h)') channelColMap[ch] = findCol(['Speed', 'Speed (km/h)']);
             else if (normCh === 'brake') channelColMap[ch] = findCol(['Brake']);
             else if (normCh === 'throttle') channelColMap[ch] = findCol(['Throttle']);
-            else if (normCh === 'steering' || normCh === 'steering angle' || normCh.indexOf('steering') !== -1) channelColMap[ch] = findCol(['Steering Angle', 'Steering Wheel Angle (deg)', 'Steering']);
+            else if (normCh === 'steering' || normCh === 'steering angle' || normCh.indexOf('steering') !== -1) channelColMap[ch] = findCol(['Steering Angle']);
             else if (!isDeltaTime(ch)) channelColMap[ch] = findCol([ch]);
           });
 

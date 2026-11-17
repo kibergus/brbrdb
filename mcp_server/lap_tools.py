@@ -15,6 +15,7 @@
 
 """Lap analysis tools for MCP Server (get_stats, get_aggregates, get_pace_summary)."""
 from __future__ import annotations
+import math
 import os
 from typing import Any
 import numpy as np
@@ -81,11 +82,7 @@ def _load_all_telemetry_laps(
 
             speed_col = 'Speed' if 'Speed' in columns else None
 
-            steering_col = None
-            for candidate in ['Steering Wheel Angle (deg)', 'Steering', 'SteeringWheelAngle']:
-                if candidate in columns:
-                    steering_col = candidate
-                    break
+            steering_col = 'Steering Angle' if 'Steering Angle' in columns else None
 
             channels_to_fetch = []
             if speed_col:
@@ -166,6 +163,35 @@ def _load_all_telemetry_laps(
     return all_laps_data
 
 
+def _interp_finite(x: float, dists: np.ndarray, values: np.ndarray) -> float | None:
+    """Linearly interpolate values at x using only finite (dists, values) samples."""
+    valid = np.isfinite(dists) & np.isfinite(values)
+    if not np.any(valid):
+        return None
+    return float(np.interp(x, dists[valid], values[valid]))
+
+
+def _round_or_none(val: float | None, ndigits: int = 1) -> float | None:
+    """Round finite floats, returning None for missing or non-finite values."""
+    if val is None or not math.isfinite(val):
+        return None
+    return round(float(val), ndigits)
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively convert non-finite floats to None and NumPy scalars to Python types."""
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    if isinstance(obj, (float, np.floating)):
+        fval = float(obj)
+        return fval if math.isfinite(fval) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    return obj
+
+
 def get_stats_impl(
     track: str,
     date: str | None = None,
@@ -228,9 +254,9 @@ def get_stats_impl(
             if t_time <= 0.0:
                 continue
 
-            entry_sp = float(np.interp(t_start_m, dists, speeds))
-            exit_sp = float(np.interp(t_end_m, dists, speeds))
-            straight_exit_sp = float(np.interp(next_t_start_m, dists, speeds))
+            turn_entry_sp = _interp_finite(t_start_m, dists, speeds)
+            turn_exit_sp = _interp_finite(t_end_m, dists, speeds)
+            turn_straight_exit_sp = _interp_finite(next_t_start_m, dists, speeds)
 
             apexes_def = t_def.get('apexes_m') or t_def.get('apex', [])
             if isinstance(apexes_def, (int, float)):
@@ -244,15 +270,15 @@ def get_stats_impl(
                 window_steer = steerings[mask]
 
                 has_sp = len(window_speeds) > 0 and not np.all(np.isnan(window_speeds))
-                min_sp = float(np.nanmin(window_speeds)) if has_sp else exit_sp
+                min_sp = float(np.nanmin(window_speeds)) if has_sp else turn_exit_sp
 
                 has_st = len(window_steer) > 0 and not np.all(np.isnan(window_steer))
-                max_st = float(np.nanmax(np.abs(window_steer))) if has_st else 0.0
+                max_st = float(np.nanmax(np.abs(window_steer))) if has_st else None
 
                 apexes_list.append({
                     "apex_m": round(apex_m, 1),
-                    "min_speed_kmh": round(min_sp, 1),
-                    "max_steering_deg": round(max_st, 1)
+                    "min_speed_kmh": _round_or_none(min_sp, 1),
+                    "max_steering_deg": _round_or_none(max_st, 1)
                 })
 
             results.append({
@@ -263,13 +289,13 @@ def get_stats_impl(
                 "turn_index": turn_index,
                 "turn_name": t_def.get('name', f"Turn {turn_index}"),
                 "time_s": t_time,
-                "entry_speed_kmh": round(entry_sp, 1),
-                "exit_speed_kmh": round(exit_sp, 1),
-                "straight_exit_speed_kmh": round(straight_exit_sp, 1),
+                "entry_speed_kmh": _round_or_none(turn_entry_sp, 1),
+                "exit_speed_kmh": _round_or_none(turn_exit_sp, 1),
+                "straight_exit_speed_kmh": _round_or_none(turn_straight_exit_sp, 1),
                 "apexes": apexes_list
             })
 
-    return results
+    return _sanitize_json_value(results)
 
 
 def get_aggregates_impl(
@@ -333,25 +359,31 @@ def get_aggregates_impl(
             continue
 
         turn_stats = get_stats_impl(track, date, session_id, driver_name, turn_index=idx_t + 1)
-        min_speeds = []
-        max_steers = []
-        for ts in turn_stats:
-            for ap in ts.get('apexes', []):
-                min_speeds.append(ap['min_speed_kmh'])
-                max_steers.append(ap['max_steering_deg'])
+        min_speeds = [
+            float(ap['min_speed_kmh'])
+            for ts in turn_stats
+            for ap in ts.get('apexes', [])
+            if ap.get('min_speed_kmh') is not None and math.isfinite(ap['min_speed_kmh'])
+        ]
+        max_steers = [
+            float(ap['max_steering_deg'])
+            for ts in turn_stats
+            for ap in ts.get('apexes', [])
+            if ap.get('max_steering_deg') is not None and math.isfinite(ap['max_steering_deg'])
+        ]
 
         res[t_name] = {
             "turn_time_min_s": round(float(np.min(t_times)), 3),
             "turn_time_max_s": round(float(np.max(t_times)), 3),
             "turn_time_avg_s": round(float(np.mean(t_times)), 3),
             "turn_time_std_s": round(float(np.std(t_times)), 3),
-            "min_speed_avg_kmh": round(float(np.mean(min_speeds)), 1) if min_speeds else 0.0,
-            "min_speed_std_kmh": round(float(np.std(min_speeds)), 1) if min_speeds else 0.0,
-            "max_steering_avg_deg": round(float(np.mean(max_steers)), 1) if max_steers else 0.0,
-            "max_steering_std_deg": round(float(np.std(max_steers)), 1) if max_steers else 0.0
+            "min_speed_avg_kmh": round(float(np.mean(min_speeds)), 1) if min_speeds else None,
+            "min_speed_std_kmh": round(float(np.std(min_speeds)), 1) if min_speeds else None,
+            "max_steering_avg_deg": round(float(np.mean(max_steers)), 1) if max_steers else None,
+            "max_steering_std_deg": round(float(np.std(max_steers)), 1) if max_steers else None
         }
 
-    return res
+    return _sanitize_json_value(res)
 
 
 def _extract_turn_speed_metrics(lap_item: dict[str, Any], idx_t: int) -> tuple[float, float, float]:

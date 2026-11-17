@@ -53,7 +53,7 @@ export const loadedChannels = new Set();
 export const loadingChannels = new Map();
 
 const COLUMN_MAPPINGS = {
-    steering: ['Steering Wheel Angle (deg)', 'Steering Angle (deg)', 'Steering Angle', 'Steering Wheel Angle', 'Steering'],
+    steering: ['Steering Angle'],
     rps_fl: ['RPS FL', 'RPS_FL', 'WheelSpd FL', 'Wheel Speed FL'],
     rps_fr: ['RPS FR', 'RPS_FR', 'WheelSpd FR', 'Wheel Speed FR'],
     rps_rl: ['RPS RL', 'RPS_RL', 'WheelSpd RL', 'Wheel Speed RL'],

@@ -262,7 +262,7 @@ def get_stats(
         percentile_center=percentile_center,
         percentile_half_width=percentile_half_width
     )
-    return json.dumps(stats, indent=2)
+    return json.dumps(stats, indent=2, allow_nan=False)
 
 
 @mcp.tool()
