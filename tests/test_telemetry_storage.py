@@ -17,12 +17,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from pathlib import Path
 import struct
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import brotli  # type: ignore[import-untyped]
 import numpy as np
@@ -37,6 +39,17 @@ import telemetry_brtc
 import telemetry_calculators
 import telemetry_store
 from utils import compact_sessions, compaction_daemon, recompute_channels
+
+
+def _load_npz_from_receipt(client: Any, receipt: dict[str, Any]) -> Any:
+    assert 'data' not in receipt
+    assert receipt.get('schema') == 'brbr.telemetry_npz.v1'
+    parsed = urlsplit(str(receipt['npz_url']))
+    target = f'{parsed.path}?{parsed.query}' if parsed.query else parsed.path
+    resp = client.get(target, environ_base={'REMOTE_ADDR': '192.168.1.100'})
+    assert resp.status_code == 200
+    assert resp.headers.get('Content-Type') == 'application/x-npz'
+    return np.load(io.BytesIO(resp.data), allow_pickle=False)
 
 
 def _pack_brt1_stream(
@@ -671,13 +684,14 @@ def test_spikerbit_500hz_ingest_preservation_bin_averaging_and_mcp(tmp_path: Pat
         )
         assert live_dl['sample_rate_hz'] == pytest.approx(100.0, abs=0.1)
         assert live_dl['row_count'] == 40
+        live_npz = _load_npz_from_receipt(client, live_dl)
         # Bin i=1 (t=0.01s, bin [0.005, 0.015)) has samples [506, 508, 510, 512, 539] -> mean = 515.0 (NOT 510.0!)
-        assert live_dl['data']['EEG'][1] == pytest.approx(515.0, abs=0.01)
-        # During ECG mode (i=15, t=0.15s): ECG == 0.0 and EEG is None (not bridged)
-        assert live_dl['data']['ECG'][15] == pytest.approx(0.0, abs=0.01)
-        assert live_dl['data']['EEG'][15] is None
+        assert float(live_npz['EEG'][1]) == pytest.approx(515.0, abs=0.01)
+        # During ECG mode (i=15, t=0.15s): ECG == 0.0 and EEG is NaN (not bridged)
+        assert float(live_npz['ECG'][15]) == pytest.approx(0.0, abs=0.01)
+        assert np.isnan(live_npz['EEG'][15])
         # During EMG mode (i=25, t=0.25s): 5 samples [300,310,320,330,340] -> mean == 320.0
-        assert live_dl['data']['EMG'][25] == pytest.approx(320.0, abs=0.01)
+        assert float(live_npz['EMG'][25]) == pytest.approx(320.0, abs=0.01)
 
     # First compaction (150 raw 500 Hz samples -> .aux.spikerbit.brtc)
     with patch('telemetry_store.db.get_track', return_value={}):
@@ -752,14 +766,17 @@ def test_spikerbit_500hz_ingest_preservation_bin_averaging_and_mcp(tmp_path: Pat
         rpc_body = mcp_resp.get_json()
         payload = json.loads(rpc_body['result']['content'][0]['text'])
         assert payload['columns'] == ['Time', 'Lap', 'Lap Distance', 'EEG', 'ECG', 'EMG']
+        mcp_npz = _load_npz_from_receipt(client, payload)
         # First sliced row is i=1 (start_m=2.0 -> t=0.01s): bin mean 515.0
-        assert payload['data']['EEG'][0] == pytest.approx(515.0, abs=0.01)
-        # Middle rows (0.11s..0.29s) stay None despite EEG resuming at 600.0 in [0.30s..0.39s]!
-        idx_t015 = payload['data']['Time'].index(round(72000.15, 4))
-        assert payload['data']['EEG'][idx_t015] is None
-        assert payload['data']['ECG'][idx_t015] == pytest.approx(0.0, abs=0.01)
-        idx_t035 = payload['data']['Time'].index(round(72000.35, 4))
-        assert payload['data']['EEG'][idx_t035] == pytest.approx(600.0, abs=0.01)
+        assert float(mcp_npz['EEG'][0]) == pytest.approx(515.0, abs=0.01)
+        # Middle rows (0.11s..0.29s) stay NaN despite EEG resuming at 600.0 in [0.30s..0.39s]!
+        idx_t015 = int(np.argmin(np.abs(mcp_npz['Time'] - 72000.15)))
+        assert float(mcp_npz['Time'][idx_t015]) == pytest.approx(72000.15, abs=1e-4)
+        assert np.isnan(mcp_npz['EEG'][idx_t015])
+        assert float(mcp_npz['ECG'][idx_t015]) == pytest.approx(0.0, abs=0.01)
+        idx_t035 = int(np.argmin(np.abs(mcp_npz['Time'] - 72000.35)))
+        assert float(mcp_npz['Time'][idx_t035]) == pytest.approx(72000.35, abs=1e-4)
+        assert float(mcp_npz['EEG'][idx_t035]) == pytest.approx(600.0, abs=0.01)
 
 
 def test_spikerbit_mid_session_segment_without_session_id_attaches_to_primary(tmp_path: Path) -> None:
@@ -1053,11 +1070,12 @@ def test_rfactor_camera_pose_and_camera_projection_round_trip(tmp_path: Path) ->
         assert resp_mcp.status_code == 200
         mcp_payload = json.loads(resp_mcp.get_json()['result']['content'][0]['text'])
         assert mcp_payload['camera_projection'] == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
-        assert mcp_payload['data']['Local Cam Pos X'][1] is None
-        assert mcp_payload['data']['Cam Quat W'][1] is None
-        assert mcp_payload['data']['Local Cam Pos X'][2] == pytest.approx(1.234, abs=1e-3)
-        assert mcp_payload['data']['Local Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
-        assert mcp_payload['data']['Cam Quat W'][2] == pytest.approx(1.0, abs=1e-4)
+        cam_npz = _load_npz_from_receipt(client, mcp_payload)
+        assert np.isnan(cam_npz['Local Cam Pos X'][1])
+        assert np.isnan(cam_npz['Cam Quat W'][1])
+        assert float(cam_npz['Local Cam Pos X'][2]) == pytest.approx(1.234, abs=1e-3)
+        assert float(cam_npz['Local Cam Quat W'][2]) == pytest.approx(1.0, abs=1e-4)
+        assert float(cam_npz['Cam Quat W'][2]) == pytest.approx(1.0, abs=1e-4)
 
 
 def test_tobii_gaze_and_face_streams_retention_rollover_and_alignment(tmp_path: Path) -> None:
@@ -1301,9 +1319,11 @@ def test_tobii_gaze_and_face_streams_retention_rollover_and_alignment(tmp_path: 
             )
             assert resp_raw.status_code == 200
             raw_payload = json.loads(resp_raw.get_json()['result']['content'][0]['text'])
-            assert raw_payload['aux_stream'] == stream_name
+            assert raw_payload['raw_aux_stream'] == stream_name
+            raw_npz = _load_npz_from_receipt(client, raw_payload)
             for rc in req_cols:
                 assert rc in raw_payload['columns']
+                assert rc in raw_npz.files
 
 
 def _ned_yaw_quat(yaw_deg: float) -> tuple[float, float, float, float]:
@@ -1554,11 +1574,12 @@ def test_gaze_kinematics_derived_channels_and_mcp_exposure(tmp_path: Path) -> No
         )
         assert resp_mcp.status_code == 200
         mcp_data = json.loads(resp_mcp.get_json()['result']['content'][0]['text'])
-        assert mcp_data['data']['Kart Heading'][0] == pytest.approx(2.0, abs=0.05)
-        assert mcp_data['data']['Gaze Yaw Offset'][0] == pytest.approx(0.0, abs=0.05)
-        assert mcp_data['data']['Gaze Pitch'][2] > 10.0
-        assert mcp_data['data']['Gaze Yaw Offset'][4] is None
-        assert mcp_data['data']['Gaze Pitch'][5] is None
+        gaze_npz = _load_npz_from_receipt(client, mcp_data)
+        assert float(gaze_npz['Kart Heading'][0]) == pytest.approx(2.0, abs=0.05)
+        assert float(gaze_npz['Gaze Yaw Offset'][0]) == pytest.approx(0.0, abs=0.05)
+        assert float(gaze_npz['Gaze Pitch'][2]) > 10.0
+        assert np.isnan(gaze_npz['Gaze Yaw Offset'][4])
+        assert np.isnan(gaze_npz['Gaze Pitch'][5])
 
 
 def test_gaze_kinematics_unknown_track_affine_and_pitch_symmetry() -> None:

@@ -13,15 +13,32 @@
 # limitations under the License.
 # ==============================================================================
 
-from pathlib import Path
+import io
 import json
+from pathlib import Path
+import time
+from typing import Any
+from urllib.parse import urlsplit
 import uuid
 import numpy as np
 import pandas as pd
 import pytest
 from mcp.server.fastmcp import Image
-from mcp_server import server, image_tools, lap_tools
+from app import app
+from mcp_server import server, image_tools, lap_tools, session_tools
 import telemetry_brtc
+
+
+def _download_npz_unauthenticated(npz_url: str) -> tuple[Any, Any]:
+    parsed = urlsplit(npz_url)
+    path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+    client = app.test_client()
+    resp = client.get(path_and_query, environ_base={"REMOTE_ADDR": "192.168.1.100"})
+    assert resp.status_code == 200
+    assert resp.headers.get("Content-Type") == "application/x-npz"
+    assert resp.data[:4] == b"PK\x03\x04"
+    npz = np.load(io.BytesIO(resp.data), allow_pickle=False)
+    return resp, npz
 
 
 def test_list_sessions_all() -> None:
@@ -154,12 +171,47 @@ def test_get_telemetry_data_success_and_validation() -> None:
         start_m=10.0,
         end_m=60.0,
     )
+    assert "data" not in data
+    assert data["schema"] == "brbr.telemetry_npz.v1"
+    assert data["format"] == "npz"
+    assert data["expires_in_s"] == 1800
+    assert "npz_url" in data and "/api/telemetry/npz?token=" in data["npz_url"]
+    assert "brbrtelemetry/1.0" in data["python_load_example"]
+    assert len(json.dumps(data)) < 4096
     assert data["session_id"] == "18_54_practice"
     assert data["row_count"] > 0
+    assert data["laps"] == [23]
     assert data["columns"] == ["Time", "Lap", "Lap Distance", "Speed", "Throttle"]
-    assert len(data["data"]["Time"]) == data["row_count"]
-    assert all(lp == 23 for lp in data["data"]["Lap"])
-    assert all(10.0 <= d <= 60.0 for d in data["data"]["Lap Distance"])
+
+    resp, npz = _download_npz_unauthenticated(data["npz_url"])
+    assert "attachment;" in (resp.headers.get("Content-Disposition") or "")
+    assert resp.headers.get("ETag")
+    assert "max-age=1800" in (resp.headers.get("Cache-Control") or "")
+    meta = json.loads(str(npz["__meta__"]))
+    assert meta["row_count"] == data["row_count"]
+    assert meta["columns"] == data["columns"]
+    assert meta["laps"] == [23]
+    assert npz["Time"].dtype == np.float64
+    assert npz["Lap"].dtype == np.int16
+    assert npz["Lap Distance"].dtype == np.float32
+    assert npz["Speed"].dtype == np.float32
+    assert len(npz["Time"]) == data["row_count"]
+    assert np.all(npz["Lap"] == 23)
+    assert np.all((npz["Lap Distance"] >= 10.0 - 1e-3) & (npz["Lap Distance"] <= 60.0 + 1e-3))
+
+    # Full multi-lap session receipt stays bounded (< 4 KB) with no inline arrays
+    full_data = server.get_telemetry_data(
+        session_id="18_54_practice",
+        track="Lydd",
+        date="2026-07-12",
+    )
+    assert "data" not in full_data
+    assert len(json.dumps(full_data)) < 4096
+    assert full_data["row_count"] > data["row_count"]
+    assert len(full_data["laps"]) > 1
+    _, full_npz = _download_npz_unauthenticated(full_data["npz_url"])
+    assert json.loads(str(full_npz["__meta__"]))["row_count"] == full_data["row_count"]
+    assert len(full_npz["Time"]) == full_data["row_count"]
 
     with pytest.raises(ValueError, match="start_m must be strictly less than end_m"):
         server.get_telemetry_data(
@@ -784,15 +836,23 @@ def test_get_telemetry_data_raw_aux_stream(tmp_path: Path, monkeypatch: pytest.M
         raw_aux_stream="spikerbit",
     )
 
-    assert res["aux_stream"] == "spikerbit"
+    assert "data" not in res
+    assert res["raw_aux_stream"] == "spikerbit"
+    assert len(json.dumps(res)) < 4096
     assert res["sample_rate_hz"] == pytest.approx(500.0, rel=0.02)
     # 6.0m..24.0m at 30 m/s = 0.6s -> ~300 samples at 500 Hz (far denser than 25 Hz GPS!)
     assert 295 <= res["row_count"] <= 305
     assert "EEG" in res["columns"]
     assert "Lap" in res["columns"]
     assert "Lap Distance" in res["columns"]
-    assert all(lp == 1 for lp in res["data"]["Lap"])
-    assert all(6.0 - 1e-3 <= d <= 24.0 + 1e-3 for d in res["data"]["Lap Distance"])
+
+    _, npz = _download_npz_unauthenticated(res["npz_url"])
+    assert json.loads(str(npz["__meta__"]))["raw_aux_stream"] == "spikerbit"
+    assert npz["Time"].dtype == np.float64
+    assert np.allclose(np.diff(npz["Time"][:5]), 0.002, atol=1e-9)
+    assert npz["EEG"].dtype == np.float32
+    assert np.all(npz["Lap"] == 1)
+    assert np.all((npz["Lap Distance"] >= 6.0 - 1e-3) & (npz["Lap Distance"] <= 24.0 + 1e-3))
 
     # Requesting a missing auxiliary stream lists available streams clearly
     with pytest.raises(ValueError, match="spikerbit"):
@@ -802,3 +862,246 @@ def test_get_telemetry_data_raw_aux_stream(tmp_path: Path, monkeypatch: pytest.M
             date="2026-04-12",
             raw_aux_stream="nonexistent_sensor",
         )
+
+
+def test_telemetry_npz_dtypes_precision_and_security(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tel_dir = tmp_path / "telemetry"
+    tel_dir.mkdir()
+
+    # High session timestamp around t = 60627.0s (where float32 ULP is ~7.8 ms, corrupting 10 ms 100 Hz steps)
+    n = 10
+    ts = 60627.0 + np.arange(n, dtype=np.float64) * 0.01
+    laps_col = np.array([np.nan, np.nan, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0], dtype=np.float64)
+    dist_col = np.linspace(0.0, 9.0, n, dtype=np.float64)
+    lat_col = 34.87123456 + np.arange(n, dtype=np.float64) * 1e-6
+    lon_col = -118.26456789 - np.arange(n, dtype=np.float64) * 1e-6
+    speed_mps = np.array([10.0, np.nan, 20.0, 25.0, 30.0, 30.0, 28.0, 26.0, 24.0, 22.0], dtype=np.float64)
+    x_col = np.linspace(-15.0, 15.0, n, dtype=np.float64)
+    z_col = np.linspace(100.0, 130.0, n, dtype=np.float64)
+    eeg_col = np.array([500.0, 510.0, np.nan, 520.0, 530.0, 540.0, 550.0, 560.0, 570.0, 580.0], dtype=np.float64)
+
+    prim_path = tel_dir / "18_06_practice_alexey.primary.brtc"
+    telemetry_brtc.write_brtc(
+        str(prim_path),
+        columns={
+            "Time": ts,
+            "Latitude": lat_col,
+            "Longitude": lon_col,
+            "Lap": laps_col,
+            "Lap Distance": dist_col,
+            "Speed": speed_mps,
+            "x": x_col,
+            "z": z_col,
+            "EEG": eeg_col,
+        },
+        metadata={
+            "Format": "RaceTools CSV",
+            "Driver name": "Alexey Guseynov",
+            "driver_name": "Alexey Guseynov",
+            "session_start_date": "2026-11-16",
+            "camera_projection": {"vfov_deg": 50.0, "resolution_px": [1920, 1080]},
+        },
+        preferred_scales={
+            "Time": 1e-4,
+            "Latitude": 1e-7,
+            "Longitude": 1e-7,
+            "Speed": 1e-3,
+            "EEG": 1.0,
+        },
+    )
+
+    # Auxiliary 500 Hz stream starting 0.2s before primary GPS lock (so early aux rows have missing Lap -> -1)
+    aux_ts = np.concatenate([
+        np.array([60626.800, 60626.802], dtype=np.float64),
+        60627.0 + np.arange(6, dtype=np.float64) * 0.002,
+    ])
+    aux_path = tel_dir / "18_06_practice_alexey.aux.spikerbit.brtc"
+    telemetry_brtc.write_brtc(
+        str(aux_path),
+        columns={
+            "Time": aux_ts,
+            "EEG": np.linspace(400.0, 470.0, aux_ts.size, dtype=np.float64),
+        },
+        metadata={
+            "stream_name": "spikerbit",
+            "session_start_date": "2026-11-16",
+            "sample_rate_hz": 500.0,
+        },
+        preferred_scales={"Time": 1e-4, "EEG": 1.0},
+    )
+
+    class DummyPrecisionSession:
+        meeting_dir = str(tmp_path)
+        meeting_folder = "2026_11_16_willow"
+        session_id = "18_06_practice"
+        league = "kartsim"
+        class_name = ["senior"]
+        date = "2026-11-16"
+        track_name = "Willow Springs Reverse"
+        camera_projection = {"vfov_deg": 50.0, "resolution_px": [1920, 1080]}
+
+    monkeypatch.setattr("race_db.RaceDB.find_sessions", lambda self, **kwargs: [DummyPrecisionSession()])
+    monkeypatch.setattr(
+        "race_db.RaceDB.get_track",
+        lambda self, track: {"lap_length": 1000.0, "sector_end": [1000.0], "turns": []},
+    )
+    monkeypatch.setattr("race_db.RaceDB.load", lambda self, **kwargs: pd.DataFrame())
+    monkeypatch.setenv("BRBRDB_HMAC_SECRET", "unit-test-hmac-secret-999")
+    monkeypatch.setenv("BRBRDB_PUBLIC_BASE_URL", "https://telemetry.example.org/")
+
+    client = app.test_client()
+    valid_key = "ba9d82ef-9d53-4a46-81fa-72c6da096ba5"
+    mcp_resp = client.post(
+        "/api/mcp",
+        headers={
+            "X-API-Key": valid_key,
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "ignored.example.org",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "get_telemetry_data",
+                "arguments": {
+                    "session_id": "18_06_practice",
+                    "track": "Willow Springs Reverse",
+                    "date": "2026-11-16",
+                    "channels": ["Latitude", "Longitude", "Speed", "x", "z", "EEG"],
+                },
+            },
+        },
+        environ_base={"REMOTE_ADDR": "192.168.1.100"},
+    )
+    assert mcp_resp.status_code == 200
+    result = json.loads(mcp_resp.get_json()["result"]["content"][0]["text"])
+
+    # 1. No API key leakage and BRBRDB_PUBLIC_BASE_URL honored
+    assert "data" not in result
+    assert valid_key not in result["npz_url"]
+    assert result["npz_url"].startswith("https://telemetry.example.org/api/telemetry/npz?token=")
+    assert result["camera_projection"] == {"vfov_deg": 50.0, "resolution_px": [1920, 1080]}
+    assert result["dtypes"]["Time"] == "float64"
+    assert result["dtypes"]["Latitude"] == "float64"
+    assert result["dtypes"]["Longitude"] == "float64"
+    assert result["dtypes"]["Lap"] == "int16"
+    assert result["dtypes"]["default"] == "float32"
+
+    # 2. Stateless round-trip download without cookies or API keys (repeatable across multiple calls)
+    _, npz1 = _download_npz_unauthenticated(result["npz_url"])
+    _, npz2 = _download_npz_unauthenticated(result["npz_url"])
+    assert not Path("/tmp/brbrdb_npz_cache").exists()
+    assert np.array_equal(npz1["Time"], npz2["Time"])
+
+    # 3. Dtype & precision checks (100 Hz primary + 500 Hz aux + direct None Lap packing)
+    assert npz1["Time"].dtype == np.float64
+    assert np.allclose(np.diff(npz1["Time"][:3]), [0.01, 0.01], atol=1e-9)
+    assert npz1["Lap"].dtype == np.int16
+    assert npz1["Latitude"].dtype == np.float64
+    assert npz1["Longitude"].dtype == np.float64
+    assert np.allclose(np.diff(npz1["Latitude"][:3]), [1e-6, 1e-6], atol=2e-7)
+    assert npz1["Speed"].dtype == np.float32
+    assert npz1["EEG"].dtype == np.float32
+    assert npz1["x"].dtype == np.float32
+    assert npz1["z"].dtype == np.float32
+    assert npz1["Lap Distance"].dtype == np.float32
+    assert float(npz1["Speed"][0]) == pytest.approx(36.0, abs=0.05)  # 10 m/s -> 36 km/h
+    assert np.isnan(npz1["Speed"][1])
+    assert np.isnan(npz1["EEG"][2])
+    meta_loaded = json.loads(str(npz1["__meta__"]))
+    assert meta_loaded["camera_projection"] == {"vfov_deg": 50.0, "resolution_px": [1920, 1080]}
+    assert meta_loaded["row_count"] == n
+
+    aux_res = server.get_telemetry_data(
+        session_id="18_06_practice",
+        track="Willow Springs Reverse",
+        date="2026-11-16",
+        raw_aux_stream="spikerbit",
+    )
+    _, aux_npz = _download_npz_unauthenticated(aux_res["npz_url"])
+    assert aux_npz["Time"].dtype == np.float64
+    assert np.allclose(np.diff(aux_npz["Time"][2:5]), [0.002, 0.002], atol=1e-9)
+    assert aux_npz["Lap"].dtype == np.int16
+    assert aux_npz["Lap"][0] == -1 and aux_npz["Lap"][1] == -1
+    assert aux_npz["Lap"][2] >= 1
+
+    packed_direct = session_tools.pack_telemetry_npz(
+        {"schema": "brbr.telemetry_npz.v1", "row_count": 3},
+        {"Time": [60627.0, 60627.01, 60627.02], "Lap": [None, 1, 2], "Speed": [None, 50.0, 55.0]},
+    )
+    direct_npz = np.load(io.BytesIO(packed_direct), allow_pickle=False)
+    assert direct_npz["Lap"].dtype == np.int16
+    assert list(direct_npz["Lap"]) == [-1, 1, 2]
+    assert np.isnan(direct_npz["Speed"][0])
+
+    # 4. X-Forwarded-Proto / X-Forwarded-Host fallback when BRBRDB_PUBLIC_BASE_URL is unset
+    monkeypatch.delenv("BRBRDB_PUBLIC_BASE_URL", raising=False)
+    mcp_resp_fwd = client.post(
+        "/api/mcp",
+        headers={
+            "X-API-Key": valid_key,
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "proxy.brbrkitten.com",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 78,
+            "method": "tools/call",
+            "params": {
+                "name": "get_telemetry_data",
+                "arguments": {
+                    "session_id": "18_06_practice",
+                    "track": "Willow Springs Reverse",
+                    "date": "2026-11-16",
+                    "channels": ["Speed"],
+                },
+            },
+        },
+        environ_base={"REMOTE_ADDR": "192.168.1.100"},
+    )
+    res_fwd = json.loads(mcp_resp_fwd.get_json()["result"]["content"][0]["text"])
+    assert res_fwd["npz_url"].startswith("https://proxy.brbrkitten.com/api/telemetry/npz?token=")
+
+    # 5. Token security: missing, tampered signature, tampered payload, and expired exp -> 403 Forbidden
+    resp_missing = client.get("/api/telemetry/npz", environ_base={"REMOTE_ADDR": "192.168.1.100"})
+    assert resp_missing.status_code == 403
+
+    token_str = result["npz_url"].split("token=", 1)[1]
+    flip_char = "A" if token_str[-1] != "A" else "B"
+    tampered_sig = token_str[:-1] + flip_char
+    resp_tampered_sig = client.get(
+        f"/api/telemetry/npz?token={tampered_sig}",
+        environ_base={"REMOTE_ADDR": "192.168.1.100"},
+    )
+    assert resp_tampered_sig.status_code == 403
+
+    flip_first = "A" if token_str[0] != "A" else "B"
+    tampered_payload = flip_first + token_str[1:]
+    resp_tampered_payload = client.get(
+        f"/api/telemetry/npz?token={tampered_payload}",
+        environ_base={"REMOTE_ADDR": "192.168.1.100"},
+    )
+    assert resp_tampered_payload.status_code == 403
+
+    expired_token, _ = session_tools.create_npz_token(
+        {
+            "v": 1,
+            "sid": "18_06_practice",
+            "trk": "Willow Springs Reverse",
+            "dt": "2026-11-16",
+            "drv": "Alexey Guseynov",
+            "ch": ["Time", "Speed"],
+            "laps": None,
+            "s_m": None,
+            "e_m": None,
+            "aux": None,
+        },
+        ttl_s=1800,
+        now=time.time() - 3600.0,
+    )
+    resp_expired = client.get(
+        f"/api/telemetry/npz?token={expired_token}",
+        environ_base={"REMOTE_ADDR": "192.168.1.100"},
+    )
+    assert resp_expired.status_code == 403

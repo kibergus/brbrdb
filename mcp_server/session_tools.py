@@ -14,18 +14,35 @@
 # ==============================================================================
 
 from __future__ import annotations
+import base64
+import binascii
 import datetime
-import math
+import hashlib
+import hmac
+import io
+import json
 import os
-from typing import Any
-from flask import has_request_context
+import time
+from typing import Any, cast
+from flask import has_request_context, request
 import numpy as np
 import auth
-from database import db
+from database import config, db
 import location_handlers
 from mcp_server import image_tools
 import telemetry_brtc
 import telemetry_store
+
+NPZ_SCHEMA = 'brbr.telemetry_npz.v1'
+DEFAULT_NPZ_TTL_S = 1800
+FLOAT64_CHANNELS = {'time', 'latitude', 'longitude', 'lat', 'lon'}
+PYTHON_LOAD_EXAMPLE = (
+    "import urllib.request, numpy as np\n"
+    "req = urllib.request.Request(npz_url, headers={'User-Agent': 'brbrtelemetry/1.0'})\n"
+    "with urllib.request.urlopen(req) as r, open('/tmp/telemetry.npz', 'wb') as f:\n"
+    "    f.write(r.read())\n"
+    "d = np.load('/tmp/telemetry.npz', allow_pickle=False)"
+)
 
 
 def read_telemetry_header(csv_path: str) -> tuple[list[str], str | None]:
@@ -218,7 +235,152 @@ def _interpolate_primary_lap_and_dist_to_aux(
     return out_lap_arr, out_dist_arr
 
 
-def get_telemetry_data_impl(
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = '=' * (-len(text) % 4)
+    return base64.urlsafe_b64decode((text + pad).encode('ascii'))
+
+
+def _get_hmac_secret() -> bytes:
+    """Resolve deterministic server HMAC key without exposing user API keys."""
+    env_secret = os.environ.get('BRBRDB_HMAC_SECRET') or os.environ.get('SECRET_KEY')
+    if env_secret:
+        raw = env_secret.encode('utf-8')
+    else:
+        cfg_secret = config.get('hmac_secret') or config.get('secret_key')
+        if cfg_secret and cfg_secret != 'dev_secret_key':
+            raw = str(cfg_secret).encode('utf-8')
+        else:
+            db_cfg = json.dumps(config.get('database') or {}, sort_keys=True)
+            raw = f"{cfg_secret or 'dev_secret_key'}:{db_cfg}".encode('utf-8')
+    return hmac.new(b'brbr.telemetry_npz.v1', raw, hashlib.sha256).digest()
+
+
+def create_npz_token(
+    payload_core: dict[str, Any],
+    ttl_s: int = DEFAULT_NPZ_TTL_S,
+    now: float | None = None,
+) -> tuple[str, str]:
+    """Create a self-authenticating HMAC-SHA256 token and deterministic ETag hash."""
+    canonical_core = json.dumps(
+        payload_core, separators=(',', ':'), sort_keys=True, ensure_ascii=False
+    ).encode('utf-8')
+    etag = hashlib.sha256(canonical_core).hexdigest()
+    exp = int((time.time() if now is None else now) + ttl_s)
+    full_payload = dict(payload_core)
+    full_payload['exp'] = exp
+    payload_bytes = json.dumps(
+        full_payload, separators=(',', ':'), sort_keys=True, ensure_ascii=False
+    ).encode('utf-8')
+    payload_b64 = _b64url_encode(payload_bytes)
+    sig = hmac.new(_get_hmac_secret(), payload_b64.encode('ascii'), hashlib.sha256).digest()
+    sig_b64 = _b64url_encode(sig)
+    return f'{payload_b64}.{sig_b64}', etag
+
+
+def verify_npz_token(token: str, now: float | None = None) -> tuple[dict[str, Any], str]:
+    """Verify HMAC signature and expiration on a telemetry .npz token."""
+    if not token or not isinstance(token, str) or token.count('.') != 1:
+        raise PermissionError('Invalid token format.')
+    payload_b64, sig_b64 = token.split('.', 1)
+    if not payload_b64 or not sig_b64:
+        raise PermissionError('Invalid token format.')
+    try:
+        given_sig = _b64url_decode(sig_b64)
+        payload_raw = _b64url_decode(payload_b64)
+    except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
+        raise PermissionError('Invalid token encoding.') from exc
+
+    expected_sig = hmac.new(_get_hmac_secret(), payload_b64.encode('ascii'), hashlib.sha256).digest()
+    if not hmac.compare_digest(expected_sig, given_sig):
+        raise PermissionError('Invalid token signature.')
+
+    try:
+        payload = json.loads(payload_raw.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PermissionError('Invalid token payload.') from exc
+
+    if not isinstance(payload, dict) or payload.get('v') != 1:
+        raise PermissionError('Unsupported token version.')
+    exp = payload.get('exp')
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        raise PermissionError('Missing token expiration.')
+    current_ts = time.time() if now is None else now
+    if current_ts > float(exp):
+        raise PermissionError('Token has expired.')
+
+    payload_core = {k: v for k, v in payload.items() if k != 'exp'}
+    canonical_core = json.dumps(
+        payload_core, separators=(',', ':'), sort_keys=True, ensure_ascii=False
+    ).encode('utf-8')
+    etag = hashlib.sha256(canonical_core).hexdigest()
+    return payload, etag
+
+
+def resolve_public_base_url() -> str:
+    """Resolve external origin for npz_url from env var or forwarded request headers."""
+    env_base = os.environ.get('BRBRDB_PUBLIC_BASE_URL')
+    if env_base and env_base.strip():
+        return env_base.strip().rstrip('/')
+    if has_request_context():
+        fwd_proto = (request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip()
+        fwd_host = (request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip()
+        host = fwd_host or (request.headers.get('Host') or request.host or '').strip()
+        proto = fwd_proto or request.scheme or 'http'
+        if host:
+            return f'{proto}://{host}'.rstrip('/')
+    return 'https://brbrdb.brbrkitten.com'
+
+
+def pack_telemetry_npz(meta: dict[str, Any], columns_data: dict[str, Any]) -> bytes:
+    """Pack telemetry metadata and typed column arrays into a pickle-free compressed .npz archive."""
+    arrays: dict[str, np.ndarray] = {
+        '__meta__': np.array(json.dumps(meta, ensure_ascii=False), dtype='U'),
+    }
+    for col_name, values in columns_data.items():
+        key_lower = col_name.lower()
+        if col_name == 'Lap':
+            if isinstance(values, np.ndarray) and np.issubdtype(values.dtype, np.integer):
+                arrays[col_name] = values.astype(np.int16, copy=False)
+            elif isinstance(values, np.ndarray):
+                f_vals = values.astype(np.float64, copy=False)
+                finite = np.isfinite(f_vals)
+                out_lap = np.full(f_vals.shape, -1, dtype=np.int16)
+                if np.any(finite):
+                    out_lap[finite] = np.rint(f_vals[finite]).astype(np.int16)
+                arrays[col_name] = out_lap
+            else:
+                arrays[col_name] = np.asarray(
+                    [
+                        -1
+                        if (v is None or isinstance(v, bool) or not np.isfinite(float(v)))
+                        else int(round(float(v)))
+                        for v in values
+                    ],
+                    dtype=np.int16,
+                )
+        elif key_lower in FLOAT64_CHANNELS:
+            if isinstance(values, np.ndarray):
+                arr64 = values.astype(np.float64, copy=False)
+            else:
+                arr64 = np.asarray([np.nan if v is None else v for v in values], dtype=np.float64)
+            arrays[col_name] = np.where(np.isfinite(arr64), arr64, np.nan).astype(np.float64, copy=False)
+        else:
+            if isinstance(values, np.ndarray):
+                arr_f = values.astype(np.float64, copy=False)
+            else:
+                arr_f = np.asarray([np.nan if v is None else v for v in values], dtype=np.float64)
+            arrays[col_name] = np.where(np.isfinite(arr_f), arr_f, np.nan).astype(np.float32)
+
+    buf = io.BytesIO()
+    cast(Any, np.savez_compressed)(buf, allow_pickle=False, **arrays)
+    return buf.getvalue()
+
+
+def _prepare_telemetry_slice(
     session_id: str,
     track: str,
     date: str,
@@ -228,8 +390,10 @@ def get_telemetry_data_impl(
     start_m: float | None = None,
     end_m: float | None = None,
     raw_aux_stream: str | None = None,
-) -> dict[str, Any]:
-    """Download 100 Hz primary-grid (or native auxiliary-stream) numeric telemetry samples for a session."""
+    load_data_columns: bool = False,
+    enforce_request_acl: bool = True,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Validate and slice telemetry metadata (and optionally numeric column arrays)."""
     if start_m is not None and end_m is not None and start_m >= end_m:
         raise ValueError("start_m must be strictly less than end_m")
     if laps is not None and len(laps) == 0:
@@ -255,7 +419,7 @@ def get_telemetry_data_impl(
     if not avail_cols:
         raise ValueError(f"No telemetry columns found for session_id={session_id!r}")
 
-    if has_request_context():
+    if enforce_request_acl and has_request_context():
         acl = auth.get_current_acl()
         league_id = s0.league if s0 is not None else None
         if not auth.can_see_telemetry(acl, league=league_id, driver=resolved_driver or driver_name):
@@ -316,14 +480,19 @@ def get_telemetry_data_impl(
             str(c) for c in aux_manifest.get('column_order', list(aux_cols_meta.keys()))
             if c in aux_cols_meta
         ]
-        aux_reserved_lower = {'record', 'time', 'lap', 'lap distance', 'lap distance (m)', 'lapdistance'}
+        aux_reserved_lower = {'record', 'time'}
+        if lap_col_actual:
+            aux_reserved_lower.add('lap')
+        if dist_col:
+            aux_reserved_lower.update({'lap distance', 'lap distance (m)', 'lapdistance'})
 
         aux_selected_pairs: list[tuple[str, str]] = []
         seen_aux_out: set[str] = set()
         prefix_lower = f"{norm_aux_stream}:"
         if channels is None:
+            all_aux_skip = {'record', 'time', 'lap', 'lap distance', 'lap distance (m)', 'lapdistance'}
             for col_h in aux_col_order:
-                if col_h.lower() in aux_reserved_lower:
+                if col_h.lower() in all_aux_skip:
                     continue
                 col_entry = aux_cols_meta.get(col_h)
                 if isinstance(col_entry, dict) and not col_entry.get('has_data', True):
@@ -334,6 +503,8 @@ def get_telemetry_data_impl(
         else:
             for ch in channels:
                 ch_clean = ch[len(prefix_lower):] if ch.lower().startswith(prefix_lower) else ch
+                if ch_clean.lower() in aux_reserved_lower:
+                    continue
                 matched = next(
                     (h for h in aux_col_order if h == ch_clean or h.lower() == ch_clean.lower()),
                     None,
@@ -349,9 +520,10 @@ def get_telemetry_data_impl(
                     aux_selected_pairs.append((matched, matched))
 
         aux_needed = ['Time']
-        for _, src_col in aux_selected_pairs:
-            if src_col not in aux_needed:
-                aux_needed.append(src_col)
+        if load_data_columns:
+            for _, src_col in aux_selected_pairs:
+                if src_col not in aux_needed:
+                    aux_needed.append(src_col)
         aux_arrays = telemetry_brtc.read_brtc_columns(aux_path, channel_names=aux_needed, manifest=aux_manifest)
         aux_time_raw = aux_arrays.get('Time')
         if aux_time_raw is None:
@@ -393,8 +565,9 @@ def get_telemetry_data_impl(
         reserved_lower = {'record', 'time'}
         if lap_col_actual:
             reserved_lower.add(lap_col_actual.lower())
+            reserved_lower.add('lap')
         if dist_col:
-            reserved_lower.add(dist_col.lower())
+            reserved_lower.update({dist_col.lower(), 'lap distance', 'lap distance (m)', 'lapdistance'})
 
         selected_pairs = []
         seen_out: set[str] = set()
@@ -405,6 +578,8 @@ def get_telemetry_data_impl(
                     selected_pairs.append((col_h, col_h))
         else:
             for ch in channels:
+                if ch.lower() in reserved_lower:
+                    continue
                 matched = next((h for h in avail_cols if h == ch or h.lower() == ch.lower()), None)
                 if matched is None:
                     raise ValueError(f"Channel {ch!r} not found in telemetry columns: {avail_cols}")
@@ -420,9 +595,10 @@ def get_telemetry_data_impl(
             needed_cols.append(lap_col_actual)
         if dist_col and dist_col not in needed_cols:
             needed_cols.append(dist_col)
-        for _, src_col in selected_pairs:
-            if src_col not in needed_cols:
-                needed_cols.append(src_col)
+        if load_data_columns:
+            for _, src_col in selected_pairs:
+                if src_col not in needed_cols:
+                    needed_cols.append(src_col)
 
         col_arrays, _, meta = telemetry_store.read_driver_columns(
             tel_dir, stem, requested_channels=needed_cols, track_data=track_info
@@ -462,65 +638,179 @@ def get_telemetry_data_impl(
         if end_m is not None:
             mask = mask & (dist_arr <= float(end_m))
 
-    time_precision = 5 if norm_aux_stream is not None else 4
+    row_count = int(np.sum(mask))
     out_columns: list[str] = ['Time']
-    data_out: dict[str, list[float | int | None]] = {
-        'Time': [
-            round(float(v), time_precision) if math.isfinite(v) else None
-            for v in time_arr[mask].tolist()
-        ]
-    }
+    norm_lap_int16: np.ndarray | None = None
+    slice_laps: list[int] = []
 
     if lap_arr is not None:
         out_columns.append('Lap')
-        lap_slice = lap_arr[mask].tolist()
-        data_out['Lap'] = [
-            raw_to_norm.get(int(round(v)), int(round(v))) if math.isfinite(v) else None
-            for v in lap_slice
-        ]
+        lap_slice = np.asarray(lap_arr[mask], dtype=np.float64)
+        finite_lap = np.isfinite(lap_slice)
+        norm_lap_int16 = np.full(lap_slice.shape, -1, dtype=np.int16)
+        if np.any(finite_lap):
+            raw_ints = np.rint(lap_slice[finite_lap]).astype(np.int64)
+            if raw_to_norm:
+                uniq_raw, inv = np.unique(raw_ints, return_inverse=True)
+                uniq_norm = np.array([raw_to_norm.get(int(r), int(r)) for r in uniq_raw], dtype=np.int16)
+                norm_lap_int16[finite_lap] = uniq_norm[inv]
+            else:
+                norm_lap_int16[finite_lap] = raw_ints.astype(np.int16)
+            slice_laps = sorted(int(x) for x in np.unique(norm_lap_int16[finite_lap]) if int(x) >= 0)
 
-    if dist_arr is not None:
+    if dist_col is not None and dist_arr is not None:
         out_columns.append('Lap Distance')
-        data_out['Lap Distance'] = [
-            round(float(v), 3) if math.isfinite(v) else None for v in dist_arr[mask].tolist()
-        ]
 
-    for out_label, src_col in selected_pairs:
+    for out_label, _ in selected_pairs:
         out_columns.append(out_label)
-        arr_c = col_arrays.get(src_col)
-        if arr_c is None:
-            data_out[out_label] = [None] * int(np.sum(mask))
-            continue
-        sliced = arr_c[mask]
-        if norm_aux_stream is None and src_col.lower() == 'speed':
-            sliced = sliced * 3.6
-        precision = (
-            8
-            if src_col.lower() in ('latitude', 'longitude')
-            else 4
-        )
-        data_out[out_label] = [
-            round(float(v), precision) if math.isfinite(v) else None for v in sliced.tolist()
-        ]
+
+    arrays_out: dict[str, np.ndarray] = {}
+    if load_data_columns:
+        t_slice = np.asarray(time_arr[mask], dtype=np.float64)
+        arrays_out['Time'] = np.where(np.isfinite(t_slice), t_slice, np.nan).astype(np.float64, copy=False)
+        if norm_lap_int16 is not None:
+            arrays_out['Lap'] = norm_lap_int16
+        if dist_col is not None and dist_arr is not None:
+            d_slice = np.asarray(dist_arr[mask], dtype=np.float64)
+            arrays_out['Lap Distance'] = np.where(np.isfinite(d_slice), d_slice, np.nan).astype(np.float32)
+        for out_label, src_col in selected_pairs:
+            is_f64 = out_label.lower() in FLOAT64_CHANNELS or src_col.lower() in FLOAT64_CHANNELS
+            target_dtype = np.float64 if is_f64 else np.float32
+            arr_c = col_arrays.get(src_col)
+            if arr_c is None:
+                arrays_out[out_label] = np.full(row_count, np.nan, dtype=target_dtype)
+                continue
+            sliced = np.asarray(arr_c[mask], dtype=np.float64)
+            if norm_aux_stream is None and src_col.lower() == 'speed':
+                sliced = sliced * 3.6
+            arrays_out[out_label] = np.where(np.isfinite(sliced), sliced, np.nan).astype(target_dtype, copy=False)
 
     drv_final = resolved_driver or str(meta.get('driver_name') or driver_name or '')
-    res_dict: dict[str, Any] = {
-        'session_id': s0.session_id if s0 is not None else session_id,
-        'date': s0.date if s0 is not None else date,
-        'track': s0.track_name if s0 is not None else track,
-        'driver_name': drv_final,
-        'sample_rate_hz': sample_rate_hz,
-        'row_count': int(np.sum(mask)),
-        'columns': out_columns,
-        'data': data_out,
-    }
-    if norm_aux_stream is not None:
-        res_dict['aux_stream'] = norm_aux_stream
     cam_proj = (
         telemetry_brtc.normalize_camera_projection(meta.get('camera_projection'))
         or telemetry_brtc.normalize_camera_projection(getattr(s0, 'camera_projection', None))
         or telemetry_store.extract_camera_projection(tel_dir, stem)
     )
+
+    meta_dict: dict[str, Any] = {
+        'schema': NPZ_SCHEMA,
+        'session_id': s0.session_id if s0 is not None else session_id,
+        'date': s0.date if s0 is not None else date,
+        'track': s0.track_name if s0 is not None else track,
+        'driver_name': drv_final,
+        'raw_aux_stream': norm_aux_stream,
+        'sample_rate_hz': sample_rate_hz,
+        'row_count': row_count,
+        'laps': slice_laps,
+        'columns': out_columns,
+    }
     if cam_proj is not None:
-        res_dict['camera_projection'] = cam_proj
-    return res_dict
+        meta_dict['camera_projection'] = cam_proj
+
+    return meta_dict, arrays_out
+
+
+def get_telemetry_data_impl(
+    session_id: str,
+    track: str,
+    date: str,
+    channels: list[str] | None = None,
+    driver_name: str | None = None,
+    laps: list[int] | None = None,
+    start_m: float | None = None,
+    end_m: float | None = None,
+    raw_aux_stream: str | None = None,
+) -> dict[str, Any]:
+    """Validate slice and return compact brbr.telemetry_npz.v1 metadata receipt with signed npz_url."""
+    meta_dict, _ = _prepare_telemetry_slice(
+        session_id=session_id,
+        track=track,
+        date=date,
+        channels=channels,
+        driver_name=driver_name,
+        laps=laps,
+        start_m=start_m,
+        end_m=end_m,
+        raw_aux_stream=raw_aux_stream,
+        load_data_columns=False,
+        enforce_request_acl=True,
+    )
+
+    out_columns: list[str] = meta_dict['columns']
+    payload_core: dict[str, Any] = {
+        'v': 1,
+        'sid': meta_dict['session_id'],
+        'trk': meta_dict['track'],
+        'dt': meta_dict['date'],
+        'drv': meta_dict['driver_name'] or driver_name,
+        'ch': out_columns if channels is not None else None,
+        'laps': [int(lp) for lp in laps] if laps is not None else None,
+        's_m': float(start_m) if start_m is not None else None,
+        'e_m': float(end_m) if end_m is not None else None,
+        'aux': meta_dict['raw_aux_stream'],
+    }
+    token, _ = create_npz_token(payload_core, ttl_s=DEFAULT_NPZ_TTL_S)
+    base_url = resolve_public_base_url()
+    npz_url = f'{base_url}/api/telemetry/npz?token={token}'
+
+    dtypes_map: dict[str, str] = {}
+    for col in out_columns:
+        if col == 'Lap':
+            dtypes_map[col] = 'int16'
+        elif col.lower() in FLOAT64_CHANNELS:
+            dtypes_map[col] = 'float64'
+    dtypes_map['default'] = 'float32'
+    dtypes_map['__meta__'] = 'str'
+
+    receipt: dict[str, Any] = {
+        'schema': NPZ_SCHEMA,
+        'format': 'npz',
+        'npz_url': npz_url,
+        'expires_in_s': DEFAULT_NPZ_TTL_S,
+        'session_id': meta_dict['session_id'],
+        'date': meta_dict['date'],
+        'track': meta_dict['track'],
+        'driver_name': meta_dict['driver_name'],
+        'raw_aux_stream': meta_dict['raw_aux_stream'],
+        'sample_rate_hz': meta_dict['sample_rate_hz'],
+        'row_count': meta_dict['row_count'],
+        'laps': meta_dict['laps'],
+        'columns': out_columns,
+        'dtypes': dtypes_map,
+    }
+    if 'camera_projection' in meta_dict:
+        receipt['camera_projection'] = meta_dict['camera_projection']
+    receipt['python_load_example'] = PYTHON_LOAD_EXAMPLE
+    return receipt
+
+
+def render_telemetry_npz_from_token(
+    token: str,
+    now: float | None = None,
+) -> tuple[bytes, dict[str, Any], str]:
+    """Verify signed token, recompute requested slice statelessly, and pack .npz bytes."""
+    payload, etag = verify_npz_token(token, now=now)
+    raw_ch = payload.get('ch')
+    ch_list = [str(c) for c in raw_ch] if isinstance(raw_ch, list) else None
+    raw_laps = payload.get('laps')
+    laps_list = [int(lp) for lp in raw_laps] if isinstance(raw_laps, list) else None
+    s_m = float(payload['s_m']) if payload.get('s_m') is not None else None
+    e_m = float(payload['e_m']) if payload.get('e_m') is not None else None
+    drv = str(payload['drv']) if payload.get('drv') else None
+    aux = str(payload['aux']) if payload.get('aux') else None
+
+    meta_dict, arrays_out = _prepare_telemetry_slice(
+        session_id=str(payload['sid']),
+        track=str(payload['trk']),
+        date=str(payload['dt']),
+        channels=ch_list,
+        driver_name=drv,
+        laps=laps_list,
+        start_m=s_m,
+        end_m=e_m,
+        raw_aux_stream=aux,
+        load_data_columns=True,
+        enforce_request_acl=False,
+    )
+    npz_bytes = pack_telemetry_npz(meta_dict, arrays_out)
+    return npz_bytes, meta_dict, etag

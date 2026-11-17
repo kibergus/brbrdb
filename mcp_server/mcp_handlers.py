@@ -28,7 +28,7 @@ import time
 import uuid
 from typing import Any, Generator
 from flask import Blueprint, request, make_response, Response, stream_with_context
-from mcp_server import server
+from mcp_server import server, session_tools
 
 
 mcp_blueprint = Blueprint('mcp', __name__)
@@ -305,3 +305,48 @@ def mcp_endpoint() -> Response:
         accept_header=post_accept,
         status_code=200
     )
+
+
+@mcp_blueprint.route('/api/telemetry/npz', methods=['GET'])
+def telemetry_npz_endpoint() -> Response:
+    """Stateless HMAC-signed telemetry .npz download endpoint."""
+    token = request.args.get('token', '').strip()
+    if not token:
+        return make_response(
+            json.dumps({'error': 'Forbidden: Missing or invalid token.'}),
+            403,
+            {'Content-Type': 'application/json'},
+        )
+
+    try:
+        npz_bytes, meta_dict, etag = session_tools.render_telemetry_npz_from_token(token)
+    except PermissionError as exc:
+        return make_response(
+            json.dumps({'error': f'Forbidden: {exc}'}),
+            403,
+            {'Content-Type': 'application/json'},
+        )
+    except FileNotFoundError as exc:
+        return make_response(
+            json.dumps({'error': str(exc)}),
+            404,
+            {'Content-Type': 'application/json'},
+        )
+    except ValueError as exc:
+        return make_response(
+            json.dumps({'error': str(exc)}),
+            400,
+            {'Content-Type': 'application/json'},
+        )
+
+    safe_date = re.sub(r'[^A-Za-z0-9._-]+', '_', str(meta_dict.get('date') or '')).strip('_') or 'session'
+    safe_sid = re.sub(r'[^A-Za-z0-9._-]+', '_', str(meta_dict.get('session_id') or '')).strip('_') or 'telemetry'
+    filename = f'{safe_date}_{safe_sid}.npz'
+
+    resp = make_response(npz_bytes, 200)
+    resp.headers['Content-Type'] = 'application/x-npz'
+    resp.headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+    resp.headers['Content-Length'] = str(len(npz_bytes))
+    resp.headers['ETag'] = f'"{etag}"'
+    resp.headers['Cache-Control'] = f'private, max-age={session_tools.DEFAULT_NPZ_TTL_S}'
+    return resp

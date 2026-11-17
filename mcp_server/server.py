@@ -191,16 +191,22 @@ def get_telemetry_data(
     raw_aux_stream: str | None = None,
 ) -> dict[str, Any]:
     """
-    Downloads numeric telemetry samples on the session's 100 Hz primary timeline (with high-rate
-    auxiliary streams such as 500 Hz Spiker:bit EEG/ECG/EMG downsampled via per-bin sample averaging),
-    or at native auxiliary sample rate (~500 Hz) when raw_aux_stream is specified.
+    Prepares numeric telemetry samples on the session's 100 Hz primary timeline (or native ~500 Hz
+    auxiliary sample rate when raw_aux_stream is specified) as a compressed NumPy .npz archive
+    (schema: brbr.telemetry_npz.v1) and returns metadata plus a short-lived signed download URL
+    (npz_url). Inline sample arrays are never returned in JSON.
+
+    Download npz_url in Python (include a custom User-Agent header such as 'brbrtelemetry/1.0'
+    for Cloudflare compatibility) or via curl -fsSL, and load with np.load(path, allow_pickle=False):
+    - 'Time' (and any GPS Latitude/Longitude) is float64; 'Lap' is int16 (-1 when missing);
+      all other channels are float32 (Speed in km/h; missing samples as NaN).
+    - '__meta__' is a 0-D JSON string scalar containing session metadata and camera_projection.
 
     Parameters:
     - session_id: Session identifier (from list_sessions)
     - track: Track name (e.g. "Lydd", "Spa-Francorchamps")
     - date: ISO date string (YYYY-MM-DD)
-    - channels: Optional list of channel names (e.g. ["Speed", "EEG"]). Omit to return all active channels.
-      Note: Speed is returned in km/h; missing/inactive samples are returned as null.
+    - channels: Optional list of channel names (e.g. ["Speed", "EEG"]). Omit to include all active channels.
     - driver_name: Optional full driver name (case-insensitive) when a session has multiple drivers.
     - laps: Optional list of lap numbers to filter rows (e.g. [2, 3]). Omit for all rows in the session.
     - start_m: Optional minimum Lap Distance (metres) filter.
@@ -208,9 +214,6 @@ def get_telemetry_data(
     - raw_aux_stream: Optional auxiliary stream name (e.g. "spikerbit", "tobii_gaze", "tobii_face")
       to read native high-frequency samples directly from <stem>.aux.<stream>.brtc with Lap and
       Lap Distance interpolated from the primary timeline.
-
-    Returns dictionary containing session metadata (including camera_projection when available),
-    sample_rate_hz, columns, and column-oriented data arrays.
     """
     return session_tools.get_telemetry_data_impl(
         session_id=session_id,

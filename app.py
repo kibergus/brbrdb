@@ -77,7 +77,8 @@ def _require_login() -> werkzeug_wrappers.Response | tuple[str, int] | None:
         return None
 
     if request.endpoint in (
-        'auth', 'static', 'about', 'favicon', 'settings', 'save_settings', 'auth_builder'
+        'auth', 'static', 'about', 'favicon', 'settings', 'save_settings', 'auth_builder',
+        'mcp.telemetry_npz_endpoint',
     ) or (
         request.endpoint and request.endpoint.startswith('gallery.')
     ):
