@@ -24,6 +24,7 @@ import { state } from './state.js';
 import { debouncedUpdateURL } from './url_sync.js';
 import { fetchTelemetryChannel } from './telemetry.js';
 import { getGroupColor } from './palette.js';
+import { parseCssColorToRgb } from './plot_heatmap.js';
 
 const COLORMAP_STOPS = {
     turbo: [
@@ -140,6 +141,12 @@ export function sampleColormapHex(colormapName, t) {
     const [r, g, b] = sampleColormapRgb(colormapName, t);
     const toHex = (n) => n.toString(16).padStart(2, '0');
     return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+export function darkenCssColor(colorStr, factor = 0.28) {
+    const [r, g, b] = parseCssColorToRgb(colorStr);
+    const f = Math.max(0, Math.min(1, Number.isFinite(factor) ? factor : 0.28));
+    return `rgb(${Math.round(r * f)}, ${Math.round(g * f)}, ${Math.round(b * f)})`;
 }
 
 function getCssGradientForColormap(colormapName) {
@@ -704,7 +711,6 @@ const BUILTIN_GAZE_SIGHTLINE_SPEC = {
     label: 'Driver Gaze',
     render: 'cursor',
     angle_channels: ['Gaze Heading'],
-    signed_angle_channels: ['Gaze Yaw Offset'],
     primitives: [
         {
             type: 'kart_marker',
@@ -714,16 +720,8 @@ const BUILTIN_GAZE_SIGHTLINE_SPEC = {
             type: 'ray',
             heading_channel: 'Gaze Heading',
             length_m: 60,
-            cone_deg: 6,
             width: 2,
-            opacity: 0.9
-        },
-        {
-            type: 'target',
-            heading_channel: 'Gaze Heading',
-            length_m: 60,
-            radius_px: 4.5,
-            badge_template: '{Gaze Yaw Offset:+.0f}°'
+            opacity: 0.95
         }
     ]
 };
@@ -851,18 +849,20 @@ function getSpecPrimitives(spec) {
             length_m: spec.length_m,
             cone_deg: spec.cone_deg
         });
-        fallback.push({
-            type: 'target',
-            lat_channel: spec.target_lat_channel,
-            lon_channel: spec.target_lon_channel,
-            heading_channel: spec.heading_channel,
-            length_channel: spec.length_channel,
-            length_m: spec.length_m,
-            value_channel: spec.value_channel,
-            colormap: spec.colormap,
-            domain: spec.domain,
-            badge_template: spec.badge_template
-        });
+        if (spec.target_lat_channel || spec.target_lon_channel || spec.badge_template || spec.value_channel) {
+            fallback.push({
+                type: 'target',
+                lat_channel: spec.target_lat_channel,
+                lon_channel: spec.target_lon_channel,
+                heading_channel: spec.heading_channel,
+                length_channel: spec.length_channel,
+                length_m: spec.length_m,
+                value_channel: spec.value_channel,
+                colormap: spec.colormap,
+                domain: spec.domain,
+                badge_template: spec.badge_template
+            });
+        }
     }
     return fallback;
 }
@@ -971,12 +971,12 @@ function getCursorVisibleLaps() {
 
         const color = getGroupColor(g);
         const lapIds = Array.from(sel);
-        lapIds.forEach((lapId, idx) => {
+        lapIds.forEach((lapId) => {
             if (seen.has(lapId)) return;
             const lap = state.lapDataLookup[lapId];
             if (!lap || !Array.isArray(lap.points) || lap.points.length === 0) return;
             seen.add(lapId);
-            const alpha = idx === 0 ? 0.95 : Math.max(0.4, 0.8 - idx * 0.12);
+            const alpha = 1.0;
             out.push({ lapId, lap, group: g, color, alpha });
         });
     }
@@ -1240,9 +1240,6 @@ function getCursorOverlayClass() {
                         ctx.arc(kartPx.x, kartPx.y, r, 0, Math.PI * 2);
                         ctx.fillStyle = strokeStyle;
                         ctx.fill();
-                        ctx.lineWidth = 2;
-                        ctx.strokeStyle = '#0f172a';
-                        ctx.stroke();
                         ctx.restore();
                     } else if (prim.type === 'ray') {
                         const endCoord = resolvePrimEndpoint(curSample, prim, fieldMap);
@@ -1274,13 +1271,31 @@ function getCursorOverlayClass() {
                             }
                         }
 
+                        const baseWidth = Number(prim.width) || 2;
+                        if (prim.casing !== false) {
+                            ctx.save();
+                            ctx.globalAlpha = rayOpacity;
+                            ctx.strokeStyle = darkenCssColor(strokeStyle, 0.28);
+                            ctx.lineWidth = baseWidth;
+                            if (typeof ctx.setLineDash === 'function') {
+                                ctx.setLineDash([4, 6]);
+                            }
+                            ctx.lineDashOffset = 4;
+                            ctx.beginPath();
+                            ctx.moveTo(kartPx.x, kartPx.y);
+                            ctx.lineTo(endPx.x, endPx.y);
+                            ctx.stroke();
+                            ctx.restore();
+                        }
+
                         ctx.save();
                         ctx.globalAlpha = rayOpacity;
                         ctx.strokeStyle = strokeStyle;
-                        ctx.lineWidth = Number(prim.width) || 2;
+                        ctx.lineWidth = baseWidth;
                         if (typeof ctx.setLineDash === 'function') {
                             ctx.setLineDash([6, 4]);
                         }
+                        ctx.lineDashOffset = 0;
                         ctx.beginPath();
                         ctx.moveTo(kartPx.x, kartPx.y);
                         ctx.lineTo(endPx.x, endPx.y);

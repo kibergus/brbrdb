@@ -20,6 +20,7 @@ import { state } from './state.js';
 import {
     buildColormapLut,
     sampleColormapHex,
+    darkenCssColor,
     interpolateCursorSample,
     cursorChannelFieldKey,
     registerBuiltinSessionOverlays,
@@ -98,25 +99,63 @@ function createMockElement(tagName, registry) {
     if (String(tagName).toLowerCase() === 'canvas') {
         el._putImageDataCalls = [];
         el._drawOps = [];
-        el.getContext = vi.fn(() => ({
+        el._strokeAlphas = [];
+        el._strokes = [];
+        const stateStack = [];
+        const ctx = {
+            globalAlpha: 1,
+            strokeStyle: '#000000',
+            lineWidth: 1,
+            lineDashOffset: 0,
+            _lineDash: [],
             clearRect: vi.fn((...args) => { el._drawOps.push(['clearRect', ...args]); }),
             createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
             putImageData: (imgData, x, y) => { el._putImageDataCalls.push({ imgData, x, y }); },
-            save: vi.fn(() => { el._drawOps.push(['save']); }),
-            restore: vi.fn(() => { el._drawOps.push(['restore']); }),
+            save: vi.fn(() => {
+                stateStack.push({
+                    globalAlpha: ctx.globalAlpha,
+                    strokeStyle: ctx.strokeStyle,
+                    lineWidth: ctx.lineWidth,
+                    lineDashOffset: ctx.lineDashOffset,
+                    dash: [...ctx._lineDash]
+                });
+                el._drawOps.push(['save']);
+            }),
+            restore: vi.fn(() => {
+                if (stateStack.length > 0) {
+                    const prev = stateStack.pop();
+                    ctx.globalAlpha = prev.globalAlpha;
+                    ctx.strokeStyle = prev.strokeStyle;
+                    ctx.lineWidth = prev.lineWidth;
+                    ctx.lineDashOffset = prev.lineDashOffset;
+                    ctx._lineDash = prev.dash;
+                }
+                el._drawOps.push(['restore']);
+            }),
             beginPath: vi.fn(() => { el._drawOps.push(['beginPath']); }),
             closePath: vi.fn(() => { el._drawOps.push(['closePath']); }),
             moveTo: vi.fn((x, y) => { el._drawOps.push(['moveTo', x, y]); }),
             lineTo: vi.fn((x, y) => { el._drawOps.push(['lineTo', x, y]); }),
             arc: vi.fn((x, y, r) => { el._drawOps.push(['arc', x, y, r]); }),
-            stroke: vi.fn(() => { el._drawOps.push(['stroke']); }),
+            stroke: vi.fn(() => {
+                el._drawOps.push(['stroke']);
+                el._strokeAlphas.push(ctx.globalAlpha);
+                el._strokes.push({
+                    alpha: ctx.globalAlpha,
+                    strokeStyle: ctx.strokeStyle,
+                    lineWidth: ctx.lineWidth,
+                    lineDashOffset: ctx.lineDashOffset,
+                    dash: [...ctx._lineDash]
+                });
+            }),
             fill: vi.fn(() => { el._drawOps.push(['fill']); }),
             fillRect: vi.fn((...args) => { el._drawOps.push(['fillRect', ...args]); }),
             strokeRect: vi.fn((...args) => { el._drawOps.push(['strokeRect', ...args]); }),
             fillText: vi.fn((txt) => { el._drawOps.push(['fillText', txt]); }),
-            setLineDash: vi.fn(),
+            setLineDash: vi.fn((d) => { ctx._lineDash = Array.isArray(d) ? [...d] : []; }),
             measureText: vi.fn((txt) => ({ width: String(txt || '').length * 7 }))
-        }));
+        };
+        el.getContext = vi.fn(() => ctx);
     }
     return el;
 }
@@ -487,16 +526,24 @@ describe('agent_overlays.js', () => {
             { dist: 25, lat: 51.3002, lng: 0.5001 },
             { dist: 50, lat: 51.3004, lng: 0.5002 }
         ];
+        const lap2Points = [
+            { dist: 0, lat: 51.3000, lng: 0.5000 },
+            { dist: 25, lat: 51.3002, lng: 0.5001 },
+            { dist: 50, lat: 51.3004, lng: 0.5002 }
+        ];
         state.allSessionsData = [{
             session_id: 's1',
             csv_file: 's1.csv',
             columns: ['Time', 'Gaze Heading', 'Gaze Yaw Offset', 'Gaze Pitch'],
-            laps: [{ lap_num: 1, start_idx: 0 }]
+            laps: [{ lap_num: 1, start_idx: 0 }, { lap_num: 2, start_idx: 0 }]
         }];
-        state.lapDataLookup = { 's1-1': { lapId: 's1-1', lap_num: 1, points: lapPoints } };
+        state.lapDataLookup = {
+            's1-1': { lapId: 's1-1', lap_num: 1, points: lapPoints },
+            's1-2': { lapId: 's1-2', lap_num: 2, points: lap2Points }
+        };
         state.getActiveGroups = () => ['A'];
         state.isGroupVisible = () => true;
-        state.getGroupSelections = () => ({ A: new Set(['s1-1']) });
+        state.getGroupSelections = () => ({ A: new Set(['s1-1', 's1-2']) });
         state.currentTargetDist = 25;
         state._builtinGazeAutoInitialized = false;
 
@@ -549,13 +596,38 @@ describe('agent_overlays.js', () => {
         expect(lapPoints[1][cursorChannelFieldKey('Gaze Heading')]).toBeCloseTo(12.0, 2);
         const canvas = entry.cursorOverlay.canvas;
         expect(canvas).not.toBeNull();
-        expect(canvas._drawOps.some((op) => op[0] === 'fillText' && String(op[1]).includes('+5°'))).toBe(true);
 
-        // Redraw at dist=50 and confirm only cone (2) + ray (1) lineTo ops exist (zero trail strokes)
+        expect(darkenCssColor('#fb923c')).toBe('rgb(70, 41, 17)');
+
+        // Rimless kart_marker (1 arc/fill per lap) + equal-width dark gap dashes & bright dashes (2 lineTo per lap)
+        expect(canvas._drawOps.filter((op) => op[0] === 'fillText')).toHaveLength(0);
+        expect(canvas._drawOps.filter((op) => op[0] === 'arc')).toHaveLength(2);
+        expect(canvas._drawOps.filter((op) => op[0] === 'fill')).toHaveLength(2);
+        expect(canvas._drawOps.filter((op) => op[0] === 'lineTo')).toHaveLength(4);
+        expect(canvas._strokeAlphas).toEqual([0.95, 0.95, 0.95, 0.95]);
+        expect(canvas._strokes[0]).toMatchObject({
+            strokeStyle: 'rgb(70, 41, 17)', lineWidth: 2, dash: [4, 6], lineDashOffset: 4
+        });
+        expect(canvas._strokes[1]).toMatchObject({
+            strokeStyle: '#fb923c', lineWidth: 2, dash: [6, 4], lineDashOffset: 0
+        });
+        expect(canvas._strokes[2]).toMatchObject({
+            strokeStyle: 'rgb(70, 41, 17)', lineWidth: 2, dash: [4, 6], lineDashOffset: 4
+        });
+        expect(canvas._strokes[3]).toMatchObject({
+            strokeStyle: '#fb923c', lineWidth: 2, dash: [6, 4], lineDashOffset: 0
+        });
+
+        // Redraw at dist=50 across multiple laps and confirm identical alpha + minimal ray/marker geometry
         canvas._drawOps.length = 0;
+        canvas._strokeAlphas.length = 0;
+        canvas._strokes.length = 0;
         updateCursorOverlays(50);
-        expect(canvas._drawOps.some((op) => op[0] === 'fillText' && String(op[1]).includes('+8°'))).toBe(true);
-        expect(canvas._drawOps.filter((op) => op[0] === 'lineTo')).toHaveLength(3);
+        expect(canvas._drawOps.filter((op) => op[0] === 'fillText')).toHaveLength(0);
+        expect(canvas._drawOps.filter((op) => op[0] === 'arc')).toHaveLength(2);
+        expect(canvas._drawOps.filter((op) => op[0] === 'fill')).toHaveLength(2);
+        expect(canvas._drawOps.filter((op) => op[0] === 'lineTo')).toHaveLength(4);
+        expect(canvas._strokeAlphas).toEqual([0.95, 0.95, 0.95, 0.95]);
 
         // Verify custom trail max_jump_m breaks subpath on >25m discontinuous jumps
         lapPoints[0][cursorChannelFieldKey('Gaze Heading')] = 0.0;
