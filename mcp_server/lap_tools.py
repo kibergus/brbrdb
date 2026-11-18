@@ -155,7 +155,8 @@ def _load_all_telemetry_laps(
                     })
 
                 all_laps_data.append({
-                    'session_id': csv_file,
+                    'session_id': s.session_id,
+                    'lap_id_stem': stem,
                     'date': s.date,
                     'driver_name': driver_label,
                     'lap': l_num,
@@ -167,6 +168,20 @@ def _load_all_telemetry_laps(
                 })
 
     return all_laps_data
+
+
+def _canonical_session_id(lap_item: dict[str, Any]) -> str:
+    """Return canonical session_id without any .csv suffix."""
+    sid = str(lap_item.get('session_id', ''))
+    return sid[:-4] if sid.endswith('.csv') else sid
+
+
+def _driver_session_stem(lap_item: dict[str, Any]) -> str:
+    """Return driver telemetry stem without .csv suffix."""
+    stem = lap_item.get('lap_id_stem')
+    if stem:
+        return str(stem)
+    return _canonical_session_id(lap_item)
 
 
 def _interp_finite(x: float, dists: np.ndarray, values: np.ndarray) -> float | None:
@@ -230,11 +245,12 @@ def get_stats_impl(
         speeds = np.array([p['speed'] if p['speed'] is not None else np.nan for p in pts])
         steerings = np.array([p['steering'] if p['steering'] is not None else np.nan for p in pts])
 
+        canonical_sid = _canonical_session_id(lap_item)
         if turn_index is None:
             entry_sp = float(speeds[0]) if len(speeds) > 0 and not np.isnan(speeds[0]) else 0.0
             exit_sp = float(speeds[-1]) if len(speeds) > 0 and not np.isnan(speeds[-1]) else 0.0
             results.append({
-                "session_id": lap_item['session_id'],
+                "session_id": canonical_sid,
                 "date": lap_item['date'],
                 "driver_name": lap_item['driver_name'],
                 "lap": lap_item['lap'],
@@ -288,7 +304,7 @@ def get_stats_impl(
                 })
 
             results.append({
-                "session_id": lap_item['session_id'],
+                "session_id": canonical_sid,
                 "date": lap_item['date'],
                 "driver_name": lap_item['driver_name'],
                 "lap": lap_item['lap'],
@@ -445,7 +461,7 @@ def _compute_single_driver_pace_summary(
 
         min_t_time = float('inf')
         best_l_num = best_lap_obj['lap']
-        best_sess = best_lap_obj['session_id']
+        best_sess = _driver_session_stem(best_lap_obj)
 
         for lap_item in sorted_laps:
             if idx_t < len(lap_item['turn_times']):
@@ -453,7 +469,7 @@ def _compute_single_driver_pace_summary(
                 if tt > 0.0 and tt < min_t_time:
                     min_t_time = tt
                     best_l_num = lap_item['lap']
-                    best_sess = lap_item['session_id']
+                    best_sess = _driver_session_stem(lap_item)
 
         if min_t_time == float('inf'):
             min_t_time = actual_t_time
@@ -489,8 +505,9 @@ def _compute_single_driver_pace_summary(
 
     return {
         "driver_name": resolved_driver,
+        "session_id": _canonical_session_id(best_lap_obj),
         "actual_best_lap": best_lap_obj['lap'],
-        "actual_best_session": best_lap_obj['session_id'],
+        "actual_best_session": _driver_session_stem(best_lap_obj),
         "actual_best_s": actual_best,
         "theoretical_best_s": round(theoretical_best, 3),
         "total_delta_s": total_delta,
@@ -576,12 +593,12 @@ def _compute_cross_driver_comparison(
         "driver_best_lap": {
             "lap_number": driver_best_obj['lap'],
             "lap_time_s": driver_best_obj['time_s'],
-            "session_id": driver_best_obj['session_id']
+            "session_id": _canonical_session_id(driver_best_obj),
         },
         "reference_best_lap": {
             "lap_number": ref_best_obj['lap'],
             "lap_time_s": ref_best_obj['time_s'],
-            "session_id": ref_best_obj['session_id']
+            "session_id": _canonical_session_id(ref_best_obj),
         },
         "total_best_lap_gap_s": round(driver_best_obj['time_s'] - ref_best_obj['time_s'], 3),
         "turn_comparison": turn_comparison

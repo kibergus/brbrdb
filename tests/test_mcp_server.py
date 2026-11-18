@@ -79,6 +79,7 @@ def test_get_track_info_success() -> None:
     assert len(info["sector_end"]) > 0
     assert isinstance(info["turns"], list)
     assert len(info["turns"]) > 0
+    assert "turn_end" not in info
     assert "center_line" not in info
     assert "geojson" not in info
 
@@ -1290,5 +1291,60 @@ def test_get_pace_summary_day_wide_matches_single_session_lap_numbers(
     assert single["actual_best_s"] == pytest.approx(9.51, abs=0.001)
     assert day_wide["actual_best_lap"] == single["actual_best_lap"]
     assert day_wide["actual_best_s"] == pytest.approx(single["actual_best_s"], abs=0.001)
-    assert day_wide["actual_best_session"] == "18_06_practice_driver_a.csv"
+    assert day_wide["actual_best_session"] == "18_06_practice_driver_a"
+    assert day_wide["session_id"] == "18_06_practice"
     assert [t["best_lap"] for t in day_wide["turns"]] == [4, 4]
+    assert [t["best_session"] for t in day_wide["turns"]] == ["18_06_practice_driver_a", "18_06_practice_driver_a"]
+
+
+def test_get_stats_canonical_session_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug #7: get_stats returns canonical session_id without .csv or driver suffix."""
+    tel_dir = tmp_path / "telemetry"
+    tel_dir.mkdir()
+    csv_file = tel_dir / "18_06_practice_alexey_guseynov.csv"
+    csv_file.write_text(
+        "Driver name,Alexey Guseynov\n"
+        "\n"
+        "Time,Latitude,Longitude,Record,Lap,Lap Distance (m),Speed,Steering Angle\n"
+        "2026-11-16T18:00:00.000Z,52.275,-1.095,1,1,0.0,15.0,0.0\n"
+        "2026-11-16T18:00:02.000Z,52.275,-1.095,2,1,50.0,15.0,0.0\n"
+        "2026-11-16T18:00:02.000Z,52.275,-1.095,3,2,0.0,15.0,0.0\n"
+        "2026-11-16T18:00:03.000Z,52.275,-1.095,4,2,15.0,15.0,5.0\n"
+        "2026-11-16T18:00:04.000Z,52.275,-1.095,5,2,30.0,10.0,-15.0\n"
+        "2026-11-16T18:00:05.000Z,52.275,-1.095,6,2,50.0,18.0,2.0\n",
+        encoding="utf-8",
+    )
+
+    class _MockSession:
+        def __init__(self) -> None:
+            self.session_id = "18_06_practice"
+            self.meeting_dir = str(tmp_path)
+            self.meeting_folder = "2026-11-16_willow"
+            self.date = "2026-11-16"
+            self.league = "kartsim"
+            self.class_name = ["ka100"]
+
+    mock_track = {
+        "lap_length": 50.0,
+        "sector_end": [50.0],
+        "turns": [
+            {"name": "Hairpin 1", "start": 10.0, "end": 25.0, "apex": [18.0]},
+            {"name": "Hairpin 2", "start": 30.0, "end": 45.0, "apex": [38.0]},
+        ],
+    }
+
+    monkeypatch.setattr("race_db.RaceDB.find_sessions", lambda self, **kwargs: [_MockSession()])
+    monkeypatch.setattr("race_db.RaceDB.get_track", lambda self, track: mock_track)
+    monkeypatch.setattr("race_db.RaceDB.get_session_drivers", lambda self, sid, mf=None: ["Alexey Guseynov"])
+    monkeypatch.setattr("race_db.RaceDB.load", lambda self, **kwargs: pd.DataFrame())
+    monkeypatch.setattr(lap_tools, "is_lap_valid", lambda dists, turns, length: True)
+
+    whole = json.loads(server.get_stats(track="Willow Springs Reverse", date="2026-11-16", session_id="18_06_practice"))
+    assert len(whole) >= 1
+    assert whole[0]["session_id"] == "18_06_practice"
+
+    per_turn = json.loads(
+        server.get_stats(track="Willow Springs Reverse", date="2026-11-16", session_id="18_06_practice", turn_index=1)
+    )
+    assert len(per_turn) >= 1
+    assert per_turn[0]["session_id"] == "18_06_practice"
