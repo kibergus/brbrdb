@@ -1037,6 +1037,10 @@ def test_telemetry_report_content_view() -> None:
         assert "katex.min.js" in html
         assert "renderMathInElement" in html
         assert "window.parent.postMessage" in html
+        assert "data-turn-number" in html
+        assert "turnNumber" in html
+        assert "data-open-plot" in html
+        assert "data-tcol" in html
 
     # Full HTML report gets KaTeX injected into <head>
     mock_full_body = "<!DOCTYPE html><html><head><title>Full</title></head><body><div>Content</div></body></html>"
@@ -1047,6 +1051,10 @@ def test_telemetry_report_content_view() -> None:
         assert "katex.min.css" in html
         assert "renderMathInElement" in html
         assert "window.parent.postMessage" in html
+        assert "data-turn-number" in html
+        assert "turnNumber" in html
+        assert "data-open-plot" in html
+        assert "data-tcol" in html
 
 
 def test_telemetry_view_session_selector_time(tmp_path: Path) -> None:

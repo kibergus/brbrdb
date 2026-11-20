@@ -970,7 +970,40 @@ export function loadTrackPoints(overrideSessionId) {
                 state.trackBounds = bounds;
             }
 
-            if (!bounds.isEmpty() && state.map && !state.hasCustomMapSet && state.activeTab === 'map' && state.sortMode !== 'turn') {
+            let initialCustomXlim = null;
+            const rawXlimParam = params.get('xlim');
+            if (rawXlimParam) {
+                const parts = rawXlimParam.split(',');
+                if (parts.length === 2) {
+                    const min = parseFloat(parts[0]);
+                    const max = parseFloat(parts[1]);
+                    if (!isNaN(min) && !isNaN(max) && !(min === 0 && max === 100)) {
+                        initialCustomXlim = [min, max];
+                    }
+                }
+            } else if (reportState.xlim && Array.isArray(reportState.xlim) && reportState.xlim.length === 2) {
+                const min = parseFloat(reportState.xlim[0]);
+                const max = parseFloat(reportState.xlim[1]);
+                if (!isNaN(min) && !isNaN(max)) {
+                    initialCustomXlim = [min, max];
+                }
+            }
+            const initialSort = params.get('sort') || reportState.sort;
+            const knownLapLength = (state.trackData && state.trackData.lap_length) ? state.trackData.lap_length : Infinity;
+            const hasSubLapInitialXlim = Boolean(
+                initialCustomXlim &&
+                (initialCustomXlim[0] > 0.5 || (knownLapLength < Infinity && initialCustomXlim[1] < knownLapLength - 0.5))
+            );
+
+            if (
+                !bounds.isEmpty() &&
+                state.map &&
+                !state.hasCustomMapSet &&
+                state.activeTab === 'map' &&
+                state.sortMode !== 'turn' &&
+                initialSort !== 'turn' &&
+                !hasSubLapInitialXlim
+            ) {
                 state.map.fitBounds(bounds);
                 if (window.google && window.google.maps && google.maps.event) {
                     google.maps.event.addListenerOnce(state.map, 'idle', () => {
@@ -998,16 +1031,8 @@ export function loadTrackPoints(overrideSessionId) {
                 const params = new URLSearchParams(window.location.search);
                 const urlSort = params.get('sort') || reportState.sort;
                 const urlTurn = params.has('turn') ? params.get('turn') : (reportState.turn !== undefined ? String(reportState.turn) : null);
-                if (urlSort) {
-                    if (urlSort === 'turn' && urlTurn !== null && !isNaN(parseInt(urlTurn))) {
-                        state.currentTurnIdx = parseInt(urlTurn);
-                    }
-                    ui.setSort(urlSort, state.currentTurnIdx);
-                } else {
-                    ui.renderLapList();
-                }
 
-                // Re-apply custom xlim if present, so it overrides any sort-based default range resets
+                let customXlim = null;
                 const xlimParam = params.get('xlim');
                 if (xlimParam) {
                     const parts = xlimParam.split(',');
@@ -1015,11 +1040,57 @@ export function loadTrackPoints(overrideSessionId) {
                         const min = parseFloat(parts[0]);
                         const max = parseFloat(parts[1]);
                         if (!isNaN(min) && !isNaN(max) && !(min === 0 && max === 100)) {
-                            state.globalTelemetryXRange = [min, max];
+                            customXlim = [min, max];
                         }
                     }
                 } else if (reportState.xlim && Array.isArray(reportState.xlim) && reportState.xlim.length === 2) {
-                    state.globalTelemetryXRange = [parseFloat(reportState.xlim[0]), parseFloat(reportState.xlim[1])];
+                    const min = parseFloat(reportState.xlim[0]);
+                    const max = parseFloat(reportState.xlim[1]);
+                    if (!isNaN(min) && !isNaN(max)) {
+                        customXlim = [min, max];
+                    }
+                }
+                const lapLen = (state.trackData && state.trackData.lap_length) ? state.trackData.lap_length : Infinity;
+                const hasSubLapCustomXlim = Boolean(
+                    customXlim && (customXlim[0] > 0.5 || (lapLen < Infinity && customXlim[1] < lapLen - 0.5))
+                );
+
+                const distParam = params.has('dist')
+                    ? params.get('dist')
+                    : (reportState.dist !== undefined ? String(reportState.dist) : null);
+                const parsedInitialDist = (distParam !== null && distParam !== '') ? parseFloat(distParam) : NaN;
+                const hasExplicitDist = Number.isFinite(parsedInitialDist);
+
+                if (urlSort) {
+                    if (urlSort === 'turn' && urlTurn !== null && !isNaN(parseInt(urlTurn))) {
+                        state.currentTurnIdx = parseInt(urlTurn);
+                    }
+                    ui.setSort(urlSort, state.currentTurnIdx, {
+                        preserveXRange: Boolean(customXlim),
+                        preserveDistance: hasExplicitDist,
+                        preserveMapFocus: Boolean(state.hasCustomMapSet || hasSubLapCustomXlim)
+                    });
+                } else {
+                    ui.renderLapList();
+                }
+
+                // Re-apply custom xlim if present, so it overrides any sort-based default range resets
+                if (customXlim) {
+                    state.globalTelemetryXRange = customXlim;
+                    state._syncLastRange = [customXlim[0], customXlim[1]];
+                    if (!state.hasCustomMapSet && hasSubLapCustomXlim && state.map && typeof ui.focusMapOnRange === 'function') {
+                        ui.focusMapOnRange(customXlim[0], customXlim[1]);
+                    }
+                }
+
+                if (hasExplicitDist) {
+                    state.playbackDistance = parsedInitialDist;
+                    state.currentTargetDist = parsedInitialDist;
+                    const slider = document.getElementById('distance-slider');
+                    const display = document.getElementById('distance-display');
+                    if (slider) slider.value = parsedInitialDist;
+                    if (display) display.textContent = Math.round(parsedInitialDist) + 'm';
+                    updateDistanceMarker(parsedInitialDist);
                 }
 
                 ui.updateFastestSelectedLap();
@@ -1422,6 +1493,12 @@ export function applyTrackData(data) {
                 }
             }
 
+            const lapLen = data.lap_length || Infinity;
+            const hasSubLapCustomXlim = Boolean(
+                hasCustomXlim &&
+                state.globalTelemetryXRange &&
+                (state.globalTelemetryXRange[0] > 0.5 || state.globalTelemetryXRange[1] < lapLen - 0.5)
+            );
             if (state.sortMode === 'turn') {
                 const turn = data.turns[state.currentTurnIdx || 0];
                 if (turn && !hasCustomXlim) {
@@ -1434,8 +1511,18 @@ export function applyTrackData(data) {
                     }
                     const rangeStart = Math.max(0, turn.start - 20);
                     state.globalTelemetryXRange = [rangeStart, rangeEnd];
+                    state._syncLastRange = [rangeStart, rangeEnd];
                 }
-                if (state.map) {
+            }
+            if (!state.hasCustomMapSet && state.map) {
+                if (hasSubLapCustomXlim) {
+                    const [xMin, xMax] = state.globalTelemetryXRange;
+                    import('./lap_selection.js').then(ui => {
+                        if (typeof ui.focusMapOnRange === 'function') {
+                            ui.focusMapOnRange(xMin, xMax);
+                        }
+                    });
+                } else if (state.sortMode === 'turn') {
                     import('./lap_selection.js').then(ui => {
                         ui.focusMapOnTurn(state.currentTurnIdx || 0);
                     });

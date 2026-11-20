@@ -818,6 +818,25 @@ export function getTurnBounds(turn) {
     return getDistanceRangeBounds(startDist, endDist, 15);
 }
 
+let pendingMapFocusTimers = [];
+
+export function clearPendingMapFocusTimers() {
+    if (typeof clearTimeout === 'function') {
+        pendingMapFocusTimers.forEach(id => clearTimeout(id));
+    }
+    pendingMapFocusTimers = [];
+}
+
+function applyWithMapFocusRetries(apply) {
+    clearPendingMapFocusTimers();
+    apply();
+    if (typeof setTimeout === 'function') {
+        pendingMapFocusTimers.push(setTimeout(apply, 50));
+        pendingMapFocusTimers.push(setTimeout(apply, 150));
+        pendingMapFocusTimers.push(setTimeout(apply, 300));
+    }
+}
+
 export function focusMapOnRange(startDist, endDist, padding = 50) {
     if (!state.map || !state.trackData) return;
     let s = startDist;
@@ -851,12 +870,7 @@ export function focusMapOnRange(startDist, endDist, padding = 50) {
         }
     };
 
-    apply();
-    if (typeof setTimeout === 'function') {
-        setTimeout(apply, 50);
-        setTimeout(apply, 150);
-        setTimeout(apply, 300);
-    }
+    applyWithMapFocusRetries(apply);
 }
 
 export function centerMapOnCoords(lat, lng, zoom) {
@@ -864,6 +878,7 @@ export function centerMapOnCoords(lat, lng, zoom) {
     const numLat = parseFloat(lat);
     const numLng = parseFloat(lng);
     if (!isNaN(numLat) && !isNaN(numLng)) {
+        clearPendingMapFocusTimers();
         if (typeof state.map.panTo === 'function') {
             state.map.panTo({ lat: numLat, lng: numLng });
         } else if (typeof state.map.setCenter === 'function') {
@@ -907,6 +922,7 @@ export function setTelemetryRange(startDist, endDist) {
 
     if (range && !isNaN(range[0]) && !isNaN(range[1])) {
         state.globalTelemetryXRange = range;
+        state._syncLastRange = [range[0], range[1]];
         renderExpandablePlots();
         debouncedUpdateURL();
     }
@@ -952,18 +968,23 @@ export function focusMapOnTurn(turnIdx) {
         }
     };
 
-    apply();
-    if (typeof setTimeout === 'function') {
-        setTimeout(apply, 50);
-        setTimeout(apply, 150);
-        setTimeout(apply, 300);
-    }
+    applyWithMapFocusRetries(apply);
 }
 
-export function selectTurnAndSwitchToMap(turnIdx) {
+export function selectTurnAndSwitchToMap(turnIdx, options = {}) {
     if (turnIdx === undefined || turnIdx === null || isNaN(turnIdx)) return;
     const turns = state.trackData && state.trackData.turns ? state.trackData.turns : [];
     if (turnIdx < 0 || turnIdx >= turns.length) return;
+
+    const {
+        preserveLaps = false,
+        preservePlots = false,
+        preserveTrajectoryColor = false,
+        preserveXRange = false,
+        preserveDistance = false,
+        preserveMapFocus = false,
+        targetTab = 'map'
+    } = options || {};
 
     state.currentTurnIdxMap = turnIdx;
     const turnSelector = document.getElementById('turn-selector');
@@ -971,49 +992,59 @@ export function selectTurnAndSwitchToMap(turnIdx) {
         turnSelector.value = turnIdx;
     }
 
-    // Collect all valid laps in that turn across all sessions
-    const turnLaps = [];
-    if (state.allSessionsData) {
-        state.allSessionsData.forEach(session => {
-            if (!session.laps) return;
-            session.laps.forEach(lap => {
-                if (lap.is_valid === false) return;
-                const t = getTurnTime(lap, turnIdx);
-                if (t !== null && t !== undefined && t > 0.5 && !isNaN(t)) {
-                    turnLaps.push({
-                        lapId: `${session.session_id}-${lap.lap_num}`,
-                        time: t
-                    });
-                }
+    if (!preserveLaps) {
+        // Collect all valid laps in that turn across all sessions
+        const turnLaps = [];
+        if (state.allSessionsData) {
+            state.allSessionsData.forEach(session => {
+                if (!session.laps) return;
+                session.laps.forEach(lap => {
+                    if (lap.is_valid === false) return;
+                    const t = getTurnTime(lap, turnIdx);
+                    if (t !== null && t !== undefined && t > 0.5 && !isNaN(t)) {
+                        turnLaps.push({
+                            lapId: `${session.session_id}-${lap.lap_num}`,
+                            time: t
+                        });
+                    }
+                });
             });
-        });
-    }
+        }
 
-    turnLaps.sort((a, b) => a.time - b.time);
+        turnLaps.sort((a, b) => a.time - b.time);
 
-    const selectedIds = new Set();
-    if (turnLaps.length > 0) {
-        selectedIds.add(turnLaps[0].lapId); // Fastest lap in turn
-        const medianIdx = Math.floor(turnLaps.length / 2);
-        if (turnLaps[medianIdx]) {
-            selectedIds.add(turnLaps[medianIdx].lapId); // Median lap in turn
+        const selectedIds = new Set();
+        if (turnLaps.length > 0) {
+            selectedIds.add(turnLaps[0].lapId); // Fastest lap in turn
+            const medianIdx = Math.floor(turnLaps.length / 2);
+            if (turnLaps[medianIdx]) {
+                selectedIds.add(turnLaps[medianIdx].lapId); // Median lap in turn
+            }
+        }
+
+        if (selectedIds.size > 0) {
+            if (!state.groupSelectionsMap) state.groupSelectionsMap = {};
+            state.groupSelectionsMap.A = selectedIds;
+            state.groupVisibilityMap.A = true;
         }
     }
 
-    if (selectedIds.size > 0) {
-        if (!state.groupSelectionsMap) state.groupSelectionsMap = {};
-        state.groupSelectionsMap.A = selectedIds;
-        state.groupVisibilityMap.A = true;
+    if (!preservePlots) {
+        state.deltaPlotVisible = true;
+        updateExpandablePlotsVisibility();
     }
 
-    state.deltaPlotVisible = true;
-    updateExpandablePlotsVisibility();
-
-    setTrajectoryColorMode('delta_t');
+    if (!preserveTrajectoryColor) {
+        setTrajectoryColorMode('delta_t');
+    }
 
     state.sortModeMap = 'turn';
-    showTab('map');
-    setSort('turn', turnIdx);
+    showTab(targetTab || 'map');
+    setSort('turn', turnIdx, {
+        preserveXRange,
+        preserveDistance,
+        preserveMapFocus
+    });
 }
 
 export function updateSortUI() {
@@ -1031,7 +1062,13 @@ export function updateSortUI() {
     }
 }
 
-export function setSort(mode, turnIdx = undefined) {
+export function setSort(mode, turnIdx = undefined, options = {}) {
+    const {
+        preserveXRange = false,
+        preserveDistance = false,
+        preserveMapFocus = false
+    } = options || {};
+
     state.sortMode = mode;
     const turnSelector = document.getElementById('turn-selector');
     if (turnSelector) {
@@ -1055,36 +1092,37 @@ export function setSort(mode, turnIdx = undefined) {
         const turns = state.trackData.turns;
         const turn = turns[state.currentTurnIdx];
         if (turn) {
-            let rangeEnd = turn.end;
-            // Include the straight after the turn until the next turn starts
-            const nextTurn = turns[state.currentTurnIdx + 1];
-            if (nextTurn) {
-                rangeEnd = nextTurn.start;
-            } else if (state.trackData.lap_length) {
-                rangeEnd = state.trackData.lap_length;
-            }
-            const rangeStart = Math.max(0, turn.start - 20);
-            state.globalTelemetryXRange = [rangeStart, rangeEnd];
-
-            // Move cursor on bottom slider to the start of that turn
-            const turnStart = (turn.start !== undefined && turn.start !== null) ? turn.start : 0;
-            state.playbackDistance = turnStart;
-            state.currentTargetDist = turnStart;
-            const slider = document.getElementById('distance-slider');
-            const display = document.getElementById('distance-display');
-            if (slider) slider.value = turnStart;
-            if (display) display.textContent = Math.round(turnStart) + 'm';
-            import('./map.js').then(m => {
-                if (m && typeof m.updateDistanceMarker === 'function') {
-                    m.updateDistanceMarker(turnStart);
+            if (!preserveXRange) {
+                let rangeEnd = turn.end;
+                // Include the straight after the turn until the next turn starts
+                const nextTurn = turns[state.currentTurnIdx + 1];
+                if (nextTurn) {
+                    rangeEnd = nextTurn.start;
+                } else if (state.trackData.lap_length) {
+                    rangeEnd = state.trackData.lap_length;
                 }
-            });
+                const rangeStart = Math.max(0, turn.start - 20);
+                state.globalTelemetryXRange = [rangeStart, rangeEnd];
+                state._syncLastRange = [rangeStart, rangeEnd];
+            }
 
-            if (state.map) {
+            if (!preserveDistance) {
+                // Move cursor on bottom slider to the start of that turn
+                const turnStart = (turn.start !== undefined && turn.start !== null) ? turn.start : 0;
+                state.playbackDistance = turnStart;
+                state.currentTargetDist = turnStart;
+                const slider = document.getElementById('distance-slider');
+                const display = document.getElementById('distance-display');
+                if (slider) slider.value = turnStart;
+                if (display) display.textContent = Math.round(turnStart) + 'm';
+                updateDistanceMarker(turnStart);
+            }
+
+            if (state.map && !preserveMapFocus) {
                 focusMapOnTurn(state.currentTurnIdx);
             }
         }
-    } else if (mode === 'time' && state.trackData) {
+    } else if (mode === 'time' && state.trackData && !preserveXRange) {
         state.globalTelemetryXRange = [0, state.trackData.lap_length];
     }
     
@@ -2214,71 +2252,103 @@ export function handleReportTriggerAction(data) {
         return;
     }
 
-    // 0. Switch tab (map/stats) first if requested so subsequent actions target the active tab
-    if (data.tab) {
-        showTab(data.tab);
-    }
+    const hasDistField = data.dist !== undefined && data.dist !== null && data.dist !== '';
+    const parsedDist = hasDistField ? parseFloat(data.dist) : NaN;
+    const hasExplicitDist = Number.isFinite(parsedDist);
 
-    // 1. Distance seek
-    if (data.dist !== undefined && data.dist !== null && data.dist !== '') {
-        const dist = parseFloat(data.dist);
-        if (!isNaN(dist)) {
-            state.playbackDistance = dist;
-            const slider = document.getElementById('distance-slider');
-            const display = document.getElementById('distance-display');
-            if (slider) slider.value = dist;
-            if (display) display.textContent = Math.round(dist) + 'm';
-            updateDistanceMarker(dist);
-        }
-    }
-
-    // 2. Telemetry X range (zoom / visible range in bottom plot)
+    const isCenterMapCoords = Boolean(data.centerMap && typeof data.centerMap === 'object' && !Array.isArray(data.centerMap));
     const rangeData = data.xlim || data.range || data.plotRange;
-    if (rangeData) {
-        setTelemetryRange(rangeData);
-    }
-
-    // Map centering / focus over track segment (meters)
-    const mapRangeData = data.mapRange || data.mapFocus || data.centerMap || data.focusMap;
-    if (mapRangeData) {
-        focusMapOnRange(mapRangeData);
-    }
-
-    // Focus both plot range AND map centering
+    const mapRangeData = data.mapRange || data.mapFocus || (!isCenterMapCoords ? data.centerMap : null) || data.focusMap;
     const focusRangeData = data.focusRange || data.zoomRange;
-    if (focusRangeData) {
-        setTelemetryRange(focusRangeData);
-        focusMapOnRange(focusRangeData);
-    }
 
-    // Map centering on specific lat/lng coordinates and zoom
-    if (data.lat !== undefined && data.lng !== undefined) {
-        centerMapOnCoords(data.lat, data.lng, data.zoom);
-    } else if (data.centerMap && typeof data.centerMap === 'object' && !Array.isArray(data.centerMap)) {
-        centerMapOnCoords(data.centerMap.lat, data.centerMap.lng, data.centerMap.zoom);
-    }
+    const hasExplicitCoords = (data.lat !== undefined && data.lng !== undefined) || isCenterMapCoords;
+    const hasExplicitXRange = Boolean(rangeData || focusRangeData);
+    const hasExplicitMapFocus = Boolean(mapRangeData || focusRangeData || hasExplicitCoords);
+    const hasExplicitLaps = (data.laps !== undefined || data.lapsA !== undefined || data.lapsB !== undefined);
+    const hasExplicitPlots = (data.plots !== undefined || data.plot !== undefined);
+    const tcolMode = data.tcol || data.trajectoryColor;
+    const isReportMode = Boolean(typeof window !== 'undefined' && window.KART_CONFIG && window.KART_CONFIG.isReportMode);
+    const preserveTrajectoryColor = Boolean(
+        tcolMode ||
+        (isReportMode && state.trajectoryColorMode && (hasExplicitLaps || hasExplicitDist || hasExplicitXRange || hasExplicitMapFocus))
+    );
 
-    // 3. Turn select (turnNumber is 1-indexed from MCP/companion; turn is 0-indexed)
+    // Resolve turn index (turnNumber is 1-indexed from MCP/companion; turn is 0-indexed)
+    let resolvedTurnIdx = null;
     if (data.turnNumber !== undefined && data.turnNumber !== null && data.turnNumber !== '') {
         const turnNum = parseInt(data.turnNumber, 10);
         if (!isNaN(turnNum)) {
-            selectTurnAndSwitchToMap(Math.max(0, turnNum - 1));
+            resolvedTurnIdx = Math.max(0, turnNum - 1);
         }
     } else if (data.turn !== undefined && data.turn !== null && data.turn !== '') {
         const turnIdx = parseInt(data.turn, 10);
         if (!isNaN(turnIdx)) {
-            selectTurnAndSwitchToMap(turnIdx);
+            resolvedTurnIdx = turnIdx;
         }
     }
 
-    // 4. Lap selection
+    const parseRangeBounds = (val) => {
+        if (Array.isArray(val) && val.length === 2) {
+            const a = parseFloat(val[0]);
+            const b = parseFloat(val[1]);
+            if (Number.isFinite(a) && Number.isFinite(b)) return [Math.min(a, b), Math.max(a, b)];
+        } else if (typeof val === 'string' && val.includes(',')) {
+            const parts = val.split(',').map(s => parseFloat(s.trim()));
+            if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+                return [Math.min(parts[0], parts[1]), Math.max(parts[0], parts[1])];
+            }
+        }
+        return null;
+    };
+
+    const parsedRangeBounds = rangeData ? parseRangeBounds(rangeData) : null;
+    let fallbackOutOfTurnMapRange = null;
+    if (resolvedTurnIdx !== null && !hasExplicitMapFocus && state.trackData && Array.isArray(state.trackData.turns)) {
+        const turn = state.trackData.turns[resolvedTurnIdx];
+        if (turn) {
+            const turnStart = (turn.start !== undefined && turn.start !== null) ? turn.start : 0;
+            const nextTurn = state.trackData.turns[resolvedTurnIdx + 1];
+            const turnEnd = (nextTurn && nextTurn.start !== undefined && nextTurn.start !== null)
+                ? nextTurn.start
+                : ((turn.end !== undefined && turn.end !== null) ? turn.end : turnStart);
+            if (parsedRangeBounds) {
+                const [rMin, rMax] = parsedRangeBounds;
+                if (rMax < turnStart - 30 || rMin > turnEnd + 30) {
+                    fallbackOutOfTurnMapRange = [rMin, rMax];
+                }
+            } else if (hasExplicitDist && (parsedDist < turnStart - 30 || parsedDist > turnEnd + 30)) {
+                fallbackOutOfTurnMapRange = [Math.max(0, parsedDist - 40), parsedDist + 40];
+            }
+        }
+    }
+    const effectivePreserveMapFocus = hasExplicitMapFocus || Boolean(fallbackOutOfTurnMapRange);
+
+    // 1. Switch tab (map/stats) first if requested so subsequent actions target the active tab
+    if (data.tab) {
+        showTab(data.tab);
+    }
+
+    // 2. Turn select (preserving explicit overrides so pill focus parameters always win)
+    if (resolvedTurnIdx !== null) {
+        selectTurnAndSwitchToMap(resolvedTurnIdx, {
+            preserveLaps: hasExplicitLaps,
+            preservePlots: hasExplicitPlots,
+            preserveTrajectoryColor,
+            preserveXRange: hasExplicitXRange,
+            preserveDistance: hasExplicitDist,
+            preserveMapFocus: effectivePreserveMapFocus,
+            targetTab: data.tab || 'map'
+        });
+    }
+
+    // 3. Lap selection
     if (data.laps !== undefined && data.lapsA === undefined && data.lapsB === undefined) {
         selectLaps(data.laps, 'none');
     } else if (data.lapsA !== undefined || data.lapsB !== undefined) {
         selectLaps(data.lapsA, data.lapsB);
     }
 
-    // 5. Idempotent open plot / toggle single plot
+    // 4. Plot visibility (idempotent openPlot / togglePlot / exact plots)
     if (data.openPlot) {
         const rawList = Array.isArray(data.openPlot) ? data.openPlot : String(data.openPlot).split(',');
         let plotOpened = false;
@@ -2315,13 +2385,11 @@ export function handleReportTriggerAction(data) {
         }
     }
 
-    // 6. Set visible plots
     if (data.plots !== undefined || data.plot !== undefined) {
         setVisiblePlots(data.plots !== undefined ? data.plots : data.plot);
     }
 
-    // 6b. Trajectory color mode & map type
-    const tcolMode = data.tcol || data.trajectoryColor;
+    // 5. Styling & workspace overlays
     if (tcolMode) {
         setTrajectoryColorMode(String(tcolMode).trim());
     }
@@ -2329,7 +2397,6 @@ export function handleReportTriggerAction(data) {
         setMapType(String(data.mapType).trim());
     }
 
-    // 6c. Workspace study & GeoJSON map overlays
     if (data.overlays !== undefined) {
         setActiveAgentOverlays(data.overlays);
     }
@@ -2349,7 +2416,7 @@ export function handleReportTriggerAction(data) {
         }
     }
 
-    // 7. Collapse / expand side panel
+    // 6. Panel layout & right tab (before map fitBounds so #map reflects final dimensions)
     if (data.collapseSidePanel || data.sidePanel === 'collapsed') {
         if (typeof collapseSidePanel === 'function') {
             collapseSidePanel(true);
@@ -2360,11 +2427,41 @@ export function handleReportTriggerAction(data) {
         }
     }
 
-    // 8. Switch right tab
     if (data.rtab) {
         showRightPanelTab(data.rtab);
     }
 
+    // 7. Explicit X-range & Map focus (always overrides turn-based defaults)
+    if (rangeData) {
+        setTelemetryRange(rangeData);
+    }
+    if (mapRangeData) {
+        focusMapOnRange(mapRangeData);
+    }
+    if (focusRangeData) {
+        setTelemetryRange(focusRangeData);
+        focusMapOnRange(focusRangeData);
+    }
+    if (data.lat !== undefined && data.lng !== undefined) {
+        centerMapOnCoords(data.lat, data.lng, data.zoom);
+    } else if (isCenterMapCoords) {
+        centerMapOnCoords(data.centerMap.lat, data.centerMap.lng, data.centerMap.zoom);
+    } else if (fallbackOutOfTurnMapRange) {
+        focusMapOnRange(fallbackOutOfTurnMapRange);
+    }
+
+    // 8. Explicit Distance seek (applied after turn/lap/plot updates so marker cannot be clobbered)
+    if (hasExplicitDist) {
+        state.playbackDistance = parsedDist;
+        state.currentTargetDist = parsedDist;
+        const slider = document.getElementById('distance-slider');
+        const display = document.getElementById('distance-display');
+        if (slider) slider.value = parsedDist;
+        if (display) display.textContent = Math.round(parsedDist) + 'm';
+        updateDistanceMarker(parsedDist);
+    }
+
+    // 9. URL sync
     debouncedUpdateURL();
 }
 
@@ -2480,15 +2577,22 @@ export function initReportInteractions() {
             const type = typeof event.data.type === 'string' ? event.data.type.toLowerCase() : '';
             const isKnownType = ['telemetry_jump', 'telemetry_select_laps', 'telemetry_center_map'].includes(type);
             const hasKnownPayload = event.data.dist !== undefined || event.data.xlim !== undefined ||
-                                   event.data.range !== undefined || event.data.plots !== undefined ||
+                                   event.data.range !== undefined || event.data.plotRange !== undefined ||
+                                   event.data.plots !== undefined || event.data.plot !== undefined ||
+                                   event.data.togglePlot !== undefined ||
                                    event.data.laps !== undefined || event.data.lapsA !== undefined ||
-                                   event.data.mapRange !== undefined || event.data.focusRange !== undefined ||
+                                   event.data.lapsB !== undefined ||
+                                   event.data.mapRange !== undefined || event.data.mapFocus !== undefined ||
+                                   event.data.centerMap !== undefined || event.data.focusMap !== undefined ||
+                                   event.data.focusRange !== undefined || event.data.zoomRange !== undefined ||
                                    (event.data.lat !== undefined && event.data.lng !== undefined) ||
+                                   event.data.tab !== undefined || event.data.rtab !== undefined ||
                                    event.data.collapseSidePanel !== undefined || event.data.sidePanel !== undefined ||
                                    event.data.study !== undefined || event.data.overlays !== undefined ||
                                    event.data.toggleOverlay !== undefined || event.data.openPlot !== undefined ||
-                                   event.data.turnNumber !== undefined || event.data.tcol !== undefined ||
-                                   event.data.trajectoryColor !== undefined || event.data.mapType !== undefined ||
+                                   event.data.turn !== undefined || event.data.turnNumber !== undefined ||
+                                   event.data.tcol !== undefined || event.data.trajectoryColor !== undefined ||
+                                   event.data.mapType !== undefined ||
                                    event.data.sessionUrl !== undefined || event.data.url !== undefined;
             if (isKnownType || (!type && hasKnownPayload)) {
                 handleReportTriggerAction(event.data);
@@ -2503,9 +2607,10 @@ export function initReportInteractions() {
                 const trigger = e.target.closest(
                     '[data-dist], [data-xlim], [data-range], [data-plot-range], [data-map-range], ' +
                     '[data-map-focus], [data-center-map], [data-focus-map], [data-focus-range], [data-zoom-range], ' +
-                    '[data-turn], [data-turn-number], [data-laps], [data-laps-a], [data-laps-b], [data-tab], [data-rtab], ' +
-                    '[data-toggle-plot], [data-open-plot], [data-plots], [data-plot], [data-collapse-side-panel], [data-side-panel], ' +
-                    '[data-study], [data-overlays], [data-toggle-overlay], [data-tcol], [data-map-type]'
+                    '[data-lat], [data-lng], [data-turn], [data-turn-number], [data-laps], [data-laps-a], [data-laps-b], ' +
+                    '[data-tab], [data-rtab], [data-toggle-plot], [data-open-plot], [data-plots], [data-plot], ' +
+                    '[data-collapse-side-panel], [data-side-panel], [data-study], [data-overlays], [data-toggle-overlay], ' +
+                    '[data-tcol], [data-trajectory-color], [data-map-type]'
                 );
                 if (!trigger) return;
                 handleReportTriggerAction({
@@ -2513,6 +2618,9 @@ export function initReportInteractions() {
                     xlim: trigger.dataset.xlim || trigger.dataset.range || trigger.dataset.plotRange,
                     mapRange: trigger.dataset.mapRange || trigger.dataset.mapFocus || trigger.dataset.centerMap || trigger.dataset.focusMap,
                     focusRange: trigger.dataset.focusRange || trigger.dataset.zoomRange,
+                    lat: trigger.dataset.lat,
+                    lng: trigger.dataset.lng,
+                    zoom: trigger.dataset.zoom,
                     turn: trigger.dataset.turn,
                     turnNumber: trigger.dataset.turnNumber,
                     laps: trigger.dataset.laps,
@@ -2523,12 +2631,14 @@ export function initReportInteractions() {
                     togglePlot: trigger.dataset.togglePlot,
                     openPlot: trigger.dataset.openPlot,
                     plots: trigger.dataset.plots || trigger.dataset.plot,
-                    tcol: trigger.dataset.tcol,
+                    tcol: trigger.dataset.tcol || trigger.dataset.trajectoryColor,
                     mapType: trigger.dataset.mapType,
                     study: trigger.dataset.study,
                     overlays: trigger.dataset.overlays,
                     toggleOverlay: trigger.dataset.toggleOverlay,
-                    collapseSidePanel: trigger.dataset.collapseSidePanel !== undefined,
+                    collapseSidePanel: trigger.dataset.collapseSidePanel !== undefined
+                        ? (trigger.dataset.collapseSidePanel !== 'false' && trigger.dataset.collapseSidePanel !== '0')
+                        : undefined,
                     sidePanel: trigger.dataset.sidePanel
                 });
             });
@@ -2613,34 +2723,69 @@ export function resetReportView(e) {
         });
     }
 
-    // 8. Reset sort mode and turn
+    // Parse explicit xlim / dist / map overrides in reportState
+    let parsedXlim = null;
+    if (reportState.xlim) {
+        if (Array.isArray(reportState.xlim) && reportState.xlim.length === 2) {
+            const min = parseFloat(reportState.xlim[0]);
+            const max = parseFloat(reportState.xlim[1]);
+            if (Number.isFinite(min) && Number.isFinite(max)) parsedXlim = [min, max];
+        } else if (typeof reportState.xlim === 'string' && reportState.xlim.includes(',')) {
+            const parts = reportState.xlim.split(',').map(s => parseFloat(s.trim()));
+            if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+                parsedXlim = parts;
+            }
+        }
+    }
+    const hasCustomXlim = Boolean(parsedXlim);
+    const lapLen = (state.trackData && state.trackData.lap_length) ? state.trackData.lap_length : Infinity;
+    const hasSubLapCustomXlim = Boolean(hasCustomXlim && (parsedXlim[0] > 0.5 || parsedXlim[1] < lapLen - 0.5));
+    const hasCustomDist = reportState.dist !== undefined && reportState.dist !== null && reportState.dist !== '';
+    const hasCustomMap = Boolean(reportState.map);
+
+    // 8. Reset sort mode and turn (preserving explicit xlim/dist/map focus)
     const targetSort = reportState.sort || 'turn';
     if (reportState.turn !== undefined) {
         state.currentTurnIdx = parseInt(reportState.turn);
     }
-    setSort(targetSort, state.currentTurnIdx);
+    setSort(targetSort, state.currentTurnIdx, {
+        preserveXRange: hasCustomXlim,
+        preserveDistance: hasCustomDist,
+        preserveMapFocus: hasCustomMap || hasSubLapCustomXlim
+    });
 
     // 9. Reset xlim
-    if (reportState.xlim && Array.isArray(reportState.xlim) && reportState.xlim.length === 2) {
-        state.globalTelemetryXRange = [parseFloat(reportState.xlim[0]), parseFloat(reportState.xlim[1])];
+    if (hasCustomXlim) {
+        state.globalTelemetryXRange = parsedXlim;
+        state._syncLastRange = [parsedXlim[0], parsedXlim[1]];
     }
 
     // 10. Reset distance cursor
-    const targetDist = reportState.dist !== undefined ? parseFloat(reportState.dist) : 0;
-    state.playbackDistance = targetDist;
-    state.currentTargetDist = targetDist;
-    const slider = document.getElementById('distance-slider');
-    const display = document.getElementById('distance-display');
-    if (slider) slider.value = targetDist;
-    if (display) display.textContent = Math.round(targetDist) + 'm';
-    updateDistanceMarker(targetDist);
+    if (hasCustomDist || targetSort !== 'turn') {
+        const targetDist = hasCustomDist ? parseFloat(reportState.dist) : 0;
+        if (!isNaN(targetDist)) {
+            state.playbackDistance = targetDist;
+            state.currentTargetDist = targetDist;
+            const slider = document.getElementById('distance-slider');
+            const display = document.getElementById('distance-display');
+            if (slider) slider.value = targetDist;
+            if (display) display.textContent = Math.round(targetDist) + 'm';
+            updateDistanceMarker(targetDist);
+        }
+    }
 
-    // 11. Reset map zoom / center if in reportState or focus on turn
+    // 11. Reset map zoom / center if in reportState, or sub-lap xlim, or focus on turn
     if (reportState.map && state.map) {
+        clearPendingMapFocusTimers();
         if (Array.isArray(reportState.map) && reportState.map.length === 3) {
             state.map.setZoom(parseInt(reportState.map[0]));
             state.map.setCenter({ lat: parseFloat(reportState.map[1]), lng: parseFloat(reportState.map[2]) });
+        } else if (typeof reportState.map === 'object' && reportState.map.lat !== undefined && reportState.map.lng !== undefined) {
+            state.map.setZoom(parseInt(reportState.map.zoom) || 16);
+            state.map.setCenter({ lat: parseFloat(reportState.map.lat), lng: parseFloat(reportState.map.lng) });
         }
+    } else if (hasSubLapCustomXlim && state.map) {
+        focusMapOnRange(parsedXlim[0], parsedXlim[1]);
     } else if (state.sortMode === 'turn') {
         focusMapOnTurn(state.currentTurnIdx || 0);
     }

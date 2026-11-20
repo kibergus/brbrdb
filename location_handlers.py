@@ -958,27 +958,45 @@ def telemetry_report_content(report_name: str) -> Response:
 
   document.addEventListener('click', function(e) {
     var sel = '[data-dist], [data-xlim], [data-range], [data-plot-range], [data-map-range], ' +
-              '[data-map-focus], [data-center-map], [data-focus-map], [data-focus-range], [data-zoom-range], ' +
-              '[data-turn], [data-laps], [data-laps-a], [data-laps-b], [data-tab], [data-rtab], ' +
-              '[data-toggle-plot], [data-plots], [data-plot]';
+              '[data-map-focus], [data-center-map], [data-focus-map], [data-focus-range], ' +
+              '[data-zoom-range], [data-lat], [data-lng], [data-turn], [data-turn-number], ' +
+              '[data-laps], [data-laps-a], [data-laps-b], [data-tab], [data-rtab], ' +
+              '[data-toggle-plot], [data-open-plot], [data-plots], [data-plot], ' +
+              '[data-collapse-side-panel], [data-side-panel], [data-study], [data-overlays], ' +
+              '[data-toggle-overlay], [data-tcol], [data-trajectory-color], [data-map-type]';
     var trigger = e.target.closest(sel);
     if (!trigger) return;
     var mapRange = trigger.dataset.mapRange || trigger.dataset.mapFocus ||
                    trigger.dataset.centerMap || trigger.dataset.focusMap;
+    var collapsePanel = trigger.dataset.collapseSidePanel !== undefined
+      ? (trigger.dataset.collapseSidePanel !== 'false' && trigger.dataset.collapseSidePanel !== '0')
+      : undefined;
     window.parent.postMessage({
       type: 'telemetry_jump',
       dist: trigger.dataset.dist,
       xlim: trigger.dataset.xlim || trigger.dataset.range || trigger.dataset.plotRange,
       mapRange: mapRange,
       focusRange: trigger.dataset.focusRange || trigger.dataset.zoomRange,
+      lat: trigger.dataset.lat,
+      lng: trigger.dataset.lng,
+      zoom: trigger.dataset.zoom,
       turn: trigger.dataset.turn,
+      turnNumber: trigger.dataset.turnNumber,
       laps: trigger.dataset.laps,
       lapsA: trigger.dataset.lapsA,
       lapsB: trigger.dataset.lapsB,
       tab: trigger.dataset.tab,
       rtab: trigger.dataset.rtab,
       togglePlot: trigger.dataset.togglePlot,
-      plots: trigger.dataset.plots || trigger.dataset.plot
+      openPlot: trigger.dataset.openPlot,
+      plots: trigger.dataset.plots || trigger.dataset.plot,
+      tcol: trigger.dataset.tcol || trigger.dataset.trajectoryColor,
+      mapType: trigger.dataset.mapType,
+      study: trigger.dataset.study,
+      overlays: trigger.dataset.overlays,
+      toggleOverlay: trigger.dataset.toggleOverlay,
+      collapseSidePanel: collapsePanel,
+      sidePanel: trigger.dataset.sidePanel
     }, '*');
   });
 </script>

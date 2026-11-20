@@ -15,8 +15,8 @@
  * ==============================================================================
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { showTab, toggleGroupVisibility, showStatsSubTab, resetProgressionLoaded, toggleSidePanel, collapseSidePanel, expandSidePanel, initSidePanelResizer, showRightPanelTab, initReportInteractions, resetReportView, selectLaps, handleReportTriggerAction, setTelemetryRange, focusMapOnRange, getDistanceRangeBounds, setSort, selectTurnAndSwitchToMap, getSessionColor, updateSessionSelectorColors, renderLapList, toggleSessionDropdown, selectSessionFromDropdown, SESSION_PALETTE, getSessionOrderIndex, compareLaps, getSortedLaps, selectLapsByCriteria, showSelectionMenu, addGroup, deleteGroup, toggleGroupEnabled, toggleMobileSidebar, centerMapOnCoords, seekToDistance, setPlotXLim, setGroupALaps } from './lap_selection.js';
-import { setTrajectoryColorMode, setMapType } from './map.js';
+import { showTab, toggleGroupVisibility, showStatsSubTab, resetProgressionLoaded, toggleSidePanel, collapseSidePanel, expandSidePanel, initSidePanelResizer, showRightPanelTab, initReportInteractions, resetReportView, selectLaps, handleReportTriggerAction, setTelemetryRange, focusMapOnRange, focusMapOnTurn, getDistanceRangeBounds, setSort, selectTurnAndSwitchToMap, getSessionColor, updateSessionSelectorColors, renderLapList, toggleSessionDropdown, selectSessionFromDropdown, SESSION_PALETTE, getSessionOrderIndex, compareLaps, getSortedLaps, selectLapsByCriteria, showSelectionMenu, addGroup, deleteGroup, toggleGroupEnabled, toggleMobileSidebar, centerMapOnCoords, seekToDistance, setPlotXLim, setGroupALaps } from './lap_selection.js';
+import { setTrajectoryColorMode, setMapType, updateDistanceMarker } from './map.js';
 import { state } from './state.js';
 import * as plotsSync from './plots_sync.js';
 
@@ -1623,7 +1623,196 @@ describe('handleReportTriggerAction companion extensions', () => {
     });
 });
 
+describe('Report pill overrides and map focus precedence', () => {
+    let fitBounds;
+    let panTo;
+    let setZoom;
+    let mockSlider;
+    let mockDisplay;
+    let mockTurnSelector;
 
+    beforeEach(() => {
+        vi.clearAllMocks();
+        fitBounds = vi.fn();
+        panTo = vi.fn();
+        setZoom = vi.fn();
+        mockSlider = { value: 0 };
+        mockDisplay = { textContent: '' };
+        mockTurnSelector = { value: '1', style: {} };
 
+        state.activeTab = 'map';
+        state.activeRightTab = 'report';
+        state.sortModeMap = 'turn';
+        state.currentTurnIdxMap = 1;
+        state.trajectoryColorMode = 'pedals';
+        state.playbackDistance = 255;
+        state.currentTargetDist = 255;
+        state.globalTelemetryXRange = [235, 390];
+        state.activePlotChannels = new Set();
+        state.deltaPlotVisible = true;
+        state.speedPlotVisible = true;
+        state.groupSelectionsMap = { A: new Set(), B: new Set() };
+        state.groupVisibilityMap = { A: true, B: false };
+        state.map = { fitBounds, panTo, setZoom, setCenter: vi.fn() };
 
+        const centerLine = [];
+        for (let d = 0; d <= 940; d += 10) {
+            centerLine.push({ dist: d, lat: 34.87 + d * 0.0001, lng: -118.26 + d * 0.0001 });
+        }
+        state.trackData = {
+            lap_length: 941,
+            center_line: centerLine,
+            turns: [
+                { name: 'Turn 1 (Esses)', start: 55, apex: [105, 136, 156, 178], end: 215 },
+                { name: 'Turn 9', start: 255, apex: [299], end: 365 }
+            ]
+        };
+        state.allSessionsData = [
+            {
+                session_id: '10_40_practice',
+                laps: [
+                    { lap_num: 10, is_valid: true, lap_time: '49.600', turn_times: [11.43, 8.80] },
+                    { lap_num: 6, is_valid: true, lap_time: '50.100', turn_times: [11.86, 8.95] }
+                ]
+            }
+        ];
+
+        vi.stubGlobal('document', {
+            getElementById: vi.fn().mockImplementation((id) => {
+                if (id === 'distance-slider') return mockSlider;
+                if (id === 'distance-display') return mockDisplay;
+                if (id === 'turn-selector') return mockTurnSelector;
+                return null;
+            }),
+            querySelector: vi.fn().mockReturnValue(null),
+            querySelectorAll: vi.fn().mockReturnValue([])
+        });
+
+        vi.stubGlobal('window', {
+            location: { pathname: '/telemetry/report/3ebe6137-bfa3-4290-b2cc-19395790037b', search: '' },
+            history: { replaceState: vi.fn() },
+            KART_CONFIG: { isReportMode: true }
+        });
+    });
+
+    it('lets Turn 1 Esses pill explicit dist, focusRange, laps, and plots overrule turn 9 selection', async () => {
+        vi.useFakeTimers();
+        try {
+            handleReportTriggerAction({
+                laps: '10_40_practice-10,10_40_practice-6',
+                turn: '1',
+                focusRange: '55,215',
+                dist: '120.0',
+                plots: 'speed,delta,pedals'
+            });
+
+            expect(state.playbackDistance).toBe(120);
+            expect(state.currentTargetDist).toBe(120);
+            expect(mockSlider.value).toBe(120);
+            expect(mockDisplay.textContent).toBe('120m');
+            expect(state.globalTelemetryXRange).toEqual([55, 215]);
+            expect(setTrajectoryColorMode).not.toHaveBeenCalled();
+
+            const lastMarkerArg = updateDistanceMarker.mock.calls.at(-1)[0];
+            expect(lastMarkerArg).toBe(120);
+
+            await Promise.resolve();
+            expect(state.playbackDistance).toBe(120);
+            expect(state.currentTargetDist).toBe(120);
+            expect(updateDistanceMarker.mock.calls.at(-1)[0]).toBe(120);
+
+            expect(fitBounds).toHaveBeenCalled();
+            const initialCenterLat = fitBounds.mock.calls.at(-1)[0].getCenter().lat();
+            expect(initialCenterLat).toBeLessThan(34.89);
+
+            vi.advanceTimersByTime(350);
+            const finalCenterLat = fitBounds.mock.calls.at(-1)[0].getCenter().lat();
+            expect(finalCenterLat).toBeLessThan(34.89);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('falls back to out-of-turn xlim for map focus instead of turn bounds when focusRange is omitted', () => {
+        vi.useFakeTimers();
+        try {
+            handleReportTriggerAction({
+                turn: '1',
+                xlim: '55,130',
+                dist: '63.1'
+            });
+
+            expect(state.globalTelemetryXRange).toEqual([55, 130]);
+            expect(state.playbackDistance).toBe(63.1);
+            expect(state.currentTargetDist).toBe(63.1);
+            expect(fitBounds).toHaveBeenCalled();
+
+            vi.advanceTimersByTime(350);
+            const centerLat = fitBounds.mock.calls.at(-1)[0].getCenter().lat();
+            expect(centerLat).toBeCloseTo(34.87 + 90 * 0.0001, 4);
+            expect(centerLat).toBeLessThan(34.885);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('cancels stale focusMapOnTurn timers when focusMapOnRange or centerMapOnCoords is called', () => {
+        vi.useFakeTimers();
+        try {
+            focusMapOnTurn(1);
+            focusMapOnRange(55, 215);
+            const callsAtRange = fitBounds.mock.calls.length;
+
+            vi.advanceTimersByTime(350);
+            const subsequentCalls = fitBounds.mock.calls.slice(callsAtRange);
+            expect(subsequentCalls.length).toBeGreaterThan(0);
+            subsequentCalls.forEach(([bounds]) => {
+                expect(bounds.getCenter().lat()).toBeLessThan(34.89);
+            });
+
+            focusMapOnTurn(1);
+            centerMapOnCoords(51.0, -0.1, 17);
+            fitBounds.mockClear();
+
+            vi.advanceTimersByTime(350);
+            expect(fitBounds).not.toHaveBeenCalled();
+            expect(panTo).toHaveBeenCalledWith({ lat: 51.0, lng: -0.1 });
+            expect(setZoom).toHaveBeenCalledWith(17);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('preserves explicit xlim and dist in resetReportView without async Turn 9 marker clobber', async () => {
+        vi.useFakeTimers();
+        try {
+            window.KART_CONFIG.reportState = {
+                tab: 'map',
+                rtab: 'report',
+                sort: 'turn',
+                turn: 1,
+                xlim: [55, 215],
+                dist: 120
+            };
+
+            resetReportView();
+
+            expect(state.playbackDistance).toBe(120);
+            expect(state.currentTargetDist).toBe(120);
+            expect(state.globalTelemetryXRange).toEqual([55, 215]);
+            expect(updateDistanceMarker.mock.calls.at(-1)[0]).toBe(120);
+
+            await Promise.resolve();
+            expect(state.playbackDistance).toBe(120);
+            expect(state.currentTargetDist).toBe(120);
+            expect(updateDistanceMarker.mock.calls.at(-1)[0]).toBe(120);
+
+            vi.advanceTimersByTime(350);
+            expect(fitBounds).toHaveBeenCalled();
+            expect(fitBounds.mock.calls.at(-1)[0].getCenter().lat()).toBeLessThan(34.89);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
 
