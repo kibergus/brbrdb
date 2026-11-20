@@ -726,6 +726,103 @@ body.report-iframe-body {
   transform: translateY(0);
 }
 
+.report-content h3 .telemetry-jump-btn,
+h3 .telemetry-jump-btn {
+  vertical-align: baseline;
+  font-size: 0.85em;
+}
+
+/* Semantic Pill Color Classes & data-pill Aliases */
+/* Corners / Turns — Violet */
+.telemetry-jump-btn.pill-turn,
+.telemetry-jump-btn[data-pill="turn"] {
+  background: rgba(139, 92, 246, 0.16);
+  color: #c4b5fd;
+  border-color: rgba(139, 92, 246, 0.38);
+}
+
+.telemetry-jump-btn.pill-turn:hover,
+.telemetry-jump-btn[data-pill="turn"]:hover {
+  background: rgba(139, 92, 246, 0.28);
+  color: #c4b5fd;
+  border-color: rgba(139, 92, 246, 0.55);
+}
+
+/* Benchmarks, Lap Comparisons & Clean Throttle Pickup — Emerald */
+.telemetry-jump-btn.pill-good,
+.telemetry-jump-btn[data-pill="good"] {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.38);
+}
+
+.telemetry-jump-btn.pill-good:hover,
+.telemetry-jump-btn[data-pill="good"]:hover {
+  background: rgba(16, 185, 129, 0.28);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+/* Smooth Braking / Speed-Settle Marks — Sky */
+.telemetry-jump-btn.pill-brake,
+.telemetry-jump-btn[data-pill="brake"] {
+  background: rgba(14, 165, 233, 0.16);
+  color: #7dd3fc;
+  border-color: rgba(14, 165, 233, 0.38);
+}
+
+.telemetry-jump-btn.pill-brake:hover,
+.telemetry-jump-btn[data-pill="brake"]:hover {
+  background: rgba(14, 165, 233, 0.28);
+  color: #7dd3fc;
+  border-color: rgba(14, 165, 233, 0.55);
+}
+
+/* Apexes & Curbs — Amber */
+.telemetry-jump-btn.pill-apex,
+.telemetry-jump-btn[data-pill="apex"] {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.telemetry-jump-btn.pill-apex:hover,
+.telemetry-jump-btn[data-pill="apex"]:hover {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+/* Gaze Switches & Auxiliary Sensor Events — Cyan */
+.telemetry-jump-btn.pill-gaze,
+.telemetry-jump-btn[data-pill="gaze"] {
+  background: rgba(6, 182, 212, 0.16);
+  color: #67e8f9;
+  border-color: rgba(6, 182, 212, 0.38);
+}
+
+.telemetry-jump-btn.pill-gaze:hover,
+.telemetry-jump-btn[data-pill="gaze"]:hover {
+  background: rgba(6, 182, 212, 0.28);
+  color: #67e8f9;
+  border-color: rgba(6, 182, 212, 0.55);
+}
+
+/* Errors, Premature Gas, Throttle Dumps, Scrub, Slides & Spins — Rose */
+.telemetry-jump-btn.pill-bad,
+.telemetry-jump-btn[data-pill="bad"] {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.38);
+}
+
+.telemetry-jump-btn.pill-bad:hover,
+.telemetry-jump-btn[data-pill="bad"]:hover {
+  background: rgba(244, 63, 94, 0.28);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.55);
+}
+
 /* KaTeX Formula Rendering */
 .katex {
   color: inherit;

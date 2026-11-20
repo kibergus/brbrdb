@@ -74,6 +74,8 @@ for instant client-side interactivity:
 - ``data-tab="map|stats"``: Switches between map and stats views.
 - ``data-rtab="report|cornering|acceleration|slip_angle"``: Switches right panel tabs.
 - Class ``telemetry-jump-btn``: Pre-styled button for interactive triggers and jumps.
+- Semantic pill modifiers (via class ``pill-<kind>`` or ``data-pill="<kind>"`` on
+  ``telemetry-jump-btn``): ``turn``, ``good``, ``brake``, ``apex``, ``gaze``, ``bad``.
 - JS Helpers available in iframe:
   - ``window.Telemetry.setRange(startM, endM)``
   - ``window.Telemetry.focusMap(startM, endM)``
