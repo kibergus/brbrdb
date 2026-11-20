@@ -14,9 +14,13 @@
 # ==============================================================================
 
 import json
-import threading
 from app import app
-from mcp_server import mcp_handlers
+from mcp_server import server
+
+
+def test_mcp_fastmcp_stateless_json_config() -> None:
+    assert server.mcp.settings.stateless_http is True
+    assert server.mcp.settings.json_response is True
 
 
 def test_mcp_unauthorized_access() -> None:
@@ -30,6 +34,13 @@ def test_mcp_unauthorized_access() -> None:
     data = json.loads(response.data)
     assert 'error' in data
     assert 'Unauthorized' in data['error']
+
+    get_response = client.get(
+        '/api/mcp',
+        headers={'Accept': 'text/event-stream'},
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+    )
+    assert get_response.status_code == 401
 
 
 def test_mcp_invalid_api_key() -> None:
@@ -56,10 +67,10 @@ def test_mcp_valid_api_key_header() -> None:
         'method': 'initialize'
     }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
     assert response.status_code == 200
+    assert 'application/json' in response.content_type
     res_data = json.loads(response.data)
     assert 'brbrdb' in res_data['result']['serverInfo']['name']
-    assert 'Mcp-Session-Id' in response.headers
-    assert len(response.headers['Mcp-Session-Id']) > 0
+    assert 'Mcp-Session-Id' not in response.headers
 
 
 def test_mcp_valid_api_key_query_param() -> None:
@@ -125,89 +136,110 @@ def test_mcp_streamable_http_session_lifecycle() -> None:
     client = app.test_client()
     valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
 
-    # 1. Initialize session via POST /api/mcp
-    resp_init = client.post(f'/api/mcp?key={valid_key}', json={
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'initialize',
-        'params': {
-            'protocolVersion': '2025-03-26'
-        }
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
+    # 1. Initialize via stateless POST /api/mcp -> 200 JSON, no Mcp-Session-Id
+    resp_init = client.post(
+        f'/api/mcp?key={valid_key}',
+        headers={'Accept': 'application/json, text/event-stream'},
+        json={
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': '2025-03-26'
+            }
+        },
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+    )
     assert resp_init.status_code == 200
+    assert 'application/json' in resp_init.content_type
     data_init = json.loads(resp_init.data)
     assert data_init['result']['protocolVersion'] == '2025-03-26'
-    session_id = resp_init.headers.get('Mcp-Session-Id')
-    assert session_id is not None
-    assert len(session_id) > 0
+    assert 'Mcp-Session-Id' not in resp_init.headers
 
-    # 2. Send initialized notification with Mcp-Session-Id -> 202 Accepted
+    # 2. Send initialized notification without Mcp-Session-Id -> 202 Accepted
     resp_notif = client.post(
         f'/api/mcp?key={valid_key}',
-        headers={'Mcp-Session-Id': session_id},
         json={
             'jsonrpc': '2.0',
             'method': 'notifications/initialized'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_notif.status_code == 202
+    assert 'Mcp-Session-Id' not in resp_notif.headers
 
-    # 3. Ping with Mcp-Session-Id -> 200 OK
+    # 3. Ping without Mcp-Session-Id -> 200 JSON
     resp_ping = client.post(
         f'/api/mcp?key={valid_key}',
-        headers={'Mcp-Session-Id': session_id},
         json={
             'jsonrpc': '2.0',
             'id': 2,
             'method': 'ping'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_ping.status_code == 200
-    assert resp_ping.headers.get('Mcp-Session-Id') == session_id
+    assert 'application/json' in resp_ping.content_type
+    assert 'Mcp-Session-Id' not in resp_ping.headers
 
-    # 4. Open GET SSE stream on /api/mcp with Mcp-Session-Id
-    resp_get = client.get(
-        f'/api/mcp?key={valid_key}',
-        headers={
-            'Mcp-Session-Id': session_id,
-            'Accept': 'text/event-stream'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
-    )
-    assert resp_get.status_code == 200
-    assert 'text/event-stream' in resp_get.content_type
-    assert resp_get.headers.get('Mcp-Session-Id') == session_id
-    assert 'X-Accel-Buffering' in resp_get.headers
+    # 4. GET /api/mcp (standalone SSE stream not offered) -> 405 Method Not Allowed
+    for get_headers in (
+        {'Accept': 'text/event-stream'},
+        {'Mcp-Session-Id': 'legacy-session-id', 'Accept': 'text/event-stream'},
+        {'Accept': 'application/json'},
+    ):
+        resp_get = client.get(
+            f'/api/mcp?key={valid_key}',
+            headers=get_headers,
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp_get.status_code == 405
+        assert resp_get.headers.get('Allow') == 'POST, OPTIONS'
+        assert 'application/json' in resp_get.content_type
+        err_get = json.loads(resp_get.data)
+        assert 'error' in err_get
 
-    # 5. Terminate session via DELETE /api/mcp
-    resp_del = client.delete(
+    # 5. HEAD /api/mcp -> 405 Method Not Allowed
+    resp_head = client.head(
         f'/api/mcp?key={valid_key}',
-        headers={'Mcp-Session-Id': session_id},
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
-    assert resp_del.status_code == 200
+    assert resp_head.status_code == 405
+    assert resp_head.headers.get('Allow') == 'POST, OPTIONS'
+
+    # 6. DELETE /api/mcp -> 405 Method Not Allowed (stateless mode)
+    for del_headers in (
+        {},
+        {'Mcp-Session-Id': 'legacy-session-id'},
+    ):
+        resp_del = client.delete(
+            f'/api/mcp?key={valid_key}',
+            headers=del_headers,
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp_del.status_code == 405
+        assert resp_del.headers.get('Allow') == 'POST, OPTIONS'
+        assert 'application/json' in resp_del.content_type
 
 
 def test_mcp_streamable_http_content_negotiation() -> None:
     client = app.test_client()
     valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
 
-    # POST with Accept: text/event-stream only -> SSE format response
-    resp_sse = client.post(
+    # POST with Accept: application/json, text/event-stream -> JSON response
+    resp_dual = client.post(
         f'/api/mcp?key={valid_key}',
-        headers={'Accept': 'text/event-stream'},
+        headers={'Accept': 'application/json, text/event-stream'},
         json={
             'jsonrpc': '2.0',
             'id': 10,
             'method': 'ping'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
-    assert resp_sse.status_code == 200
-    assert 'text/event-stream' in resp_sse.content_type
-    assert resp_sse.data.startswith(b'event: message\ndata: ')
+    assert resp_dual.status_code == 200
+    assert 'application/json' in resp_dual.content_type
+    assert resp_dual.get_json()['result'] == {}
 
     # POST with Accept: application/json -> JSON format response
     resp_json = client.post(
@@ -218,10 +250,23 @@ def test_mcp_streamable_http_content_negotiation() -> None:
             'id': 11,
             'method': 'ping'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_json.status_code == 200
     assert 'application/json' in resp_json.content_type
+
+    # POST with Accept: text/event-stream only -> 406 Not Acceptable in JSON-only mode
+    resp_sse_only = client.post(
+        f'/api/mcp?key={valid_key}',
+        headers={'Accept': 'text/event-stream'},
+        json={
+            'jsonrpc': '2.0',
+            'id': 12,
+            'method': 'ping'
+        },
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+    )
+    assert resp_sse_only.status_code == 406
 
     # POST with unsupported Accept header -> 406 Not Acceptable
     resp_not_acceptable = client.post(
@@ -229,10 +274,10 @@ def test_mcp_streamable_http_content_negotiation() -> None:
         headers={'Accept': 'text/csv'},
         json={
             'jsonrpc': '2.0',
-            'id': 12,
+            'id': 13,
             'method': 'ping'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_not_acceptable.status_code == 406
 
@@ -241,51 +286,26 @@ def test_mcp_streamable_http_content_negotiation() -> None:
         f'/api/mcp?key={valid_key}',
         headers={'Content-Type': 'text/plain'},
         data='invalid raw string',
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_bad_ctype.status_code == 415
-
-    # GET without Accept: text/event-stream -> 406 Not Acceptable
-    resp_get_no_sse = client.get(
-        f'/api/mcp?key={valid_key}',
-        headers={
-            'Mcp-Session-Id': 'dummy-session-id',
-            'Accept': 'application/json'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
-    )
-    assert resp_get_no_sse.status_code == 406
-
-    # GET without session ID -> 400 Bad Request
-    resp_get_no_sess = client.get(
-        f'/api/mcp?key={valid_key}',
-        headers={'Accept': 'text/event-stream'},
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
-    )
-    assert resp_get_no_sess.status_code == 400
-
-    # DELETE without session ID -> 400 Bad Request
-    resp_del_no_sess = client.delete(
-        f'/api/mcp?key={valid_key}',
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
-    )
-    assert resp_del_no_sess.status_code == 400
 
     # OPTIONS /api/mcp -> 204 No Content with CORS and Allow headers
     resp_options = client.open(
         '/api/mcp',
         method='OPTIONS',
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_options.status_code == 204
-    assert 'GET, POST, DELETE, OPTIONS' in resp_options.headers.get('Allow', '')
+    assert resp_options.headers.get('Allow') == 'POST, OPTIONS'
+    assert resp_options.headers.get('Access-Control-Allow-Methods') == 'POST, OPTIONS'
 
 
 def test_mcp_streamable_http_stateless_multi_worker() -> None:
     client = app.test_client()
     valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
 
-    # Any valid session ID from another worker is accepted in stateless mode
+    # Any valid session ID from another worker is accepted in stateless mode without echoing it
     worker_session_id = 'worker-session-from-another-process-98765'
     resp_post = client.post(
         f'/api/mcp?key={valid_key}',
@@ -295,10 +315,11 @@ def test_mcp_streamable_http_stateless_multi_worker() -> None:
             'id': 20,
             'method': 'ping'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_post.status_code == 200
-    assert resp_post.headers.get('Mcp-Session-Id') == worker_session_id
+    assert 'application/json' in resp_post.content_type
+    assert 'Mcp-Session-Id' not in resp_post.headers
 
     # Invalid session ID format (non-ASCII / control chars) -> 400 Bad Request
     resp_invalid_id = client.post(
@@ -309,48 +330,6 @@ def test_mcp_streamable_http_stateless_multi_worker() -> None:
             'id': 21,
             'method': 'ping'
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
     assert resp_invalid_id.status_code == 400
-
-
-def test_mcp_sse_thread_budget_limit() -> None:
-    client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
-
-    orig_sem = mcp_handlers._sse_semaphore
-    test_sem = threading.Semaphore(1)
-    mcp_handlers._sse_semaphore = test_sem
-
-    try:
-        # Simulate all permits in budget currently in use by background streams
-        test_sem.acquire()
-
-        # Attempt to open a new stream when budget is exhausted -> 429
-        resp = client.get(
-            f'/api/mcp?key={valid_key}',
-            headers={'Mcp-Session-Id': 'sess-busy', 'Accept': 'text/event-stream'},
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
-        assert resp.status_code == 429
-        assert 'Too Many Requests' in resp.get_data(as_text=True)
-
-        # Release the permit (simulating an existing stream closing)
-        test_sem.release()
-
-        # Now opening a new stream succeeds
-        resp_ok = client.get(
-            f'/api/mcp?key={valid_key}',
-            headers={'Mcp-Session-Id': 'sess-ok', 'Accept': 'text/event-stream'},
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
-        assert resp_ok.status_code == 200
-        # The stream acquired the permit
-        assert not test_sem.acquire(blocking=False)
-
-        # Closing the response releases the permit back to the budget
-        resp_ok.close()
-        assert test_sem.acquire(blocking=False)
-        test_sem.release()
-    finally:
-        mcp_handlers._sse_semaphore = orig_sem

@@ -25,7 +25,7 @@ from database import db
 import telemetry_store
 from mcp_server import image_tools, lap_tools, report_tools, session_tools, track_tools
 
-mcp = FastMCP("brbrdb")
+mcp = FastMCP("brbrdb", stateless_http=True, json_response=True)
 
 
 def read_telemetry_header(csv_path: str) -> tuple[list[str], str | None]:
