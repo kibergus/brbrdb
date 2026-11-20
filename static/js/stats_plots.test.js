@@ -116,6 +116,29 @@ describe('stats_plots.js building bricks', () => {
       expect(compactSvg).toContain('stroke-width="4.5"');
       expect(elongatedSvg).toContain('stroke-width="4.5"');
     });
+
+    it('highlights turns using 0-indexed numeric highlight_turn', () => {
+      const trackData = {
+        lap_length: 1000,
+        turns: [
+          { name: 'Turn A', start: 50, end: 150, apex: [100] },
+          { name: 'Turn B', start: 500, end: 600, apex: [550] }
+        ],
+        center_line: [
+          { lat: 51.0, lon: 0.0, dist: 0 },
+          { lat: 51.002, lon: 0.003, dist: 500 },
+          { lat: 51.0, lon: 0.0, dist: 1000 }
+        ]
+      };
+
+      const svgTurn0 = generateMinimapSvg(trackData, { highlight_turn: 0, highlight_color: '#10b981' });
+      expect(svgTurn0).toMatch(/fill="#10b981"[^>]*>Turn A</);
+      expect(svgTurn0).toMatch(/fill="#e2e8f0"[^>]*>Turn B</);
+
+      const svgTurn1 = generateMinimapSvg(trackData, { highlight_turn: 1, highlight_color: '#10b981' });
+      expect(svgTurn1).toMatch(/fill="#e2e8f0"[^>]*>Turn A</);
+      expect(svgTurn1).toMatch(/fill="#10b981"[^>]*>Turn B</);
+    });
   });
 
   describe('StatsPlot.renderTurnViolin', () => {
@@ -225,6 +248,36 @@ describe('stats_plots.js building bricks', () => {
       expect(traces[1].type).toBe('scatter');
       expect(traces[1].y[0]).toBeCloseTo(16.06, 2);
       expect(traces[1].text[0]).toContain('Outlier: +4.200s');
+    });
+
+    it('selects turns using 0-indexed numeric turn_index (0 and 1)', async () => {
+      const container = createMockElement('div');
+      const mockTrackData = {
+        turns: [
+          { name: 'The Hook', start: 46, end: 167 },
+          { name: 'The Dell', start: 553, end: 645 }
+        ]
+      };
+      const mockSessions = [{
+        session_id: 's1',
+        laps: [
+          { lap_num: 1, is_valid: true, turn_times: [10.4, 14.1] },
+          { lap_num: 2, is_valid: true, turn_times: [10.6, 14.3] }
+        ]
+      }];
+
+      global.fetch = vi.fn().mockImplementation((url) => {
+        if (url.includes('/api/track_data')) return Promise.resolve({ ok: true, json: async () => mockTrackData });
+        if (url.includes('/api/telemetry')) return Promise.resolve({ ok: true, json: async () => mockSessions });
+        return Promise.reject(new Error('Unknown URL'));
+      });
+      global.Plotly = { newPlot: vi.fn().mockResolvedValue({}) };
+
+      await StatsPlot.renderTurnViolin(container, { track: 'Llandow', date: '2026-08-02', turn_index: 0 });
+      expect(global.Plotly.newPlot.mock.calls[0][1][0].y).toEqual([10.4, 10.6]);
+
+      await StatsPlot.renderTurnViolin(container, { track: 'Llandow', date: '2026-08-02', turn_index: 1 });
+      expect(global.Plotly.newPlot.mock.calls[1][1][0].y).toEqual([14.1, 14.3]);
     });
   });
 });

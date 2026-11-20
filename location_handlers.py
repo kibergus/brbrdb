@@ -959,7 +959,7 @@ def telemetry_report_content(report_name: str) -> Response:
   document.addEventListener('click', function(e) {
     var sel = '[data-dist], [data-xlim], [data-range], [data-plot-range], [data-map-range], ' +
               '[data-map-focus], [data-center-map], [data-focus-map], [data-focus-range], ' +
-              '[data-zoom-range], [data-lat], [data-lng], [data-turn], [data-turn-number], ' +
+              '[data-zoom-range], [data-lat], [data-lng], [data-turn], ' +
               '[data-laps], [data-laps-a], [data-laps-b], [data-tab], [data-rtab], ' +
               '[data-toggle-plot], [data-open-plot], [data-plots], [data-plot], ' +
               '[data-collapse-side-panel], [data-side-panel], [data-study], [data-overlays], ' +
@@ -981,7 +981,6 @@ def telemetry_report_content(report_name: str) -> Response:
       lng: trigger.dataset.lng,
       zoom: trigger.dataset.zoom,
       turn: trigger.dataset.turn,
-      turnNumber: trigger.dataset.turnNumber,
       laps: trigger.dataset.laps,
       lapsA: trigger.dataset.lapsA,
       lapsB: trigger.dataset.lapsB,

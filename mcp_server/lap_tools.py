@@ -260,10 +260,10 @@ def get_stats_impl(
             })
         else:
             turns = lap_item['turns_def']
-            if not turns or turn_index < 1 or turn_index > len(turns):
+            if not turns or turn_index < 0 or turn_index >= len(turns):
                 continue
 
-            t_idx = turn_index - 1
+            t_idx = turn_index
             t_def = turns[t_idx]
             prev_t_def = turns[(t_idx - 1 + len(turns)) % len(turns)]
             next_t_def = turns[(t_idx + 1) % len(turns)]
@@ -309,7 +309,7 @@ def get_stats_impl(
                 "driver_name": lap_item['driver_name'],
                 "lap": lap_item['lap'],
                 "turn_index": turn_index,
-                "turn_name": t_def.get('name', f"Turn {turn_index}"),
+                "turn_name": t_def.get('name', f"Turn {turn_index + 1}"),
                 "time_s": t_time,
                 "entry_speed_kmh": _round_or_none(turn_entry_sp, 1),
                 "exit_speed_kmh": _round_or_none(turn_exit_sp, 1),
@@ -380,7 +380,7 @@ def get_aggregates_impl(
         if not t_times:
             continue
 
-        turn_stats = get_stats_impl(track, date, session_id, driver_name, turn_index=idx_t + 1)
+        turn_stats = get_stats_impl(track, date, session_id, driver_name, turn_index=idx_t)
         min_speeds = [
             float(ap['min_speed_kmh'])
             for ts in turn_stats
@@ -491,8 +491,6 @@ def _compute_single_driver_pace_summary(
         t['priority'] = rank
 
     turn_bests.sort(key=lambda t: t['turn_index'])
-    for t in turn_bests:
-        t.pop('turn_index', None)
 
     theoretical_best = sum(t['best_s'] for t in turn_bests)
     actual_best = best_lap_obj['time_s']
@@ -570,7 +568,7 @@ def _compute_cross_driver_comparison(
         ref_vmin, ref_entry, ref_exit = _extract_turn_speed_metrics(ref_best_obj, idx_t)
 
         turn_comparison.append({
-            "turn_index": idx_t + 1,
+            "turn_index": idx_t,
             "turn_name": t_name,
             "driver_best_s": round(drv_best_t, 3),
             "driver_median_s": round(drv_med_t, 3),

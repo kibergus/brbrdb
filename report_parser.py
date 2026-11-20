@@ -63,7 +63,8 @@ for instant client-side interactivity:
   Centers/fits the map over the track segment (meters).
 - ``data-focus-range="<min>,<max>"``:
   Sets bottom plot visible range AND centers the map over that track segment.
-- ``data-turn="<index>"``: Selects turn sorting and switches to that turn.
+- ``data-turn="<index>"``: Selects turn sorting and switches to that turn
+  (0-indexed, matching ``state.turn`` and ``get_track_info()['turns']``).
 - ``data-laps="<lap_ids>"``: Changes active lap selection.
 - ``data-laps-a="<lap_ids>"``: Changes Group A lap selection.
 - ``data-laps-b="<lap_ids>"``: Changes Group B lap selection.

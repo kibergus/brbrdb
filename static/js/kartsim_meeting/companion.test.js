@@ -282,7 +282,7 @@ describe('companion.js', () => {
         handleCompanionCommand({
             sessionUrl: '/leagues/kartsim/senior/2026-04-10/lydd',
             dist: 315,
-            turnNumber: 3
+            turn: 2
         });
         expect(assignMock).not.toHaveBeenCalled();
         expect(lapSelection.handleReportTriggerAction).toHaveBeenCalledTimes(1);

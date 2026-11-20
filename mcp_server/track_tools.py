@@ -31,7 +31,7 @@ def get_track_info_impl(track: str, include_geometry: bool = False) -> dict[str,
     Returns track information dictionary with canonical field names:
     - lap_length (meters)
     - sector_end (list of meter boundaries)
-    - turns: list of objects with { name, start, apex, end } (distances in meters)
+    - turns: list of objects with { turn_index, name, start, apex, end } (0-indexed turn_index, distances in meters)
     """
     raw_track_data = db.get_track(track)
     if not raw_track_data:
@@ -63,6 +63,7 @@ def get_track_info_impl(track: str, include_geometry: bool = False) -> dict[str,
                     apex_list = []
 
                 normalized_turns.append({
+                    'turn_index': len(normalized_turns),
                     'name': str(t.get('name', '')),
                     'start': start_val,
                     'apex': apex_list,

@@ -409,7 +409,7 @@ def test_sidecar_mcp_tools_and_websocket_live_sync(
         assert pg_by_id["eeg"]["folder_label"] == "EEG & Load"
         assert pg_by_id["cognition"]["folder"] == "neuro"
 
-        # 3. set_telemetry_view broadcasts 1-indexed turnNumber, study, overlays, and plots
+        # 3. set_telemetry_view broadcasts 0-indexed turn, study, overlays, and plots
         _, _, view_raw = _http_request(
             f"{base_url}/mcp",
             method="POST",
@@ -420,7 +420,7 @@ def test_sidecar_mcp_tools_and_websocket_live_sync(
                 "params": {
                     "name": "set_telemetry_view",
                     "arguments": {
-                        "turn": 3,
+                        "turn": 2,
                         "dist": 316.5,
                         "plots": ["speed", "eeg"],
                         "study": "2026-04-12_eeg",
@@ -435,11 +435,26 @@ def test_sidecar_mcp_tools_and_websocket_live_sync(
         jump_frame = ws.recv_json(timeout=4.0)
         while jump_frame.get("type") == "workspace_sync":
             jump_frame = ws.recv_json(timeout=4.0)
-        assert jump_frame["turnNumber"] == 3
+        assert jump_frame["turn"] == 2
+        assert "turnNumber" not in jump_frame
         assert jump_frame["dist"] == 316.5
         assert jump_frame["study"] == "2026-04-12_eeg"
         assert jump_frame["overlays"] == ["theta_heat"]
         assert jump_frame["tcol"] == "delta_t"
+
+        # 3b. /api/action preserves falsy 0-indexed turn=0 without injecting turnNumber
+        action_status, _, action_raw = _http_request(
+            f"{base_url}/api/action",
+            method="POST",
+            body={"turn": 0, "dist": 12.5},
+        )
+        assert action_status == 200
+        assert json.loads(action_raw.decode("utf-8"))["ok"] is True
+        zero_turn_frame = ws.recv_json(timeout=4.0)
+        while zero_turn_frame.get("type") == "workspace_sync":
+            zero_turn_frame = ws.recv_json(timeout=4.0)
+        assert zero_turn_frame["turn"] == 0
+        assert "turnNumber" not in zero_turn_frame
 
         # 4. Writing a new overlay file triggers automatic 1s watcher workspace_sync broadcast
         ov_dir = studies_dir / "2026-04-12_eeg" / "overlays"

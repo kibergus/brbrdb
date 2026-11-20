@@ -84,11 +84,14 @@ def test_get_track_info_success() -> None:
     assert "geojson" not in info
 
     t1 = info["turns"][0]
+    assert t1["turn_index"] == 0
     assert t1["name"] == "1"
     assert isinstance(t1["start"], float)
     assert isinstance(t1["apex"], list)
     assert isinstance(t1["end"], float)
     assert t1["start"] < t1["end"]
+    if len(info["turns"]) > 1:
+        assert info["turns"][1]["turn_index"] == 1
 
     info_with_geom = server.get_track_info("Lydd", include_geometry=True)
     assert "center_line" in info_with_geom
@@ -245,15 +248,17 @@ def test_get_stats_whole_lap() -> None:
 
 
 def test_get_stats_turn_index() -> None:
-    stats = json.loads(server.get_stats(track="Lydd", date="2026-07-12", turn_index=1))
+    stats = json.loads(server.get_stats(track="Lydd", date="2026-07-12", turn_index=0))
     assert isinstance(stats, list)
     if stats:
         st = stats[0]
-        assert st["turn_index"] == 1
+        assert st["turn_index"] == 0
         assert "turn_name" in st
         assert "time_s" in st
         assert "apexes" in st
         assert isinstance(st["apexes"], list)
+    assert json.loads(server.get_stats(track="Lydd", date="2026-07-12", turn_index=-1)) == []
+    assert json.loads(server.get_stats(track="Lydd", date="2026-07-12", turn_index=999)) == []
 
 
 def test_get_aggregates() -> None:
@@ -271,6 +276,8 @@ def test_get_pace_summary() -> None:
     assert "total_delta_s" in pace
     assert "turns" in pace
     assert isinstance(pace["turns"], list)
+    if pace["turns"]:
+        assert [t["turn_index"] for t in pace["turns"]] == list(range(len(pace["turns"])))
 
 
 def test_get_trajectory_plot() -> None:
@@ -669,6 +676,7 @@ def test_get_pace_summary_multi_driver_and_reference(tmp_path: Path, monkeypatch
     assert cross["reference_best_lap"]["lap_time_s"] == pytest.approx(9.5, abs=0.01)
     assert cross["total_best_lap_gap_s"] == pytest.approx(1.3, abs=0.01)
     assert len(cross["turn_comparison"]) == 2
+    assert {tc["turn_index"] for tc in cross["turn_comparison"]} == {0, 1}
     for tc in cross["turn_comparison"]:
         assert tc["best_lap_delta_s"] > 0
         assert tc["median_delta_s"] > 0
@@ -1157,13 +1165,14 @@ def test_get_stats_and_aggregates_nan_handling_and_steering(monkeypatch: pytest.
 
     monkeypatch.setattr(lap_tools, "_load_all_telemetry_laps", lambda *args, **kwargs: laps_fixture)
 
-    stats_json = server.get_stats(track="TestTrack", turn_index=1)
+    stats_json = server.get_stats(track="TestTrack", turn_index=0)
 
     def _reject_nonfinite(const: str) -> None:
         raise ValueError(f"Non-standard JSON constant: {const}")
 
     stats = json.loads(stats_json, parse_constant=_reject_nonfinite)
     assert len(stats) == 2
+    assert stats[0]["turn_index"] == 0
 
     # Lap 1 has finite samples around NaNs: interpolated speeds and apex min/max must be finite.
     assert stats[0]["entry_speed_kmh"] == 51.7
@@ -1293,6 +1302,7 @@ def test_get_pace_summary_day_wide_matches_single_session_lap_numbers(
     assert day_wide["actual_best_s"] == pytest.approx(single["actual_best_s"], abs=0.001)
     assert day_wide["actual_best_session"] == "18_06_practice_driver_a"
     assert day_wide["session_id"] == "18_06_practice"
+    assert [t["turn_index"] for t in day_wide["turns"]] == [0, 1]
     assert [t["best_lap"] for t in day_wide["turns"]] == [4, 4]
     assert [t["best_session"] for t in day_wide["turns"]] == ["18_06_practice_driver_a", "18_06_practice_driver_a"]
 
@@ -1344,7 +1354,9 @@ def test_get_stats_canonical_session_id(tmp_path: Path, monkeypatch: pytest.Monk
     assert whole[0]["session_id"] == "18_06_practice"
 
     per_turn = json.loads(
-        server.get_stats(track="Willow Springs Reverse", date="2026-11-16", session_id="18_06_practice", turn_index=1)
+        server.get_stats(track="Willow Springs Reverse", date="2026-11-16", session_id="18_06_practice", turn_index=0)
     )
     assert len(per_turn) >= 1
     assert per_turn[0]["session_id"] == "18_06_practice"
+    assert per_turn[0]["turn_index"] == 0
+    assert per_turn[0]["turn_name"] == "Hairpin 1"

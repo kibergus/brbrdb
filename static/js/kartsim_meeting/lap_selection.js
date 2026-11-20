@@ -2216,11 +2216,9 @@ export function maybeNavigateToSessionUrl(data) {
     if (data.dist !== undefined && data.dist !== null && !parsedTarget.searchParams.has('dist')) {
         parsedTarget.searchParams.set('dist', String(data.dist));
     }
-    if (data.turnNumber !== undefined && data.turnNumber !== null && !parsedTarget.searchParams.has('turn')) {
-        const tIdx = Math.max(0, parseInt(data.turnNumber, 10) - 1);
-        if (!isNaN(tIdx)) parsedTarget.searchParams.set('turn', String(tIdx));
-    } else if (data.turn !== undefined && data.turn !== null && !parsedTarget.searchParams.has('turn')) {
-        parsedTarget.searchParams.set('turn', String(data.turn));
+    if (data.turn !== undefined && data.turn !== null && data.turn !== '' && !parsedTarget.searchParams.has('turn')) {
+        const tIdx = parseInt(data.turn, 10);
+        if (!isNaN(tIdx) && tIdx >= 0) parsedTarget.searchParams.set('turn', String(tIdx));
     }
     if (data.plots !== undefined && !parsedTarget.searchParams.has('plots')) {
         const pl = Array.isArray(data.plots) ? data.plots.join(',') : String(data.plots || '');
@@ -2273,16 +2271,11 @@ export function handleReportTriggerAction(data) {
         (isReportMode && state.trajectoryColorMode && (hasExplicitLaps || hasExplicitDist || hasExplicitXRange || hasExplicitMapFocus))
     );
 
-    // Resolve turn index (turnNumber is 1-indexed from MCP/companion; turn is 0-indexed)
+    // Resolve 0-indexed turn index
     let resolvedTurnIdx = null;
-    if (data.turnNumber !== undefined && data.turnNumber !== null && data.turnNumber !== '') {
-        const turnNum = parseInt(data.turnNumber, 10);
-        if (!isNaN(turnNum)) {
-            resolvedTurnIdx = Math.max(0, turnNum - 1);
-        }
-    } else if (data.turn !== undefined && data.turn !== null && data.turn !== '') {
+    if (data.turn !== undefined && data.turn !== null && data.turn !== '') {
         const turnIdx = parseInt(data.turn, 10);
-        if (!isNaN(turnIdx)) {
+        if (!isNaN(turnIdx) && turnIdx >= 0) {
             resolvedTurnIdx = turnIdx;
         }
     }
@@ -2590,7 +2583,7 @@ export function initReportInteractions() {
                                    event.data.collapseSidePanel !== undefined || event.data.sidePanel !== undefined ||
                                    event.data.study !== undefined || event.data.overlays !== undefined ||
                                    event.data.toggleOverlay !== undefined || event.data.openPlot !== undefined ||
-                                   event.data.turn !== undefined || event.data.turnNumber !== undefined ||
+                                   event.data.turn !== undefined ||
                                    event.data.tcol !== undefined || event.data.trajectoryColor !== undefined ||
                                    event.data.mapType !== undefined ||
                                    event.data.sessionUrl !== undefined || event.data.url !== undefined;
@@ -2607,7 +2600,7 @@ export function initReportInteractions() {
                 const trigger = e.target.closest(
                     '[data-dist], [data-xlim], [data-range], [data-plot-range], [data-map-range], ' +
                     '[data-map-focus], [data-center-map], [data-focus-map], [data-focus-range], [data-zoom-range], ' +
-                    '[data-lat], [data-lng], [data-turn], [data-turn-number], [data-laps], [data-laps-a], [data-laps-b], ' +
+                    '[data-lat], [data-lng], [data-turn], [data-laps], [data-laps-a], [data-laps-b], ' +
                     '[data-tab], [data-rtab], [data-toggle-plot], [data-open-plot], [data-plots], [data-plot], ' +
                     '[data-collapse-side-panel], [data-side-panel], [data-study], [data-overlays], [data-toggle-overlay], ' +
                     '[data-tcol], [data-trajectory-color], [data-map-type]'
@@ -2622,7 +2615,6 @@ export function initReportInteractions() {
                     lng: trigger.dataset.lng,
                     zoom: trigger.dataset.zoom,
                     turn: trigger.dataset.turn,
-                    turnNumber: trigger.dataset.turnNumber,
                     laps: trigger.dataset.laps,
                     lapsA: trigger.dataset.lapsA,
                     lapsB: trigger.dataset.lapsB,

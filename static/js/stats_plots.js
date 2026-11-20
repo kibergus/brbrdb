@@ -266,7 +266,7 @@ export function generateMinimapSvg(trackData, options) {
   var highlightTurnIdx = -1;
   if (options.highlight_turn !== undefined && options.highlight_turn !== null) {
     if (typeof options.highlight_turn === 'number') {
-      highlightTurnIdx = options.highlight_turn - 1;
+      highlightTurnIdx = options.highlight_turn;
     } else {
       var searchTurn = String(options.highlight_turn).toLowerCase().replace(/^turn\s+/, '');
       for (var tIdx = 0; tIdx < turns.length; tIdx++) {
@@ -514,7 +514,7 @@ export var StatsPlot = {
       var targetTurnIdx = -1;
 
       if (options.turn_index !== undefined && options.turn_index !== null) {
-        targetTurnIdx = Number(options.turn_index) - 1;
+        targetTurnIdx = Number(options.turn_index);
       } else if (options.turn_name) {
         var searchName = String(options.turn_name).toLowerCase().replace(/^turn\s+/, '');
         for (var i = 0; i < turns.length; i++) {

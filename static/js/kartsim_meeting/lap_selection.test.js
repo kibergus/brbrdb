@@ -1560,12 +1560,15 @@ describe('handleReportTriggerAction companion extensions', () => {
         });
     });
 
-    it('maps 1-indexed turnNumber to 0-indexed currentTurnIdx while keeping turn 0-indexed', () => {
-        handleReportTriggerAction({ turnNumber: 3 });
+    it('resolves 0-indexed turn to currentTurnIdx including turn=0 and ignores negative values', () => {
+        handleReportTriggerAction({ turn: 0 });
+        expect(state.currentTurnIdx).toBe(0);
+
+        handleReportTriggerAction({ turn: 2 });
         expect(state.currentTurnIdx).toBe(2);
 
-        handleReportTriggerAction({ turn: 1 });
-        expect(state.currentTurnIdx).toBe(1);
+        handleReportTriggerAction({ turn: -1 });
+        expect(state.currentTurnIdx).toBe(2);
     });
 
     it('handles openPlot idempotently without toggling off an already open plot, and applies tcol & mapType', () => {
@@ -1605,7 +1608,7 @@ describe('handleReportTriggerAction companion extensions', () => {
             study: '2026-04-12_eeg',
             overlays: ['blink_heatmap', 'blink_events'],
             dist: 205,
-            turnNumber: 3,
+            turn: 2,
             lapsA: ['sess-14'],
             plots: ['speed', 'eeg']
         });
@@ -1620,6 +1623,14 @@ describe('handleReportTriggerAction companion extensions', () => {
         expect(navUrl).toContain('turn=2');
         expect(navUrl).toContain('speed=1');
         expect(navUrl).toContain('plots=eeg');
+
+        assignMock.mockClear();
+        handleReportTriggerAction({
+            sessionUrl: '/telemetry/kartsim/senior/2026-04-12/buckmore_park',
+            turn: 0
+        });
+        expect(assignMock).toHaveBeenCalledTimes(1);
+        expect(assignMock.mock.calls[0][0]).toContain('turn=0');
     });
 });
 

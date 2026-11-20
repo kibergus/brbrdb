@@ -111,8 +111,8 @@ def list_sessions(
 def get_track_info(track: str, include_geometry: bool = False) -> dict[str, Any]:
     """
     Returns track metadata including lap length, sector boundaries, and named turn definitions
-    with distances along the lap. This is the primary reference for interpreting distance-based
-    tool parameters.
+    (each with a 0-indexed `turn_index` and distances along the lap). This is the primary
+    reference for interpreting distance-based and turn-indexed tool parameters.
 
     Parameters:
     - track: Track name (e.g. "Lydd", "Lydd Karting 2026", "Buckmore Park")
@@ -259,7 +259,7 @@ def get_stats(
     - date: ISO date filter
     - session_id: Restrict to specific session
     - driver_name: Filter by driver name
-    - turn_index: The turn index for which stats should be returned (1-indexed). Omit for whole lap.
+    - turn_index: The 0-indexed turn index into get_track_info()['turns'] (0 = first turn). Omit for whole lap.
     - percentile_center: Return laps within ±percentile_half_width of this percentile (0-100)
     - percentile_half_width: Half-width of percentile band (default 5.0)
 
@@ -318,10 +318,11 @@ def get_pace_summary(
 ) -> dict[str, Any]:
     """
     Returns a structured summary of the theoretical vs. actual best lap for a session or day,
-    including per-turn deltas and prioritized improvement opportunities.
+    including per-turn deltas (with 0-indexed `turn_index`) and prioritized improvement opportunities.
 
     When `reference_driver_name` (or `reference_lap`) is provided, computes a per-turn cross-driver
-    benchmark (`turn_comparison`) between `driver_name` and `reference_driver_name`.
+    benchmark (`turn_comparison`) between `driver_name` and `reference_driver_name` (each entry
+    includes a 0-indexed `turn_index`).
     When `driver_name` is omitted on a multi-driver session, returns per-driver summaries (`drivers`)
     and automatic cross-driver comparisons against the fastest driver (`comparisons`).
 

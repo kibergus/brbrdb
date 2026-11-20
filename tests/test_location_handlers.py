@@ -1037,8 +1037,9 @@ def test_telemetry_report_content_view() -> None:
         assert "katex.min.js" in html
         assert "renderMathInElement" in html
         assert "window.parent.postMessage" in html
-        assert "data-turn-number" in html
-        assert "turnNumber" in html
+        assert "data-turn" in html
+        assert "data-turn-number" not in html
+        assert "turnNumber" not in html
         assert "data-open-plot" in html
         assert "data-tcol" in html
 
@@ -1051,8 +1052,9 @@ def test_telemetry_report_content_view() -> None:
         assert "katex.min.css" in html
         assert "renderMathInElement" in html
         assert "window.parent.postMessage" in html
-        assert "data-turn-number" in html
-        assert "turnNumber" in html
+        assert "data-turn" in html
+        assert "data-turn-number" not in html
+        assert "turnNumber" not in html
         assert "data-open-plot" in html
         assert "data-tcol" in html
 
