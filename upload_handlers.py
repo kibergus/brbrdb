@@ -939,11 +939,8 @@ def process_telemetry_derivative_data(
         turns = track_info.get('turns', [])
         sector_end = track_info.get('sector_end', [])
 
-        lap_col = _telemetry_native.detect_lap_crossings(
+        lap_col, lap_distance_m = _telemetry_native.match_track_laps_and_distances(
             lat_arr, lon_arr, cl_lat, cl_lon, cl_dist, lap_length
-        )
-        lap_distance_m = _telemetry_native.interpolate_lap_distances(
-            lat_arr, lon_arr, lap_col, cl_lat, cl_lon, cl_dist, lap_length
         )
     else:
         for i in range(len(records)):
@@ -2200,11 +2197,8 @@ def process_telemetry_summary_from_columns(
         turns = track_info.get('turns', [])
         sector_end = track_info.get('sector_end', [])
 
-        lap_col = _telemetry_native.detect_lap_crossings(
+        lap_col, lap_distance_m = _telemetry_native.match_track_laps_and_distances(
             lat_arr, lon_arr, cl_lat, cl_lon, cl_dist, lap_length
-        )
-        lap_distance_m = _telemetry_native.interpolate_lap_distances(
-            lat_arr, lon_arr, lap_col, cl_lat, cl_lon, cl_dist, lap_length
         )
     else:
         if 'Lap' in cols:

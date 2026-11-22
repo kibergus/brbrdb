@@ -586,7 +586,7 @@ def _deps_track_lap_indexing(
     })
 
 
-@register_calculator('track_lap_indexing', version=1, deps_fn=_deps_track_lap_indexing)
+@register_calculator('track_lap_indexing', version=2, deps_fn=_deps_track_lap_indexing)
 def _calc_track_lap_indexing(ctx: CalculatorContext) -> list[str]:
     lat_arr = ctx.derived_cols.get('Latitude', ctx.primary_cols.get('Latitude'))
     lon_arr = ctx.derived_cols.get('Longitude', ctx.primary_cols.get('Longitude'))
@@ -617,11 +617,8 @@ def _calc_track_lap_indexing(ctx: CalculatorContext) -> list[str]:
         cl_lon = np.array([p['lon'] for p in centerline], dtype=np.float64)
         cl_dist = np.array([p['dist'] for p in centerline], dtype=np.float64)
         lap_length = float(ctx.track_info.get('lap_length', 1000.0))
-        lap_col_int = _telemetry_native.detect_lap_crossings(
+        lap_col_int, lap_dist_m = _telemetry_native.match_track_laps_and_distances(
             lat_arr, lon_arr, cl_lat, cl_lon, cl_dist, lap_length
-        )
-        lap_dist_m = _telemetry_native.interpolate_lap_distances(
-            lat_arr, lon_arr, lap_col_int, cl_lat, cl_lon, cl_dist, lap_length
         )
         lap_col = lap_col_int.astype(np.float64)
     else:

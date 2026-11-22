@@ -30,6 +30,7 @@ import pandas as pd
 import pytest
 from werkzeug.exceptions import BadRequest, NotFound
 import app
+import _telemetry_native
 import telemetry_brtc
 import telemetry_store
 import upload_handlers
@@ -3714,3 +3715,237 @@ def test_brt1_large_68_channel_upload_with_preexisting_and_abort_cleanup(tmp_pat
         assert resp_empty.status_code == 400
 
     assert not (tel_dir / f'{empty_stem}.active').exists()
+
+
+def _meters_loop_to_centerline(
+    waypoints_xy: list[tuple[float, float]],
+    step_m: float = 2.0,
+    close_gap_m: float = 0.0,
+    lat0: float = 53.0,
+    lon0: float = -0.66,
+) -> tuple[list[dict[str, float]], float]:
+    """Build a dense GPS centerline dict list and total lap_length from meter waypoints."""
+    m_lat = 111320.0
+    m_lon = 111320.0 * math.cos(math.radians(lat0))
+    pts_xy: list[tuple[float, float]] = []
+    dists: list[float] = []
+    acc = 0.0
+    n_wp = len(waypoints_xy)
+    for idx in range(n_wp):
+        ax, ay = waypoints_xy[idx]
+        bx, by = waypoints_xy[(idx + 1) % n_wp]
+        seg_len = math.hypot(bx - ax, by - ay)
+        n_steps = max(1, int(round(seg_len / step_m)))
+        for s in range(n_steps):
+            frac = s / n_steps
+            px = ax + frac * (bx - ax)
+            py = ay + frac * (by - ay)
+            if idx == n_wp - 1 and close_gap_m > 0.0 and (1.0 - frac) * seg_len < close_gap_m:
+                continue
+            pts_xy.append((px, py))
+            dists.append(acc + frac * seg_len)
+        acc += seg_len
+
+    cl = [
+        {
+            'lat': lat0 + py / m_lat,
+            'lon': lon0 + px / m_lon,
+            'dist': d,
+        }
+        for (px, py), d in zip(pts_xy, dists)
+    ]
+    return cl, acc
+
+
+def test_viterbi_bridge_self_intersection_and_edge_cases() -> None:
+    """Verify Viterbi track matching handles bridges, starting on bridge, reverse driving, NaNs, and S/F jitter."""
+    lat0, lon0 = 53.0, -0.66
+    m_lat = 111320.0
+    m_lon = 111320.0 * math.cos(math.radians(lat0))
+
+    # 1. Orthogonal figure-8 bridge where branches at (0, 0) are at dist ~60 m and ~980 m (> 0.5 * lap_length)
+    waypoints = [
+        (-60.0, 0.0),
+        (260.0, 0.0),
+        (260.0, -200.0),
+        (0.0, -200.0),
+        (0.0, 60.0),
+        (-60.0, 60.0),
+    ]
+    cl, lap_len = _meters_loop_to_centerline(waypoints, step_m=2.0, lat0=lat0, lon0=lon0)
+    cl_lat = np.array([p['lat'] for p in cl], dtype=np.float64)
+    cl_lon = np.array([p['lon'] for p in cl], dtype=np.float64)
+    cl_dist = np.array([p['dist'] for p in cl], dtype=np.float64)
+
+    # Construct 2 full laps with deliberate 1.5 m racing-line offset toward the crossing branch at (0, 0):
+    # - Along Eastward leg y=0 (x in [-40, 40]), offset y = -1.5 m (at x=0, wrong Northward leg has dist 0 m!)
+    # - Along Northward leg x=0 (y in [-40, 40]), offset x = +1.5 m (at y=0, wrong Eastward leg has dist 0 m!)
+    lap_pts_xy: list[tuple[float, float]] = []
+    for idx in range(len(waypoints)):
+        ax, ay = waypoints[idx]
+        bx, by = waypoints[(idx + 1) % len(waypoints)]
+        seg_len = math.hypot(bx - ax, by - ay)
+        n_steps = max(1, int(round(seg_len / 2.5)))
+        for s in range(n_steps):
+            frac = s / n_steps
+            px = ax + frac * (bx - ax)
+            py = ay + frac * (by - ay)
+            if idx == 0 and -40.0 <= px <= 40.0:
+                py -= 1.5
+            elif idx == 3 and -40.0 <= py <= 40.0:
+                px += 1.5
+            lap_pts_xy.append((px, py))
+
+    two_laps_xy = lap_pts_xy + lap_pts_xy
+    drv_lat = np.array([lat0 + py / m_lat for _, py in two_laps_xy], dtype=np.float64)
+    drv_lon = np.array([lon0 + px / m_lon for px, _ in two_laps_xy], dtype=np.float64)
+
+    laps, dists = _telemetry_native.match_track_laps_and_distances(
+        drv_lat, drv_lon, cl_lat, cl_lon, cl_dist, lap_len
+    )
+    assert list(np.unique(laps)) == [1, 2]
+    for lnum in (1, 2):
+        d_lap = dists[laps == lnum]
+        assert np.all(np.abs(np.diff(d_lap)) < 10.0), f'Unexpected jump on lap {lnum}'
+
+    # Compatibility wrappers must return identical results
+    assert np.array_equal(
+        laps, _telemetry_native.detect_lap_crossings(drv_lat, drv_lon, cl_lat, cl_lon, cl_dist, lap_len)
+    )
+    assert np.allclose(
+        dists,
+        _telemetry_native.interpolate_lap_distances(drv_lat, drv_lon, laps, cl_lat, cl_lon, cl_dist, lap_len),
+    )
+
+    # 2. Starting directly ON the bridge (i=0 at x=0, y=-1.5 moving East -> ~60 m, not ~980 m)
+    start_on_bridge_xy = [
+        (float(x), -1.5) for x in np.arange(0.0, 120.0, 2.0)
+    ]
+    sob_lat = np.array([lat0 + py / m_lat for _, py in start_on_bridge_xy], dtype=np.float64)
+    sob_lon = np.array([lon0 + px / m_lon for px, _ in start_on_bridge_xy], dtype=np.float64)
+    sob_laps, sob_dists = _telemetry_native.match_track_laps_and_distances(
+        sob_lat, sob_lon, cl_lat, cl_lon, cl_dist, lap_len
+    )
+    assert np.all(sob_laps == 1)
+    assert 55.0 <= sob_dists[0] <= 65.0
+    assert np.all(np.diff(sob_dists) > 0.0)
+
+    # 3. Driving backwards across the bridge (Westward along y=-1.5)
+    rev_xy = [(float(x), -1.5) for x in np.arange(50.0, -55.0, -2.0)]
+    rev_lat = np.array([lat0 + py / m_lat for _, py in rev_xy], dtype=np.float64)
+    rev_lon = np.array([lon0 + px / m_lon for px, _ in rev_xy], dtype=np.float64)
+    _, rev_dists = _telemetry_native.match_track_laps_and_distances(
+        rev_lat, rev_lon, cl_lat, cl_lon, cl_dist, lap_len
+    )
+    assert np.all(rev_dists < 200.0)
+    assert np.all(np.abs(np.diff(rev_dists)) < 10.0)
+
+    # 4. Single-sample NaN gap right on the bridge + genuine mid-session teleport
+    gap_lat = drv_lat[:len(lap_pts_xy)].copy()
+    gap_lon = drv_lon[:len(lap_pts_xy)].copy()
+    bridge_idx = 24  # ~60 m mark right over the bridge
+    gap_lat[bridge_idx] = np.nan
+    gap_lon[bridge_idx] = np.nan
+    # Genuine teleport from x~150 to Northward leg (x=0, y=-50) for the last 20 samples
+    tele_pts = [(0.0, float(y)) for y in np.linspace(-50.0, -10.0, 20)]
+    gap_lat[-20:] = np.array([lat0 + py / m_lat for _, py in tele_pts])
+    gap_lon[-20:] = np.array([lon0 + px / m_lon for px, _ in tele_pts])
+    _, gap_dists = _telemetry_native.match_track_laps_and_distances(
+        gap_lat, gap_lon, cl_lat, cl_lon, cl_dist, lap_len
+    )
+    assert np.isnan(gap_dists[bridge_idx])
+    assert abs(gap_dists[bridge_idx + 1] - gap_dists[bridge_idx - 1]) < 10.0
+    assert 920.0 <= gap_dists[-1] <= 980.0
+
+    # 5. Parallel overpass (~1.2 m apart) where driver is closer to wrong parallel branch
+    par_wp = [
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 80.0),
+        (0.0, 80.0),
+        (0.0, 1.2),
+        (100.0, 1.2),
+        (100.0, -80.0),
+        (0.0, -80.0),
+    ]
+    pcl, plap_len = _meters_loop_to_centerline(par_wp, step_m=2.0, lat0=lat0, lon0=lon0)
+    pcl_lat = np.array([p['lat'] for p in pcl], dtype=np.float64)
+    pcl_lon = np.array([p['lon'] for p in pcl], dtype=np.float64)
+    pcl_dist = np.array([p['dist'] for p in pcl], dtype=np.float64)
+    # Drive along first straight (y=0) shifted +0.8 m toward the parallel return straight (y=1.2, only 0.4 m away!)
+    p_xy = [(float(x), 0.8 if 20.0 <= x <= 80.0 else 0.0) for x in np.arange(0.0, 100.0, 2.0)]
+    p_lat = np.array([lat0 + py / m_lat for _, py in p_xy], dtype=np.float64)
+    p_lon = np.array([lon0 + px / m_lon for px, _ in p_xy], dtype=np.float64)
+    _, p_dists = _telemetry_native.match_track_laps_and_distances(
+        p_lat, p_lon, pcl_lat, pcl_lon, pcl_dist, plap_len
+    )
+    assert np.all(p_dists <= 105.0)
+    assert np.all(np.abs(np.diff(p_dists)) < 10.0)
+
+
+def test_viterbi_open_loop_sf_wobble_shortcut_and_real_pfi_bridge() -> None:
+    """Verify open-loop S/F closing, S/F jitter wobble, mid-lap shortcut + S/F, and real PFI Litchfield Bridge."""
+    lat0, lon0 = 53.0, -0.66
+    m_lat = 111320.0
+    m_lon = 111320.0 * math.cos(math.radians(lat0))
+
+    # Open-loop square track where cl[-1] stops 4 m before cl[0]
+    sq_wp = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+    cl, lap_len = _meters_loop_to_centerline(sq_wp, step_m=2.0, close_gap_m=4.0, lat0=lat0, lon0=lon0)
+    assert cl[-1]['dist'] < lap_len - 2.0
+    cl_lat = np.array([p['lat'] for p in cl], dtype=np.float64)
+    cl_lon = np.array([p['lon'] for p in cl], dtype=np.float64)
+    cl_dist = np.array([p['dist'] for p in cl], dtype=np.float64)
+
+    # S/F wobble right around (0, 0): L-0.2 -> +0.2 -> L-0.2 -> +0.3, then continue lap,
+    # then take a mid-lap shortcut (>0.5*L forward jump from ~60m to ~320m), then cross S/F to lap 2.
+    pts_xy = [
+        (0.0, 0.2),   # L - 0.2
+        (0.2, 0.0),   # +0.2
+        (0.0, 0.2),   # L - 0.2 (backwards wobble across S/F)
+        (0.3, 0.0),   # +0.3
+    ]
+    pts_xy.extend([(float(x), 0.0) for x in np.arange(4.0, 62.0, 4.0)])     # 4m .. 60m
+    pts_xy.extend([(0.0, float(y)) for y in np.arange(80.0, 0.0, -4.0)])   # 320m .. 396m (shortcut from 60m -> 320m)
+    pts_xy.extend([(float(x), 0.0) for x in np.arange(0.0, 44.0, 4.0)])    # cross S/F into Lap 2 (0m .. 40m)
+
+    d_lat = np.array([lat0 + py / m_lat for _, py in pts_xy], dtype=np.float64)
+    d_lon = np.array([lon0 + px / m_lon for px, _ in pts_xy], dtype=np.float64)
+    laps, dists = _telemetry_native.match_track_laps_and_distances(
+        d_lat, d_lon, cl_lat, cl_lon, cl_dist, lap_len
+    )
+    # Wobble at S/F must stay Lap 2 without creating a spurious Lap 3; shortcut must not swallow the real S/F crossing
+    assert list(np.unique(laps)) == [1, 2, 3]
+    assert laps[0] == 1
+    assert np.all(laps[1:39] == 2)
+    assert np.all(laps[39:] == 3)
+    assert dists[38] == pytest.approx(396.0, abs=0.5)
+    assert dists[39] == pytest.approx(0.0, abs=0.1)
+    assert dists[-1] == pytest.approx(40.0, abs=0.5)
+
+    # Real PFI centerline test: 2 full laps with 1.5 m lateral offset through Litchfield Bridge (~152 m & ~353 m)
+    track_data = db.get_track('PFI')
+    assert track_data is not None and track_data.get('center_line')
+    pfi_cl = track_data['center_line']
+    pfi_lat = np.array([p['lat'] for p in pfi_cl], dtype=np.float64)
+    pfi_lon = np.array([p['lon'] for p in pfi_cl], dtype=np.float64)
+    pfi_dist = np.array([p['dist'] for p in pfi_cl], dtype=np.float64)
+    pfi_len = float(track_data['lap_length'])
+
+    sub_lat = pfi_lat[::3]
+    sub_lon = pfi_lon[::3]
+    sub_dist = pfi_dist[::3]
+    offset_lat = sub_lat.copy()
+    # Apply ~1.5 m lateral offset around the bridge crossings so static nearest-vertex fails
+    bridge_mask = ((sub_dist >= 140.0) & (sub_dist <= 165.0)) | ((sub_dist >= 340.0) & (sub_dist <= 365.0))
+    offset_lat[bridge_mask] += 1.5 / m_lat
+
+    two_lat = np.concatenate([offset_lat, offset_lat])
+    two_lon = np.concatenate([sub_lon, sub_lon])
+    pfi_laps, pfi_dists = _telemetry_native.match_track_laps_and_distances(
+        two_lat, two_lon, pfi_lat, pfi_lon, pfi_dist, pfi_len
+    )
+    assert list(np.unique(pfi_laps)) == [1, 2]
+    for lnum in (1, 2):
+        d_lap = pfi_dists[pfi_laps == lnum]
+        assert np.all(np.abs(np.diff(d_lap)) < 10.0), f'Bridge jump detected on PFI lap {lnum}'

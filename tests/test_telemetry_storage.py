@@ -1816,6 +1816,48 @@ def test_read_brt1_segment_header_and_selective_vectorized_decode(tmp_path: Path
     assert sel_names == ['Time', 'x', 'z']
     assert set(sel_scales.keys()) == {'Time', 'x', 'z'}
     assert set(sel_cols.keys()) == {'Time', 'x', 'z'}
-    np.testing.assert_allclose(sel_cols['Time'], full_cols['Time'], atol=1e-12)
+    assert np.allclose(sel_cols['Time'], full_cols['Time'], atol=1e-12)
     np.testing.assert_allclose(sel_cols['x'], full_cols['x'], atol=1e-12)
     np.testing.assert_allclose(sel_cols['z'], full_cols['z'], atol=1e-12)
+
+
+def test_track_lap_indexing_v2_provenance_and_staleness() -> None:
+    """Verify track_lap_indexing is bumped to v2 and marks v1 manifests stale."""
+    n = 12
+    t_arr = np.linspace(0.0, 1.1, n, dtype=np.float64)
+    lat_arr = np.full(n, 53.0, dtype=np.float64)
+    lon_arr = np.linspace(-0.66, -0.659, n, dtype=np.float64)
+    track_info: dict[str, Any] = {
+        'track_name': 'Synthetic Track',
+        'lap_length': 100.0,
+        'center_line': [
+            {'lat': 53.0, 'lon': -0.66, 'dist': 0.0},
+            {'lat': 53.0, 'lon': -0.659, 'dist': 60.0},
+            {'lat': 53.0004, 'lon': -0.6595, 'dist': 80.0},
+        ],
+    }
+    prim_cols = {'Time': t_arr, 'Latitude': lat_arr, 'Longitude': lon_arr}
+    meta: dict[str, Any] = {'league': 'kartsim', 'track_name': 'Synthetic Track'}
+
+    d_cols, _, _, provenance = telemetry_calculators.compute_derived_columns_and_laps(
+        primary_cols=prim_cols,
+        metadata=meta,
+        track_info=track_info,
+    )
+    assert provenance['track_lap_indexing']['version'] == 2
+    assert 'Lap' in d_cols and 'Lap Distance' in d_cols
+
+    derived_man = {'row_count': n, 'calculators': provenance}
+    assert telemetry_calculators.is_derived_manifest_fresh(derived_man, n, meta, track_info, {})
+
+    stale_man = {
+        'row_count': n,
+        'calculators': {
+            **provenance,
+            'track_lap_indexing': {
+                **provenance['track_lap_indexing'],
+                'version': 1,
+            },
+        },
+    }
+    assert not telemetry_calculators.is_derived_manifest_fresh(stale_man, n, meta, track_info, {})

@@ -198,7 +198,7 @@ flowchart TD
 Extract derivative calculations out of `upload_handlers.py` into a declarative `telemetry_calculators.py` registry:
 
 1. **`sim_local_to_gps` (`v1`)**: Simulator `(x, z)` + `track.origin` $\rightarrow$ `Latitude`, `Longitude` (when raw GPS is absent).
-2. **`track_lap_indexing` (`v1`)**: `Latitude`, `Longitude`, `Time` + `track_centerline_sha256` $\rightarrow$ `Lap`, `Lap Distance`, `laps[]` (`start_idx`, `end_idx`, `sector_times`, `turn_times`).
+2. **`track_lap_indexing` (`v2`)**: `Latitude`, `Longitude`, `Time` + `track_centerline_sha256` $\rightarrow$ `Lap`, `Lap Distance`, `laps[]` (`start_idx`, `end_idx`, `sector_times`, `turn_times`).
 3. **`sim_local_quat_to_ned` (`v1`)**: `Local Ori Quat X/Y/Z/W` / `Local Cam Quat X/Y/Z/W` (`Game NED + FRD`) + `track.origin` yaw correction $\rightarrow$ Geodetic `Ori Quat X/Y/Z/W` / `Cam Quat X/Y/Z/W` (`True WGS84 NED + FRD`).
 4. **`sim_quat_kinematics` (`v2`)**: Geodetic `Ori Quat X/Y/Z/W` (`NED + FRD`), `Toe FL/FR` $\rightarrow$ `Kart Heading`, `Yaw`, `Slip Angle Rear`, `Slip Angle Front`.
 5. **`gaze_kinematics` (`v4`)**: Geodetic `Cam Quat X/Y/Z/W` (`NED + FRD`) + `tobii_gaze` `Gaze X`/`Gaze Y` + `camera_projection` $\rightarrow$ `Gaze Heading`, `Gaze Yaw Offset`, `Gaze Pitch`.

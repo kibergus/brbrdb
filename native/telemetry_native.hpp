@@ -61,6 +61,24 @@ std::string process_telemetry_channel(
     bool has_ref
 );
 
+struct TrackMatchResult {
+    std::vector<int> lap_col;
+    std::vector<double> lap_distance_m;
+};
+
+// Jointly matches telemetry points to track centerline using Sparse-Candidate Viterbi
+// map matching and detects start/finish lap crossings in a single pass.
+TrackMatchResult match_track_laps_and_distances(
+    const double* lat_arr,
+    const double* lon_arr,
+    size_t N,
+    const double* cl_lat,
+    const double* cl_lon,
+    const double* cl_dist,
+    size_t M,
+    double lap_length
+);
+
 // Detects lap crossings by projecting onto the track centerline and monitoring wrap-arounds.
 // Returns lap number for each point (1-based, starting at 1, incrementing at each crossing).
 std::vector<int> detect_lap_crossings(

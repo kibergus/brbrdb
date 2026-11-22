@@ -105,6 +105,47 @@ PYBIND11_MODULE(_telemetry_native, m) {
     py::arg("has_ref") = false,
     "Process CSV channel directly into encoded/compressed binary payload");
 
+    m.def("match_track_laps_and_distances", [](
+        py::array_t<double, py::array::c_style | py::array::forcecast> lat_arr,
+        py::array_t<double, py::array::c_style | py::array::forcecast> lon_arr,
+        py::array_t<double, py::array::c_style | py::array::forcecast> cl_lat,
+        py::array_t<double, py::array::c_style | py::array::forcecast> cl_lon,
+        py::array_t<double, py::array::c_style | py::array::forcecast> cl_dist,
+        double lap_length
+    ) {
+        py::ssize_t N = lat_arr.size();
+        py::ssize_t M = cl_lat.size();
+        if (lon_arr.size() != N || cl_lon.size() != M || cl_dist.size() != M) {
+            throw std::invalid_argument("Array size mismatch");
+        }
+        telemetry::TrackMatchResult res;
+        {
+            py::gil_scoped_release release;
+            res = telemetry::match_track_laps_and_distances(
+                lat_arr.data(), lon_arr.data(), static_cast<size_t>(N),
+                cl_lat.data(), cl_lon.data(), cl_dist.data(), static_cast<size_t>(M),
+                lap_length
+            );
+        }
+        py::array_t<int> py_laps(res.lap_col.size());
+        if (!res.lap_col.empty()) {
+            std::memcpy(py_laps.mutable_data(), res.lap_col.data(), res.lap_col.size() * sizeof(int));
+        }
+        py::array_t<double> py_dists(res.lap_distance_m.size());
+        if (!res.lap_distance_m.empty()) {
+            std::memcpy(
+                py_dists.mutable_data(),
+                res.lap_distance_m.data(),
+                res.lap_distance_m.size() * sizeof(double)
+            );
+        }
+        return py::make_tuple(py_laps, py_dists);
+    },
+    py::arg("lat_arr"), py::arg("lon_arr"),
+    py::arg("cl_lat"), py::arg("cl_lon"), py::arg("cl_dist"),
+    py::arg("lap_length"),
+    "Jointly match telemetry points to track centerline and detect lap crossings");
+
     m.def("detect_lap_crossings", [](
         py::array_t<double, py::array::c_style | py::array::forcecast> lat_arr,
         py::array_t<double, py::array::c_style | py::array::forcecast> lon_arr,

@@ -575,6 +575,671 @@ std::string process_telemetry_channel(
     return encode_channel_blocks(values.data(), values.size(), is_time ? 0.0001 : 0.0);
 }
 
+namespace {
+
+struct SegGeom {
+    double ax;
+    double ay;
+    double vx;
+    double vy;
+    double inv_len2;
+};
+
+struct SegMeta {
+    double len;
+    double tx;
+    double ty;
+    double s0;
+    double ds;
+    double eu0;
+    double eu_len;
+};
+
+struct MatchCandidate {
+    double d;
+    double s;
+    double eu;
+    double tx;
+    double ty;
+    size_t seg_idx;
+};
+
+static inline double wrap_period(double val, double period) {
+    if (!(period > 0.0) || !std::isfinite(val)) return 0.0;
+    double w = std::fmod(val, period);
+    if (w < 0.0) w += period;
+    if (w >= period) w = 0.0;
+    return w;
+}
+
+static inline double fast_wrap_period(double val, double period) {
+    if (val >= period) val -= period;
+    if (val < 0.0 || val >= period) {
+        return wrap_period(val, period);
+    }
+    return val;
+}
+
+static inline double circ_diff(double a, double b, double period) {
+    double d = a - b;
+    double half = 0.5 * period;
+    if (d > half) d -= period;
+    else if (d < -half) d += period;
+    return d;
+}
+
+static inline double project_seg_d2(
+    const SegGeom& g,
+    double x,
+    double y,
+    double& t_out
+) {
+    double dx0 = x - g.ax;
+    double dy0 = y - g.ay;
+    double t = (dx0 * g.vx + dy0 * g.vy) * g.inv_len2;
+    t = (t < 0.0) ? 0.0 : ((t > 1.0) ? 1.0 : t);
+    t_out = t;
+    double ex = dx0 - t * g.vx;
+    double ey = dy0 - t * g.vy;
+    return ex * ex + ey * ey;
+}
+
+static inline MatchCandidate materialize_candidate(
+    size_t k,
+    double d2,
+    double t,
+    const SegMeta& m,
+    double lap_length,
+    double euclid_total
+) {
+    double d = std::sqrt(d2);
+    double s = fast_wrap_period(m.s0 + t * m.ds, lap_length);
+    double eu = fast_wrap_period(m.eu0 + t * m.eu_len, euclid_total);
+    return MatchCandidate{d, s, eu, m.tx, m.ty, k};
+}
+
+static std::vector<int> detect_lap_crossings_from_distances(
+    const std::vector<double>& lap_distance_m,
+    double lap_length
+) {
+    size_t N = lap_distance_m.size();
+    std::vector<int> lap_col(N, 1);
+    if (N == 0 || !(lap_length > 0.0)) return lap_col;
+
+    int wrap_count = 0;
+    int max_wrap = 0;
+    int cur_lap = 1;
+    bool has_prev = false;
+    double prev_s = 0.0;
+    const double sf_back_zone = std::min(50.0, 0.1 * lap_length);
+
+    for (size_t i = 0; i < N; ++i) {
+        double s = lap_distance_m[i];
+        if (std::isnan(s)) {
+            lap_col[i] = cur_lap;
+            continue;
+        }
+        if (has_prev) {
+            if (s - prev_s < -0.5 * lap_length) {
+                wrap_count++;
+            } else if (s - prev_s > 0.5 * lap_length && (prev_s + (lap_length - s)) <= sf_back_zone) {
+                wrap_count--;
+            }
+            if (wrap_count > max_wrap) {
+                max_wrap = wrap_count;
+                cur_lap++;
+            }
+        }
+        lap_col[i] = cur_lap;
+        prev_s = s;
+        has_prev = true;
+    }
+
+    return lap_col;
+}
+
+static std::vector<double> viterbi_match_distances(
+    const double* lat_arr,
+    const double* lon_arr,
+    size_t N,
+    const double* cl_lat,
+    const double* cl_lon,
+    const double* cl_dist,
+    size_t M,
+    double lap_length
+) {
+    std::vector<double> lap_distance_m(N, std::numeric_limits<double>::quiet_NaN());
+    if (N == 0 || M == 0) return lap_distance_m;
+
+    if (!(lap_length > 0.0) || !std::isfinite(lap_length)) {
+        double last_d = cl_dist[M - 1];
+        lap_length = (std::isfinite(last_d) && last_d > 0.0) ? last_d : 1.0;
+    }
+
+    if (M == 1) {
+        double s_single = wrap_period(cl_dist[0], lap_length);
+        for (size_t i = 0; i < N; ++i) {
+            if (!std::isnan(lat_arr[i]) && !std::isnan(lon_arr[i])) {
+                lap_distance_m[i] = s_single;
+            }
+        }
+        return lap_distance_m;
+    }
+
+    std::vector<size_t> valid_idxs;
+    valid_idxs.reserve(N);
+    for (size_t i = 0; i < N; ++i) {
+        if (!std::isnan(lat_arr[i]) && !std::isnan(lon_arr[i])) {
+            valid_idxs.push_back(i);
+        }
+    }
+    size_t NV = valid_idxs.size();
+    if (NV == 0) return lap_distance_m;
+
+    double sum_lat = 0.0;
+    for (size_t c = 0; c < M; ++c) sum_lat += cl_lat[c];
+    double avg_lat = sum_lat / static_cast<double>(M);
+    double lat0 = cl_lat[0];
+    double lon0 = cl_lon[0];
+    constexpr double m_lat = 111320.0;
+    double m_lon = 111320.0 * std::cos(avg_lat * (std::numbers::pi / 180.0));
+
+    std::vector<double> cx(M), cy(M);
+    for (size_t c = 0; c < M; ++c) {
+        cx[c] = (cl_lon[c] - lon0) * m_lon;
+        cy[c] = (cl_lat[c] - lat0) * m_lat;
+    }
+
+    std::vector<double> vpx(NV), vpy(NV);
+    for (size_t vi = 0; vi < NV; ++vi) {
+        size_t i = valid_idxs[vi];
+        vpx[vi] = (lon_arr[i] - lon0) * m_lon;
+        vpy[vi] = (lat_arr[i] - lat0) * m_lat;
+    }
+
+    std::vector<SegGeom> seg_geom;
+    std::vector<SegMeta> seg_meta;
+    seg_geom.reserve(M);
+    seg_meta.reserve(M);
+    double euclid_acc = 0.0;
+    for (size_t c = 0; c < M; ++c) {
+        size_t cn = (c + 1) % M;
+        double ax = cx[c], ay = cy[c];
+        double vx = cx[cn] - ax;
+        double vy = cy[cn] - ay;
+        double len2 = vx * vx + vy * vy;
+        double L = std::sqrt(len2);
+        double s0 = cl_dist[c];
+        double ds = (cn > c) ? (cl_dist[cn] - s0) : (lap_length - s0);
+
+        if (c == M - 1 && (L < 1e-6 || ds <= 1e-6)) {
+            continue;
+        }
+        if (L < 1e-9 && ds <= 1e-9) {
+            continue;
+        }
+
+        double inv_len2 = (len2 > 1e-12) ? (1.0 / len2) : 0.0;
+        double tx = (L > 1e-9) ? (vx / L) : 1.0;
+        double ty = (L > 1e-9) ? (vy / L) : 0.0;
+        seg_geom.push_back(SegGeom{ax, ay, vx, vy, inv_len2});
+        seg_meta.push_back(SegMeta{L, tx, ty, s0, ds, euclid_acc, L});
+        euclid_acc += L;
+    }
+
+    size_t S = seg_geom.size();
+    double euclid_total = euclid_acc;
+    if (S == 0 || euclid_total <= 1e-6) {
+        double s_single = wrap_period(cl_dist[0], lap_length);
+        for (size_t vi = 0; vi < NV; ++vi) {
+            lap_distance_m[valid_idxs[vi]] = s_single;
+        }
+        return lap_distance_m;
+    }
+
+    // Build flat 2D CSR spatial grid for fast O(1) candidate lookup on larger tracks
+    double min_x = std::numeric_limits<double>::infinity();
+    double max_x = -std::numeric_limits<double>::infinity();
+    double min_y = std::numeric_limits<double>::infinity();
+    double max_y = -std::numeric_limits<double>::infinity();
+    std::vector<double> seg_lens(S);
+    for (size_t k = 0; k < S; ++k) {
+        const auto& g = seg_geom[k];
+        seg_lens[k] = seg_meta[k].len;
+        double bx = g.ax + g.vx;
+        double by = g.ay + g.vy;
+        min_x = std::min({min_x, g.ax, bx});
+        max_x = std::max({max_x, g.ax, bx});
+        min_y = std::min({min_y, g.ay, by});
+        max_y = std::max({max_y, g.ay, by});
+    }
+    std::nth_element(seg_lens.begin(), seg_lens.begin() + (S / 2), seg_lens.end());
+    double median_seg_len = seg_lens[S / 2];
+    double cell_size = std::max(8.0, median_seg_len * 2.0);
+    double inv_cell = 1.0 / cell_size;
+
+    bool use_grid = false;
+    int nx = 0;
+    int ny = 0;
+    std::vector<uint32_t> cell_offsets;
+    std::vector<uint32_t> cell_segs;
+
+    if (S > 64) {
+        double nx_d = std::floor((max_x - min_x) * inv_cell) + 1.0;
+        double ny_d = std::floor((max_y - min_y) * inv_cell) + 1.0;
+        if (nx_d >= 1.0 && ny_d >= 1.0 && nx_d <= 1000000.0 && ny_d <= 1000000.0) {
+            uint64_t n_cells = static_cast<uint64_t>(nx_d) * static_cast<uint64_t>(ny_d);
+            if (n_cells <= 4000000ULL) {
+                nx = static_cast<int>(nx_d);
+                ny = static_cast<int>(ny_d);
+                uint64_t total_refs = 0;
+                std::vector<uint32_t> counts(static_cast<size_t>(n_cells), 0);
+                bool refs_ok = true;
+                for (size_t k = 0; k < S; ++k) {
+                    const auto& g = seg_geom[k];
+                    double bx = g.ax + g.vx;
+                    double by = g.ay + g.vy;
+                    int gx0 = std::clamp(static_cast<int>(std::floor((std::min(g.ax, bx) - min_x) * inv_cell)), 0, nx - 1);
+                    int gx1 = std::clamp(static_cast<int>(std::floor((std::max(g.ax, bx) - min_x) * inv_cell)), 0, nx - 1);
+                    int gy0 = std::clamp(static_cast<int>(std::floor((std::min(g.ay, by) - min_y) * inv_cell)), 0, ny - 1);
+                    int gy1 = std::clamp(static_cast<int>(std::floor((std::max(g.ay, by) - min_y) * inv_cell)), 0, ny - 1);
+                    uint64_t box_cells = static_cast<uint64_t>(gx1 - gx0 + 1) * static_cast<uint64_t>(gy1 - gy0 + 1);
+                    total_refs += box_cells;
+                    if (total_refs > 16000000ULL) {
+                        refs_ok = false;
+                        break;
+                    }
+                    for (int gx = gx0; gx <= gx1; ++gx) {
+                        for (int gy = gy0; gy <= gy1; ++gy) {
+                            counts[static_cast<size_t>(gy) * static_cast<size_t>(nx) + static_cast<size_t>(gx)]++;
+                        }
+                    }
+                }
+                if (refs_ok) {
+                    cell_offsets.resize(static_cast<size_t>(n_cells) + 1, 0);
+                    for (size_t c = 0; c < static_cast<size_t>(n_cells); ++c) {
+                        cell_offsets[c + 1] = cell_offsets[c] + counts[c];
+                    }
+                    cell_segs.resize(cell_offsets[static_cast<size_t>(n_cells)]);
+                    std::fill(counts.begin(), counts.end(), 0);
+                    for (size_t k = 0; k < S; ++k) {
+                        const auto& g = seg_geom[k];
+                        double bx = g.ax + g.vx;
+                        double by = g.ay + g.vy;
+                        int gx0 = std::clamp(static_cast<int>(std::floor((std::min(g.ax, bx) - min_x) * inv_cell)), 0, nx - 1);
+                        int gx1 = std::clamp(static_cast<int>(std::floor((std::max(g.ax, bx) - min_x) * inv_cell)), 0, nx - 1);
+                        int gy0 = std::clamp(static_cast<int>(std::floor((std::min(g.ay, by) - min_y) * inv_cell)), 0, ny - 1);
+                        int gy1 = std::clamp(static_cast<int>(std::floor((std::max(g.ay, by) - min_y) * inv_cell)), 0, ny - 1);
+                        for (int gx = gx0; gx <= gx1; ++gx) {
+                            for (int gy = gy0; gy <= gy1; ++gy) {
+                                size_t cell = static_cast<size_t>(gy) * static_cast<size_t>(nx) + static_cast<size_t>(gx);
+                                cell_segs[cell_offsets[cell] + counts[cell]++] = static_cast<uint32_t>(k);
+                            }
+                        }
+                    }
+                    use_grid = true;
+                }
+            }
+        }
+    }
+
+    // Precompute local travel unit vectors over a >= 1.5 m baseline (squared distance avoids std::hypot)
+    std::vector<double> ux(NV, 0.0), uy(NV, 0.0);
+    std::vector<uint8_t> has_h(NV, 0);
+    for (size_t vi = 0; vi < NV; ++vi) {
+        size_t ib = vi;
+        for (size_t step = 1; step <= 50 && vi >= step; ++step) {
+            size_t j = vi - step;
+            double sdx = vpx[j + 1] - vpx[j];
+            double sdy = vpy[j + 1] - vpy[j];
+            if (sdx * sdx + sdy * sdy > 400.0) break;
+            ib = j;
+            double bdx = vpx[vi] - vpx[ib];
+            double bdy = vpy[vi] - vpy[ib];
+            if (bdx * bdx + bdy * bdy >= 2.25) break;
+        }
+        size_t ifw = vi;
+        for (size_t step = 1; step <= 50 && vi + step < NV; ++step) {
+            size_t j = vi + step;
+            double sdx = vpx[j] - vpx[j - 1];
+            double sdy = vpy[j] - vpy[j - 1];
+            if (sdx * sdx + sdy * sdy > 400.0) break;
+            ifw = j;
+            double fdx = vpx[ifw] - vpx[vi];
+            double fdy = vpy[ifw] - vpy[vi];
+            if (fdx * fdx + fdy * fdy >= 2.25) break;
+        }
+        double ddx = vpx[ifw] - vpx[ib];
+        double ddy = vpy[ifw] - vpy[ib];
+        double norm2 = ddx * ddx + ddy * ddy;
+        if (norm2 >= 1.0) {
+            double inv_norm = 1.0 / std::sqrt(norm2);
+            ux[vi] = ddx * inv_norm;
+            uy[vi] = ddy * inv_norm;
+            has_h[vi] = 1;
+        }
+    }
+
+    // Reusable per-point buffers
+    std::vector<uint32_t> visited_stamp(S, 0);
+    uint32_t stamp = 0;
+    std::vector<double> eval_d2(S, 0.0);
+    std::vector<double> eval_t(S, 0.0);
+    std::vector<size_t> eval_list;
+    eval_list.reserve(S);
+    std::vector<MatchCandidate> lmins, curr_cands, prev_cands;
+    lmins.reserve(32);
+    curr_cands.reserve(16);
+    prev_cands.reserve(16);
+
+    std::vector<double> curr_costs, prev_costs;
+    curr_costs.reserve(16);
+    prev_costs.reserve(16);
+
+    // Flat DP backtrack storage
+    std::vector<size_t> cand_offsets(NV, 0);
+    std::vector<double> cand_s;
+    std::vector<uint16_t> backptrs;
+    cand_s.reserve(NV * 2);
+    backptrs.reserve(NV * 2);
+
+    const double W_merge = std::min(8.0, 0.1 * euclid_total);
+    const double cell_size2 = cell_size * cell_size;
+    const double cell_size2_2x = (2.0 * cell_size) * (2.0 * cell_size);
+    const SegGeom* geom_ptr = seg_geom.data();
+    const uint32_t* offsets_ptr = cell_offsets.data();
+    const uint32_t* segs_ptr = cell_segs.data();
+
+    for (size_t vi = 0; vi < NV; ++vi) {
+        double x = vpx[vi];
+        double y = vpy[vi];
+        double dp = 0.0;
+        if (vi > 0) {
+            double sdx = x - vpx[vi - 1];
+            double sdy = y - vpy[vi - 1];
+            dp = std::sqrt(sdx * sdx + sdy * sdy);
+        }
+
+        if (vi > 0 && x == vpx[vi - 1] && y == vpy[vi - 1]) {
+            curr_cands = prev_cands;
+        } else {
+            if (stamp == std::numeric_limits<uint32_t>::max()) {
+                std::fill(visited_stamp.begin(), visited_stamp.end(), 0);
+                stamp = 0;
+            }
+            ++stamp;
+            eval_list.clear();
+
+            double min_d2 = std::numeric_limits<double>::infinity();
+            size_t best_k = 0;
+
+            auto scan_grid_radius = [&](int radius) {
+                double gx_d = std::floor((x - min_x) * inv_cell);
+                double gy_d = std::floor((y - min_y) * inv_cell);
+                double r_d = static_cast<double>(radius);
+                if (gx_d >= -r_d && gx_d <= static_cast<double>(nx - 1) + r_d &&
+                    gy_d >= -r_d && gy_d <= static_cast<double>(ny - 1) + r_d) {
+                    int gx = static_cast<int>(gx_d);
+                    int gy = static_cast<int>(gy_d);
+                    int cx0 = std::max(0, gx - radius);
+                    int cx1 = std::min(nx - 1, gx + radius);
+                    int cy0 = std::max(0, gy - radius);
+                    int cy1 = std::min(ny - 1, gy + radius);
+                    for (int cy_i = cy0; cy_i <= cy1; ++cy_i) {
+                        size_t row_base = static_cast<size_t>(cy_i) * static_cast<size_t>(nx);
+                        for (int cx_i = cx0; cx_i <= cx1; ++cx_i) {
+                            size_t cell = row_base + static_cast<size_t>(cx_i);
+                            uint32_t begin = offsets_ptr[cell];
+                            uint32_t end = offsets_ptr[cell + 1];
+                            for (uint32_t idx = begin; idx < end; ++idx) {
+                                size_t k = segs_ptr[idx];
+                                if (visited_stamp[k] == stamp) continue;
+                                visited_stamp[k] = stamp;
+                                double t_val = 0.0;
+                                double d2 = project_seg_d2(geom_ptr[k], x, y, t_val);
+                                eval_d2[k] = d2;
+                                eval_t[k] = t_val;
+                                eval_list.push_back(k);
+                                if (d2 < min_d2) {
+                                    min_d2 = d2;
+                                    best_k = k;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            if (use_grid) {
+                scan_grid_radius(1);
+                if (!eval_list.empty() && min_d2 > cell_size2) {
+                    scan_grid_radius(2);
+                }
+            }
+
+            if (!use_grid || eval_list.empty() || min_d2 > cell_size2_2x) {
+                for (size_t k = 0; k < S; ++k) {
+                    if (visited_stamp[k] == stamp) continue;
+                    visited_stamp[k] = stamp;
+                    double t_val = 0.0;
+                    double d2 = project_seg_d2(geom_ptr[k], x, y, t_val);
+                    eval_d2[k] = d2;
+                    eval_t[k] = t_val;
+                    eval_list.push_back(k);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        best_k = k;
+                    }
+                }
+            }
+
+            // Keep true local minima along the track polyline within min_d + 25 m
+            lmins.clear();
+            double min_d = std::sqrt(min_d2);
+            double d_cap2 = (min_d + 25.0) * (min_d + 25.0);
+            double tmp_t = 0.0;
+            for (size_t k : eval_list) {
+                double d2 = eval_d2[k];
+                if (d2 > d_cap2) continue;
+                size_t kp = (k + S - 1) % S;
+                size_t kn = (k + 1) % S;
+                double dp_n2 = (visited_stamp[kp] == stamp)
+                    ? eval_d2[kp]
+                    : project_seg_d2(geom_ptr[kp], x, y, tmp_t);
+                double dn_n2 = (visited_stamp[kn] == stamp)
+                    ? eval_d2[kn]
+                    : project_seg_d2(geom_ptr[kn], x, y, tmp_t);
+                double tol = 1e-9 * (1.0 + d2);
+                if (d2 <= dp_n2 + tol && d2 <= dn_n2 + tol) {
+                    lmins.push_back(materialize_candidate(
+                        k, d2, eval_t[k], seg_meta[k], lap_length, euclid_total
+                    ));
+                }
+            }
+            std::sort(lmins.begin(), lmins.end(), [](const MatchCandidate& a, const MatchCandidate& b) {
+                return a.d < b.d;
+            });
+
+            curr_cands.clear();
+            for (const auto& r : lmins) {
+                bool too_close = false;
+                for (const auto& ch : curr_cands) {
+                    if (std::abs(circ_diff(r.eu, ch.eu, euclid_total)) < W_merge) {
+                        too_close = true;
+                        break;
+                    }
+                }
+                if (!too_close) {
+                    curr_cands.push_back(r);
+                    if (curr_cands.size() >= 6) break;
+                }
+            }
+            if (curr_cands.empty()) {
+                curr_cands.push_back(materialize_candidate(
+                    best_k, eval_d2[best_k], eval_t[best_k], seg_meta[best_k], lap_length, euclid_total
+                ));
+            }
+
+            // Ensure local continuation from each previous branch when step is physical
+            if (!prev_cands.empty() && dp < 50.0) {
+                double win = std::max(15.0, 2.5 * dp);
+                for (const auto& pc : prev_cands) {
+                    if (curr_cands.size() >= 12) break;
+                    bool covered = false;
+                    for (const auto& ch : curr_cands) {
+                        if (std::abs(circ_diff(pc.eu, ch.eu, euclid_total)) < W_merge) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (covered) continue;
+
+                    bool has_best_r = false;
+                    double best_r_d2 = std::numeric_limits<double>::infinity();
+                    double best_r_t = 0.0;
+                    size_t best_r_k = 0;
+                    for (int dir : {-1, 1}) {
+                        size_t cur = pc.seg_idx;
+                        for (size_t steps = 0; steps < S; ++steps) {
+                            double d2_cur = 0.0;
+                            double t_cur = 0.0;
+                            if (visited_stamp[cur] == stamp) {
+                                d2_cur = eval_d2[cur];
+                                t_cur = eval_t[cur];
+                            } else {
+                                d2_cur = project_seg_d2(geom_ptr[cur], x, y, t_cur);
+                            }
+                            if (!has_best_r || d2_cur < best_r_d2) {
+                                best_r_d2 = d2_cur;
+                                best_r_t = t_cur;
+                                best_r_k = cur;
+                                has_best_r = true;
+                            }
+                            if (steps > 0 && std::abs(circ_diff(seg_meta[cur].eu0, pc.eu, euclid_total)) > win) {
+                                break;
+                            }
+                            cur = (dir < 0) ? ((cur + S - 1) % S) : ((cur + 1) % S);
+                        }
+                    }
+
+                    if (has_best_r) {
+                        MatchCandidate best_r = materialize_candidate(
+                            best_r_k, best_r_d2, best_r_t, seg_meta[best_r_k], lap_length, euclid_total
+                        );
+                        bool too_close = false;
+                        for (const auto& ch : curr_cands) {
+                            if (std::abs(circ_diff(best_r.eu, ch.eu, euclid_total)) < W_merge) {
+                                too_close = true;
+                                break;
+                            }
+                        }
+                        if (!too_close) {
+                            curr_cands.push_back(best_r);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Viterbi emission + transition DP step
+        double w = (vi == 0) ? 1.0 : std::clamp(dp, 0.05, 10.0);
+        curr_costs.resize(curr_cands.size());
+        cand_offsets[vi] = cand_s.size();
+
+        double min_cost = std::numeric_limits<double>::infinity();
+        const double allow = 2.0 * dp + 3.0;
+
+        for (size_t ci = 0; ci < curr_cands.size(); ++ci) {
+            const auto& c = curr_cands[ci];
+            double e = c.d;
+            if (has_h[vi]) {
+                double ca = ux[vi] * c.tx + uy[vi] * c.ty;
+                e += 3.0 * (1.0 - std::abs(ca)) + (ca < 0.0 ? 1.5 * (-ca) : 0.0);
+            }
+            e *= w;
+
+            double tot_cost = e;
+            uint16_t bp = 0;
+            if (vi > 0) {
+                double best_prev = std::numeric_limits<double>::infinity();
+                for (size_t pi = 0; pi < prev_cands.size(); ++pi) {
+                    double ds = std::abs(circ_diff(c.eu, prev_cands[pi].eu, euclid_total));
+                    double ex = ds - allow;
+                    double tc = 0.0;
+                    if (ex > 0.0) {
+                        tc = (ex <= 150.0) ? (4.0 * ex) : (600.0 + 0.5 * (ex - 150.0));
+                    }
+                    double tot = prev_costs[pi] + tc;
+                    if (tot < best_prev) {
+                        best_prev = tot;
+                        bp = static_cast<uint16_t>(pi);
+                    }
+                }
+                tot_cost += best_prev;
+            }
+
+            curr_costs[ci] = tot_cost;
+            if (tot_cost < min_cost) min_cost = tot_cost;
+            cand_s.push_back(c.s);
+            backptrs.push_back(bp);
+        }
+
+        if (vi > 0 && std::isfinite(min_cost)) {
+            for (double& cost : curr_costs) {
+                cost -= min_cost;
+            }
+        }
+
+        prev_cands.swap(curr_cands);
+        prev_costs.swap(curr_costs);
+    }
+
+    // Backtrack optimal path
+    size_t best_idx = 0;
+    double best_final = std::numeric_limits<double>::infinity();
+    for (size_t ci = 0; ci < prev_costs.size(); ++ci) {
+        if (prev_costs[ci] < best_final) {
+            best_final = prev_costs[ci];
+            best_idx = ci;
+        }
+    }
+
+    size_t idx = best_idx;
+    for (size_t rev = NV; rev > 0; --rev) {
+        size_t vi = rev - 1;
+        size_t off = cand_offsets[vi] + idx;
+        lap_distance_m[valid_idxs[vi]] = cand_s[off];
+        idx = backptrs[off];
+    }
+
+    return lap_distance_m;
+}
+
+} // namespace
+
+TrackMatchResult match_track_laps_and_distances(
+    const double* lat_arr,
+    const double* lon_arr,
+    size_t N,
+    const double* cl_lat,
+    const double* cl_lon,
+    const double* cl_dist,
+    size_t M,
+    double lap_length
+) {
+    TrackMatchResult res;
+    res.lap_distance_m = viterbi_match_distances(
+        lat_arr, lon_arr, N, cl_lat, cl_lon, cl_dist, M, lap_length
+    );
+    double effective_ll = lap_length;
+    if ((!(effective_ll > 0.0) || !std::isfinite(effective_ll)) && M > 0) {
+        double last_d = cl_dist[M - 1];
+        effective_ll = (std::isfinite(last_d) && last_d > 0.0) ? last_d : 1.0;
+    }
+    res.lap_col = detect_lap_crossings_from_distances(res.lap_distance_m, effective_ll);
+    return res;
+}
+
 std::vector<int> detect_lap_crossings(
     const double* lat_arr,
     const double* lon_arr,
@@ -585,61 +1250,9 @@ std::vector<int> detect_lap_crossings(
     size_t M,
     double lap_length
 ) {
-    std::vector<int> lap_col(N, 1);
-    if (N == 0 || M == 0) return lap_col;
-
-    double sum_lat = 0.0;
-    for (size_t c = 0; c < M; ++c) sum_lat += cl_lat[c];
-    double avg_lat = sum_lat / M;
-    double cos_lat_track = std::cos(avg_lat * (std::numbers::pi / 180.0));
-
-    std::vector<double> raw_dist(N, 0.0);
-    std::vector<bool> valid_coords(N, false);
-
-    for (size_t i = 0; i < N; ++i) {
-        double lat = lat_arr[i];
-        double lon = lon_arr[i];
-        if (std::isnan(lat) || std::isnan(lon)) {
-            valid_coords[i] = false;
-            continue;
-        }
-        valid_coords[i] = true;
-
-        double min_d2 = std::numeric_limits<double>::infinity();
-        size_t best_idx = 0;
-        for (size_t c = 0; c < M; ++c) {
-            double dlat = cl_lat[c] - lat;
-            double dlon = (cl_lon[c] - lon) * cos_lat_track;
-            double d2 = dlat * dlat + dlon * dlon;
-            if (d2 < min_d2) {
-                min_d2 = d2;
-                best_idx = c;
-            }
-        }
-        raw_dist[i] = cl_dist[best_idx];
-    }
-
-    std::vector<size_t> crossings;
-    bool has_last_valid = false;
-    double last_valid_dist = 0.0;
-    for (size_t i = 0; i < N; ++i) {
-        if (!valid_coords[i]) continue;
-        if (has_last_valid) {
-            if (raw_dist[i] < last_valid_dist - (0.5 * lap_length)) {
-                crossings.push_back(i);
-            }
-        }
-        last_valid_dist = raw_dist[i];
-        has_last_valid = true;
-    }
-
-    for (size_t i = 0; i < crossings.size(); ++i) {
-        size_t crossing_idx = crossings[i];
-        int lap_num = static_cast<int>(i) + 2;
-        std::fill(lap_col.begin() + crossing_idx, lap_col.end(), lap_num);
-    }
-
-    return lap_col;
+    return match_track_laps_and_distances(
+        lat_arr, lon_arr, N, cl_lat, cl_lon, cl_dist, M, lap_length
+    ).lap_col;
 }
 
 std::vector<double> interpolate_lap_distances(
@@ -653,118 +1266,10 @@ std::vector<double> interpolate_lap_distances(
     size_t M,
     double lap_length
 ) {
-    std::vector<double> lap_distance_m(N, std::numeric_limits<double>::quiet_NaN());
-    if (N == 0 || M == 0) return lap_distance_m;
-
-    double sum_lat = 0.0;
-    for (size_t c = 0; c < M; ++c) sum_lat += cl_lat[c];
-    double avg_lat = sum_lat / M;
-    double cos_lat_track = std::cos(avg_lat * (std::numbers::pi / 180.0));
-
-    std::vector<int> unique_laps;
-    std::unordered_map<int, std::vector<size_t>> lap_indices;
-    for (size_t i = 0; i < N; ++i) {
-        int l = lap_col[i];
-        if (lap_indices.find(l) == lap_indices.end()) {
-            unique_laps.push_back(l);
-        }
-        lap_indices[l].push_back(i);
-    }
-    std::sort(unique_laps.begin(), unique_laps.end());
-
-    constexpr double epsilon = 1e-10;
-
-    for (int lap_num : unique_laps) {
-        const auto& indices = lap_indices[lap_num];
-        size_t n_lap = indices.size();
-        if (n_lap == 0) continue;
-
-        for (size_t j = 0; j < n_lap; ++j) {
-            size_t p = indices[j];
-            double lat_P = lat_arr[p];
-            double lon_P = lon_arr[p];
-
-            if (std::isnan(lat_P) || std::isnan(lon_P)) {
-                lap_distance_m[p] = std::numeric_limits<double>::quiet_NaN();
-                continue;
-            }
-
-            double progress = (n_lap > 1) ? (static_cast<double>(j) / (n_lap - 1)) : 0.0;
-
-            double min_d2_biased = std::numeric_limits<double>::infinity();
-            size_t idx = 0;
-            for (size_t c = 0; c < M; ++c) {
-                double dlat = cl_lat[c] - lat_P;
-                double dlon = (cl_lon[c] - lon_P) * cos_lat_track;
-                double d2 = dlat * dlat + dlon * dlon;
-                double track_progress = cl_dist[c] / lap_length;
-                double diff_prog = track_progress - progress;
-                double d2_biased = d2 + epsilon * diff_prog * diff_prog;
-                if (d2_biased < min_d2_biased) {
-                    min_d2_biased = d2_biased;
-                    idx = c;
-                }
-            }
-
-            size_t idx_prev = (idx + M - 1) % M;
-            size_t idx_next = (idx + 1) % M;
-
-            double lat_A = cl_lat[idx];
-            double lon_A = cl_lon[idx];
-            double dist_A = cl_dist[idx];
-
-            double lat_prev = cl_lat[idx_prev];
-            double lon_prev = cl_lon[idx_prev];
-            double dist_prev = cl_dist[idx_prev];
-
-            double lat_next = cl_lat[idx_next];
-            double lon_next = cl_lon[idx_next];
-            double dist_next = cl_dist[idx_next];
-
-            double cos_lat = std::cos(lat_A * (std::numbers::pi / 180.0));
-            double dlat_P = lat_P - lat_A;
-            double dlon_P = (lon_P - lon_A) * cos_lat;
-
-            // Next segment projection
-            double dlat_next = lat_next - lat_A;
-            double dlon_next = (lon_next - lon_A) * cos_lat;
-            double len2_next = dlat_next * dlat_next + dlon_next * dlon_next;
-            double dot_next = dlat_P * dlat_next + dlon_P * dlon_next;
-            double t_next = (len2_next > 1e-15) ? (dot_next / len2_next) : 0.0;
-
-            // Previous segment projection
-            double dlat_prev = lat_prev - lat_A;
-            double dlon_prev = (lon_prev - lon_A) * cos_lat;
-            double len2_prev = dlat_prev * dlat_prev + dlon_prev * dlon_prev;
-            double dot_prev = dlat_P * dlat_prev + dlon_P * dlon_prev;
-            double t_prev = (len2_prev > 1e-15) ? (dot_prev / len2_prev) : 0.0;
-
-            double t_next_clipped = std::clamp(t_next, -0.5, 0.5);
-            double t_prev_clipped = std::clamp(t_prev, -0.5, 0.5);
-
-            double diff_next = std::fmod(dist_next - dist_A + 0.5 * lap_length, lap_length);
-            if (diff_next < 0.0) diff_next += lap_length;
-            diff_next -= 0.5 * lap_length;
-
-            double diff_prev = std::fmod(dist_prev - dist_A + 0.5 * lap_length, lap_length);
-            if (diff_prev < 0.0) diff_prev += lap_length;
-            diff_prev -= 0.5 * lap_length;
-
-            double dist_if_next = dist_A + t_next_clipped * diff_next;
-            double dist_if_prev = dist_A + t_prev_clipped * diff_prev;
-
-            double interpolated_dist = (t_next > t_prev) ? dist_if_next : dist_if_prev;
-            if (interpolated_dist >= lap_length) {
-                interpolated_dist = lap_length - 1e-3;
-            }
-
-            double final_dist = std::fmod(interpolated_dist, lap_length);
-            if (final_dist < 0.0) final_dist += lap_length;
-            lap_distance_m[p] = final_dist;
-        }
-    }
-
-    return lap_distance_m;
+    (void)lap_col;
+    return viterbi_match_distances(
+        lat_arr, lon_arr, N, cl_lat, cl_lon, cl_dist, M, lap_length
+    );
 }
 
 } // namespace telemetry
