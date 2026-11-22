@@ -184,6 +184,16 @@ def _driver_session_stem(lap_item: dict[str, Any]) -> str:
     return _canonical_session_id(lap_item)
 
 
+def _canonical_turn_name(t_def: dict[str, Any], idx_t: int) -> str:
+    """Return canonical turns[idx_t].name without prepending 'Turn ', falling back to 1-based label."""
+    raw_name = t_def.get('name')
+    if raw_name is not None:
+        cleaned = str(raw_name).strip()
+        if cleaned:
+            return cleaned
+    return f"Turn {idx_t + 1}"
+
+
 def _interp_finite(x: float, dists: np.ndarray, values: np.ndarray) -> float | None:
     """Linearly interpolate values at x using only finite (dists, values) samples."""
     valid = np.isfinite(dists) & np.isfinite(values)
@@ -309,7 +319,7 @@ def get_stats_impl(
                 "driver_name": lap_item['driver_name'],
                 "lap": lap_item['lap'],
                 "turn_index": turn_index,
-                "turn_name": t_def.get('name', f"Turn {turn_index + 1}"),
+                "turn_name": _canonical_turn_name(t_def, turn_index),
                 "time_s": t_time,
                 "entry_speed_kmh": _round_or_none(turn_entry_sp, 1),
                 "exit_speed_kmh": _round_or_none(turn_exit_sp, 1),
@@ -368,9 +378,7 @@ def get_aggregates_impl(
 
     turns_def = laps_data[0].get('turns_def', [])
     for idx_t, t_def in enumerate(turns_def):
-        t_name = t_def.get('name', f"Turn {idx_t + 1}")
-        if not t_name.startswith("Turn"):
-            t_name = f"Turn {t_name}"
+        t_name = _canonical_turn_name(t_def, idx_t)
 
         t_times = [
             lap_item['turn_times'][idx_t]
@@ -453,9 +461,7 @@ def _compute_single_driver_pace_summary(
     turn_bests: list[dict[str, Any]] = []
     for idx_t in range(num_turns):
         t_def = turns_def[idx_t]
-        t_name = t_def.get('name', f"Turn {idx_t + 1}")
-        if not t_name.startswith("Turn"):
-            t_name = f"Turn {t_name}"
+        t_name = _canonical_turn_name(t_def, idx_t)
 
         actual_t_time = best_lap_obj['turn_times'][idx_t] if idx_t < len(best_lap_obj['turn_times']) else 0.0
 
@@ -538,7 +544,7 @@ def _compute_cross_driver_comparison(
 
     for idx_t in range(num_turns):
         t_def = turns_def[idx_t]
-        t_name = str(t_def.get('name', f"Turn {idx_t + 1}"))
+        t_name = _canonical_turn_name(t_def, idx_t)
 
         drv_t_times = [
             lp['turn_times'][idx_t]

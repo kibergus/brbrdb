@@ -702,6 +702,7 @@ body.report-iframe-body {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
+  margin: 0 0.1rem;
   background: rgba(56, 189, 248, 0.12);
   color: #38bdf8;
   border: 1px solid rgba(56, 189, 248, 0.25);
@@ -724,6 +725,11 @@ body.report-iframe-body {
 
 .telemetry-jump-btn:active {
   transform: translateY(0);
+}
+
+.telemetry-jump-btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
 }
 
 .report-content h3 .telemetry-jump-btn,

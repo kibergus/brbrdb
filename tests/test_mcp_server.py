@@ -677,6 +677,10 @@ def test_get_pace_summary_multi_driver_and_reference(tmp_path: Path, monkeypatch
     assert cross["total_best_lap_gap_s"] == pytest.approx(1.3, abs=0.01)
     assert len(cross["turn_comparison"]) == 2
     assert {tc["turn_index"] for tc in cross["turn_comparison"]} == {0, 1}
+    assert [t["name"] for t in cross["turns"]] == ["Christmas", "The Boot"]
+    assert [
+        tc["turn_name"] for tc in sorted(cross["turn_comparison"], key=lambda x: x["turn_index"])
+    ] == ["Christmas", "The Boot"]
     for tc in cross["turn_comparison"]:
         assert tc["best_lap_delta_s"] > 0
         assert tc["median_delta_s"] > 0
@@ -714,6 +718,7 @@ def test_get_pace_summary_multi_driver_and_reference(tmp_path: Path, monkeypatch
     assert multi["fastest_driver"] == "KartSim Coach RS"
     assert "Katia Guseinova" in multi["comparisons"]
     assert multi["comparisons"]["Katia Guseinova"]["total_best_lap_gap_s"] == pytest.approx(1.3, abs=0.01)
+    assert [t["name"] for t in multi["drivers"]["Katia Guseinova"]["turns"]] == ["Christmas", "The Boot"]
 
 
 def test_long_pit_wait_lap_marked_invalid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1189,7 +1194,8 @@ def test_get_stats_and_aggregates_nan_handling_and_steering(monkeypatch: pytest.
     aggs = server.get_aggregates(track="TestTrack")
     aggs_json = json.dumps(aggs, allow_nan=False)
     aggs_parsed = json.loads(aggs_json, parse_constant=_reject_nonfinite)
-    t1 = aggs_parsed["Turn Hairpin 1"]
+    assert "Turn Hairpin 1" not in aggs_parsed
+    t1 = aggs_parsed["Hairpin 1"]
     assert t1["min_speed_avg_kmh"] == 35.0
     assert t1["min_speed_std_kmh"] == 0.0
     assert t1["max_steering_avg_deg"] == 24.5
@@ -1360,3 +1366,56 @@ def test_get_stats_canonical_session_id(tmp_path: Path, monkeypatch: pytest.Monk
     assert per_turn[0]["session_id"] == "18_06_practice"
     assert per_turn[0]["turn_index"] == 0
     assert per_turn[0]["turn_name"] == "Hairpin 1"
+
+
+def test_pace_summary_and_aggregates_preserve_canonical_turn_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T11: get_pace_summary, get_aggregates, and get_stats preserve turns[i].name verbatim
+    without prepending 'Turn ' to named corners, falling back to 'Turn {i+1}' only when unnamed."""
+    turns_def = [
+        {"name": "Turn 1", "start": 10.0, "end": 40.0, "apex": [25.0]},
+        {"name": "Priory", "start": 50.0, "end": 90.0, "apex": [70.0]},
+        {"name": "1", "start": 100.0, "end": 140.0, "apex": [120.0]},
+        {"name": "", "start": 150.0, "end": 190.0, "apex": [170.0]},
+    ]
+    laps_fixture = [
+        {
+            "session_id": "12_34_qualifying",
+            "lap_id_stem": "12_34_qualifying_driver_a",
+            "date": "2026-11-21",
+            "driver_name": "Driver A",
+            "lap": 1,
+            "time_s": 40.0,
+            "points": [
+                {"dist": 0.0, "time": 0.0, "speed": 60.0, "steering": 0.0},
+                {"dist": 25.0, "time": 1.5, "speed": 45.0, "steering": 10.0},
+                {"dist": 70.0, "time": 4.0, "speed": 42.0, "steering": -15.0},
+                {"dist": 120.0, "time": 7.0, "speed": 50.0, "steering": 12.0},
+                {"dist": 170.0, "time": 10.0, "speed": 48.0, "steering": -10.0},
+                {"dist": 200.0, "time": 12.0, "speed": 65.0, "steering": 0.0},
+            ],
+            "sector_times": [40.0],
+            "turn_times": [2.5, 3.0, 2.8, 3.1],
+            "turns_def": turns_def,
+        }
+    ]
+    monkeypatch.setattr(lap_tools, "_load_all_telemetry_laps", lambda *args, **kwargs: laps_fixture)
+
+    pace = server.get_pace_summary(track="Silverstone", date="2026-11-21")
+    assert [t["turn_index"] for t in pace["turns"]] == [0, 1, 2, 3]
+    assert [t["name"] for t in pace["turns"]] == ["Turn 1", "Priory", "1", "Turn 4"]
+    assert "Turn Priory" not in [t["name"] for t in pace["turns"]]
+
+    aggs = server.get_aggregates(track="Silverstone", date="2026-11-21")
+    for expected_key in ("Turn 1", "Priory", "1", "Turn 4"):
+        assert expected_key in aggs
+    assert "Turn Priory" not in aggs
+
+    priory_stats = json.loads(server.get_stats(track="Silverstone", date="2026-11-21", turn_index=1))
+    assert priory_stats[0]["turn_index"] == 1
+    assert priory_stats[0]["turn_name"] == "Priory"
+
+    unnamed_stats = json.loads(server.get_stats(track="Silverstone", date="2026-11-21", turn_index=3))
+    assert unnamed_stats[0]["turn_index"] == 3
+    assert unnamed_stats[0]["turn_name"] == "Turn 4"

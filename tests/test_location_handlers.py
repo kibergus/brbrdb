@@ -1042,6 +1042,9 @@ def test_telemetry_report_content_view() -> None:
         assert "turnNumber" not in html
         assert "data-open-plot" in html
         assert "data-tcol" in html
+        for kind in ("turn", "good", "brake", "apex", "gaze", "bad"):
+            assert f".telemetry-jump-btn.pill-{kind}" in html
+            assert f'.telemetry-jump-btn[data-pill="{kind}"]' in html
 
     # Full HTML report gets KaTeX injected into <head>
     mock_full_body = "<!DOCTYPE html><html><head><title>Full</title></head><body><div>Content</div></body></html>"

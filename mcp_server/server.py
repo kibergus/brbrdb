@@ -286,8 +286,11 @@ def get_aggregates(
     exclude_outlier_pct: float = 0.0
 ) -> dict[str, Any]:
     """
-    Returns aggregate statistics across laps for each turn. Useful for reasoning about driver
-    consistency and identifying turns where performance is unstable.
+    Returns aggregate statistics across laps for overall and each turn. Useful for reasoning about
+    driver consistency and identifying turns where performance is unstable.
+
+    Per-turn keys preserve canonical `turns[i].name` from `get_track_info()` verbatim without
+    prepending `"Turn "` (falling back to 1-based `"Turn {i + 1}"` only when unnamed).
 
     Parameters:
     - track: Track name
@@ -318,11 +321,13 @@ def get_pace_summary(
 ) -> dict[str, Any]:
     """
     Returns a structured summary of the theoretical vs. actual best lap for a session or day,
-    including per-turn deltas (with 0-indexed `turn_index`) and prioritized improvement opportunities.
+    including per-turn deltas (with 0-indexed `turn_index` and canonical `turns[i].name` preserved
+    verbatim without prepending `"Turn "`, falling back to 1-based `"Turn {i + 1}"` only when
+    unnamed) and prioritized improvement opportunities.
 
     When `reference_driver_name` (or `reference_lap`) is provided, computes a per-turn cross-driver
     benchmark (`turn_comparison`) between `driver_name` and `reference_driver_name` (each entry
-    includes a 0-indexed `turn_index`).
+    includes a 0-indexed `turn_index` and canonical `turn_name`).
     When `driver_name` is omitted on a multi-driver session, returns per-driver summaries (`drivers`)
     and automatic cross-driver comparisons against the fastest driver (`comparisons`).
 

@@ -55,7 +55,9 @@ Header Fields:
 Interactive Triggers in HTML Body:
 ----------------------------------
 Elements in the report HTML can include data attributes (or use the ``window.Telemetry`` JS helper)
-for instant client-side interactivity:
+for instant client-side interactivity. ``/telemetry/report_content/<name>`` automatically inlines
+``static/css/telemetry_report.css`` for fragment reports, so reports must NOT embed custom
+``<style>`` blocks or inline ``style="..."`` attributes on pills:
 - ``data-dist="<meters>"``: Seeks the distance cursor and updates map/plot markers.
 - ``data-xlim="<min>,<max>"`` / ``data-range="<min>,<max>"``:
   Sets the visible range in the bottom plot (meters).
@@ -63,17 +65,26 @@ for instant client-side interactivity:
   Centers/fits the map over the track segment (meters).
 - ``data-focus-range="<min>,<max>"``:
   Sets bottom plot visible range AND centers the map over that track segment.
+- ``data-lat="<lat>"`` / ``data-lng="<lng>"`` / ``data-zoom="<zoom>"``:
+  Centers the map on explicit coordinates.
 - ``data-turn="<index>"``: Selects turn sorting and switches to that turn
   (0-indexed, matching ``state.turn`` and ``get_track_info()['turns']``).
-- ``data-laps="<lap_ids>"``: Changes active lap selection.
+- ``data-laps="<lap_ids>"``: Sets Group A laps and clears Group B (``"none"``).
 - ``data-laps-a="<lap_ids>"``: Changes Group A lap selection.
-- ``data-laps-b="<lap_ids>"``: Changes Group B lap selection.
+- ``data-laps-b="<lap_ids>"``: Changes Group B lap selection (``"none"`` clears).
 - ``data-toggle-plot="<plot_name>"``: Toggles visibility of a single plot
   (e.g. ``"steering"``, ``"speed"``, ``"delta"``).
+- ``data-open-plot="<plot_name>"``: Ensures one or more bottom plots are open (idempotent).
 - ``data-plots="<comma_separated_plots>"``: Sets the exact visible plots and hides others
   (e.g. ``"speed,steering,gforce"`` or ``"none"``).
+- ``data-study="<study_id>"``: Activates a workspace study context.
+- ``data-overlays="<ids>"``: Sets active map overlays (``""`` or ``"none"`` clears all).
+- ``data-toggle-overlay="<id>"``: Toggles a single map overlay layer.
+- ``data-tcol="<mode>"``: Sets trajectory color mode (``"pedals"``, ``"speed"``, ``"delta_t"``, etc.).
+- ``data-map-type="satellite|kartsim|hybrid"``: Switches base map layer.
 - ``data-tab="map|stats"``: Switches between map and stats views.
 - ``data-rtab="report|cornering|acceleration|slip_angle"``: Switches right panel tabs.
+- ``data-side-panel="collapsed|expanded"``: Collapses or expands the right side panel.
 - Class ``telemetry-jump-btn``: Pre-styled button for interactive triggers and jumps.
 - Semantic pill modifiers (via class ``pill-<kind>`` or ``data-pill="<kind>"`` on
   ``telemetry-jump-btn``): ``turn``, ``good``, ``brake``, ``apex``, ``gaze``, ``bad``.
@@ -89,7 +100,7 @@ for instant client-side interactivity:
 Example Report File:
 --------------------
 <!-- {
-  "title": "Turn 3 Hairpin Coaching Analysis",
+  "title": "Hairpin Coaching Analysis",
   "league": "kartsim",
   "class_name": "iame_waterswift_restricted_cadet_uk",
   "date": "2026-08-21",
@@ -99,10 +110,11 @@ Example Report File:
     "tab": "map",
     "sort": "turn",
     "turn": 2,
-    "lapsA": ["18_09_practice_katia_guseinova.csv-6"],
-    "lapsB": ["18_09_practice_katia_guseinova.csv-5"],
+    "lapsA": ["18_09_practice_katia_guseinova-6"],
+    "lapsB": ["18_09_practice_katia_guseinova-5"],
     "visA": true,
     "visB": true,
+    "focusRange": [280.0, 420.0],
     "xlim": [280.0, 420.0],
     "dist": 340.0,
     "delta": true,
@@ -116,9 +128,10 @@ Example Report File:
 
 <div class="report-content">
   <div class="report-badge">Coaching Deep-Dive</div>
-  <h2>Turn 3 Hairpin Analysis</h2>
+  <h2>Hairpin Analysis</h2>
   <p>
-    Braking begins at <button class="telemetry-jump-btn" data-dist="316.5" data-xlim="290,380">316.5m</button>.
+    Braking begins at
+    <button class="telemetry-jump-btn pill-brake" data-dist="316.5" data-focus-range="290,380">316.5m</button>.
   </p>
 </div>
 """
