@@ -340,5 +340,34 @@ describe('companion.js', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(fetchMock.mock.calls[0][0]).toContain('http://127.0.0.1:38472/api/workspace/manifest');
     });
+
+    it('does not leak previous state.activeStudy on cross-session navigation unless explicitly provided', () => {
+        const assignMock = vi.fn();
+        state.activeStudy = '2026-11-20_pfi_eeg_eyetracker';
+        vi.stubGlobal('window', {
+            location: {
+                origin: 'http://127.0.0.1:5000',
+                pathname: '/telemetry/kartsim/cadet/2026-11-20/PF%20International',
+                search: '?session_id=18_00_practice&companion=1&ws_port=38472',
+                assign: assignMock
+            }
+        });
+
+        handleCompanionCommand({
+            sessionUrl: '/telemetry/club100_south/cadet_lw/2026-11-21/Silverstone?session_id=12_34_qualifying'
+        });
+        expect(assignMock).toHaveBeenCalledTimes(1);
+        expect(assignMock.mock.calls[0][0]).not.toContain('study=2026-11-20_pfi_eeg_eyetracker');
+
+        assignMock.mockClear();
+        handleCompanionCommand({
+            sessionUrl: '/telemetry/club100_south/cadet_lw/2026-11-21/Silverstone?session_id=14_15_race',
+            study: '2026-11-21_silverstone_race',
+            overlays: ['priory_lines']
+        });
+        expect(assignMock).toHaveBeenCalledTimes(1);
+        expect(assignMock.mock.calls[0][0]).toContain('study=2026-11-21_silverstone_race');
+        expect(assignMock.mock.calls[0][0]).toContain('overlays=priory_lines');
+    });
 });
 

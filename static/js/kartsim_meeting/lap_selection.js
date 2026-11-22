@@ -2198,8 +2198,6 @@ export function maybeNavigateToSessionUrl(data) {
     });
     if (data.study !== undefined && !parsedTarget.searchParams.has('study')) {
         if (data.study) parsedTarget.searchParams.set('study', String(data.study));
-    } else if (state.activeStudy && !parsedTarget.searchParams.has('study')) {
-        parsedTarget.searchParams.set('study', state.activeStudy);
     }
     if (data.overlays !== undefined && !parsedTarget.searchParams.has('overlays')) {
         const ovStr = Array.isArray(data.overlays) ? data.overlays.join(',') : String(data.overlays || '');

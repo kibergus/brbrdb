@@ -679,3 +679,191 @@ def test_sidecar_discovers_cursor_json_overlays_and_excludes_plot_groups(
     cross = next((o for o in manifest2.get('overlays') or [] if o['id'] == '2026-11-15_willow_gaze/gaze_custom'), None)
     assert cross is not None
     assert cross['render'] == 'cursor'
+
+
+def _mcp_tool_call(base_url: str, req_id: int, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    status, _, raw = _http_request(
+        f'{base_url}/mcp',
+        method='POST',
+        body={
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'method': 'tools/call',
+            'params': {'name': tool_name, 'arguments': arguments},
+        },
+    )
+    assert status == 200
+    rpc_res = json.loads(raw.decode('utf-8'))
+    assert rpc_res['result'].get('isError') is not True, rpc_res
+    parsed: dict[str, Any] = json.loads(rpc_res['result']['content'][0]['text'])
+    return parsed
+
+
+def test_sidecar_cross_session_navigation_clears_stale_study_and_overlays(
+    sidecar_instance: tuple[str, int, Path],
+) -> None:
+    """T6: switching session_url across tracks/dates/sessions clears active_overlays and detaches
+    active_study unless study/overlays are explicitly specified."""
+    _, port, _ = sidecar_instance
+    base_url = f'http://127.0.0.1:{port}'
+
+    ws = _SimpleWsClient(port)
+    try:
+        ready_initial = ws.recv_json(timeout=4.0)
+        assert ready_initial['type'] == 'COMPANION_READY'
+
+        # 1. Open PFI session with study & overlay
+        pfi_res = _mcp_tool_call(
+            base_url,
+            101,
+            'set_telemetry_view',
+            {
+                'session_url': '/telemetry/kartsim/cadet/2026-11-20/PF%20International?session_id=18_00_practice',
+                'study': '2026-11-20_pfi_eeg_eyetracker',
+                'overlays': ['beta_heatmap'],
+            },
+        )
+        assert pfi_res['active_study'] == '2026-11-20_pfi_eeg_eyetracker'
+        assert pfi_res['active_overlays'] == ['beta_heatmap']
+
+        status_pfi = _mcp_tool_call(base_url, 102, 'get_telemetry_view_status', {})
+        assert status_pfi['active_study'] == '2026-11-20_pfi_eeg_eyetracker'
+        assert status_pfi['active_overlays'] == ['beta_heatmap']
+
+        # 2. Same-session update keeps active_study & active_overlays intact
+        same_res = _mcp_tool_call(
+            base_url,
+            103,
+            'set_telemetry_view',
+            {
+                'session_url': (
+                    '/telemetry/kartsim/cadet/2026-11-20/'
+                    'PF%20International?session_id=18_00_practice&tab=map'
+                ),
+                'dist': 120.0,
+            },
+        )
+        assert same_res['active_study'] == '2026-11-20_pfi_eeg_eyetracker'
+        assert same_res['active_overlays'] == ['beta_heatmap']
+
+        # Drain WS frames accumulated so far
+        ws.close()
+        ws = _SimpleWsClient(port)
+        assert ws.recv_json(timeout=4.0)['type'] == 'COMPANION_READY'
+
+        # 3. Cross-track/date switch to Silverstone without study/overlays clears both
+        silv_res = _mcp_tool_call(
+            base_url,
+            104,
+            'set_telemetry_view',
+            {
+                'session_url': '/telemetry/club100_south/cadet_lw/2026-11-21/Silverstone?session_id=12_34_qualifying',
+            },
+        )
+        assert silv_res['active_study'] == ''
+        assert silv_res['active_overlays'] == []
+
+        status_silv = _mcp_tool_call(base_url, 105, 'get_telemetry_view_status', {})
+        assert status_silv['active_study'] == ''
+        assert status_silv['active_overlays'] == []
+
+        frame_a = ws.recv_json(timeout=4.0)
+        frame_b = ws.recv_json(timeout=4.0)
+        frames = [frame_a, frame_b]
+        sync_frames = [f for f in frames if f.get('type') == 'workspace_sync']
+        jump_frames = [f for f in frames if f.get('type') == 'telemetry_jump']
+        assert len(sync_frames) == 1
+        assert sync_frames[0]['study'] == ''
+        assert sync_frames[0]['activeOverlays'] == []
+        assert len(jump_frames) == 1
+        assert jump_frames[0]['study'] == ''
+        assert jump_frames[0]['overlays'] == []
+
+        # Reconnecting browser after navigation gets clean COMPANION_READY
+        ws2 = _SimpleWsClient(port)
+        try:
+            ready_after = ws2.recv_json(timeout=4.0)
+            assert ready_after['type'] == 'COMPANION_READY'
+            assert ready_after['study'] == ''
+            assert ready_after['activeOverlays'] == []
+        finally:
+            ws2.close()
+
+        # 4. Set Silverstone study/overlay, then switch session_id on same track/date -> clears both
+        _mcp_tool_call(
+            base_url,
+            106,
+            'set_telemetry_view',
+            {
+                'study': '2026-11-21_silverstone',
+                'overlays': ['priory_lines'],
+            },
+        )
+        race_res = _mcp_tool_call(
+            base_url,
+            107,
+            'set_telemetry_view',
+            {
+                'session_url': '/telemetry/club100_south/cadet_lw/2026-11-21/Silverstone?session_id=14_15_race',
+            },
+        )
+        assert race_res['active_study'] == ''
+        assert race_res['active_overlays'] == []
+
+        # 5. Cross-session switch WITH explicit study & overlays applies them cleanly
+        final_res = _mcp_tool_call(
+            base_url,
+            108,
+            'set_telemetry_view',
+            {
+                'session_url': '/telemetry/club100_south/cadet_lw/2026-11-21/Silverstone?session_id=15_30_final',
+                'study': '2026-11-21_silverstone_final',
+                'overlays': ['exit_speed'],
+            },
+        )
+        assert final_res['active_study'] == '2026-11-21_silverstone_final'
+        assert final_res['active_overlays'] == ['exit_speed']
+
+        # 6. Cross-session switch via POST /api/action clears stale study & overlays
+        act_status, _, _ = _http_request(
+            f'{base_url}/api/action',
+            method='POST',
+            body={'sessionUrl': '/telemetry/kartsim/cadet/2026-11-22/Lydd?session_id=10_00_practice'},
+        )
+        assert act_status == 200
+        status_lydd = _mcp_tool_call(base_url, 109, 'get_telemetry_view_status', {})
+        assert status_lydd['active_study'] == ''
+        assert status_lydd['active_overlays'] == []
+
+        # 7. Partial specification: explicit study clears old overlays; explicit overlays detaches old study
+        _mcp_tool_call(
+            base_url,
+            110,
+            'set_telemetry_view',
+            {'study': '2026-11-22_lydd_a', 'overlays': ['old_ov']},
+        )
+        only_study = _mcp_tool_call(
+            base_url,
+            111,
+            'set_telemetry_view',
+            {
+                'session_url': '/telemetry/kartsim/cadet/2026-11-22/Lydd?session_id=11_00_race',
+                'study': '2026-11-22_lydd_b',
+            },
+        )
+        assert only_study['active_study'] == '2026-11-22_lydd_b'
+        assert only_study['active_overlays'] == []
+
+        only_overlays = _mcp_tool_call(
+            base_url,
+            112,
+            'set_telemetry_view',
+            {
+                'session_url': '/telemetry/kartsim/cadet/2026-11-22/Lydd?session_id=12_00_final',
+                'overlays': ['new_ov'],
+            },
+        )
+        assert only_overlays['active_study'] == ''
+        assert only_overlays['active_overlays'] == ['new_ov']
+    finally:
+        ws.close()
