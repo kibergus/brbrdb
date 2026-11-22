@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import array
 import os
 import json
 import csv
@@ -60,6 +61,10 @@ DATA_DIR = os.path.realpath(os.path.expanduser(config['data_dir']))
 
 MAX_METADATA_SIZE = 200 * 1024 * 1024  # 200 MB
 STREAM_FLUSH_INTERVAL_SEC = 15.0
+SUMMARY_REQUIRED_CHANNELS: frozenset[str] = frozenset({
+    'Time', 'x', 'z', 'Latitude', 'Longitude',
+    'Avg Track Wetness', 'Lap', 'Lap Distance',
+})
 _SAFE_SESSION_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 
 
@@ -1615,7 +1620,7 @@ class StreamingByteReader:
         if self.pos >= len(self.buffer):
             self.buffer.clear()
             self.pos = 0
-        elif self.pos > 32 * 1024:
+        elif self.pos > 256 * 1024 and self.pos * 2 >= len(self.buffer):
             del self.buffer[:self.pos]
             self.pos = 0
 
@@ -1666,17 +1671,28 @@ class StreamingByteReader:
         Raises:
             BadRequest: If the 3-byte header or chunk payload is truncated.
         """
-        hdr = self.read_exact(3)
-        if not hdr:
+        if len(self.buffer) - self.pos < 3:
+            self._fill_buffer(3)
+        avail = len(self.buffer) - self.pos
+        if avail == 0:
             return None
-        if len(hdr) < 3:
+        if avail < 3:
             raise BadRequest('Truncated BRT1 chunk header.')
-        chunk_len, chunk_type = struct.unpack('<HB', hdr)
-        payload = self.read_exact(chunk_len)
-        if len(payload) < chunk_len:
-            raise BadRequest(
-                f'Truncated BRT1 chunk payload: expected {chunk_len} bytes, got {len(payload)}.'
-            )
+        chunk_len, chunk_type = struct.unpack_from('<HB', self.buffer, self.pos)
+        total_needed = 3 + chunk_len
+        if avail < total_needed:
+            self._fill_buffer(total_needed)
+            avail = len(self.buffer) - self.pos
+            if avail < total_needed:
+                got = max(0, avail - 3)
+                raise BadRequest(
+                    f'Truncated BRT1 chunk payload: expected {chunk_len} bytes, got {got}.'
+                )
+        payload_start = self.pos + 3
+        payload_end = payload_start + chunk_len
+        payload = bytes(self.buffer[payload_start:payload_end])
+        self.pos = payload_end
+        self._compact_buffer()
         return chunk_type, payload
 
     def read_chunks(self) -> Iterator[tuple[int, bytes]]:
@@ -1883,7 +1899,7 @@ def _inherit_existing_driver_metadata(
         for fn in sorted(os.listdir(act_prim_dir)):
             if fn.endswith('.brt1'):
                 try:
-                    raw_m, _, _, _, s_dt = telemetry_store.read_brt1_segment(os.path.join(act_prim_dir, fn))
+                    raw_m, _, _, s_dt = telemetry_store.read_brt1_segment_header(os.path.join(act_prim_dir, fn))
                     existing_meta = telemetry_store._normalize_metadata_dict(raw_m, s_dt)
                     if existing_meta:
                         break
@@ -1964,11 +1980,12 @@ def _inherit_existing_driver_metadata(
             metadata.camera_projection = ex_norm_proj
 
 
-def _load_preexisting_primary_records_for_summary(
+def _load_preexisting_primary_summary_columns(
     telemetry_dir: str,
     driver_stem: str,
-) -> list[dict[str, Any]]:
-    """Load pre-existing primary records (from .brtc, .active/_primary, or .csv) for leaderboard merging."""
+    target_date: datetime.date,
+) -> dict[str, np.ndarray]:
+    """Load only summary-relevant float64 columns from pre-existing primary telemetry."""
     prim_brtc = telemetry_store.primary_brtc_path(telemetry_dir, driver_stem)
     csv_p = telemetry_store.legacy_csv_path(telemetry_dir, driver_stem)
     act_prim_dir = os.path.join(
@@ -1984,44 +2001,346 @@ def _load_preexisting_primary_records_for_summary(
         ]
 
     if not seg_paths and not os.path.exists(prim_brtc) and not os.path.exists(csv_p):
-        return []
+        return {}
 
-    p_meta, p_order, p_cols, _ = telemetry_store._merge_stream_data(
+    p_meta, _, p_cols, _ = telemetry_store._merge_stream_data(
         existing_brtc=prim_brtc if os.path.exists(prim_brtc) else None,
         existing_csv=csv_p if os.path.exists(csv_p) else None,
         segment_paths=seg_paths,
+        requested_channels=set(SUMMARY_REQUIRED_CHANNELS),
     )
     if not p_cols or 'Time' not in p_cols or len(p_cols['Time']) == 0:
-        return []
+        return {}
 
-    start_date_str = str(p_meta.get('session_start_date') or '1970-01-01')
+    t_arr = p_cols['Time']
+    valid_t = np.isfinite(t_arr)
+    if not np.any(valid_t):
+        return {}
+    if not np.all(valid_t):
+        p_cols = {k: np.ascontiguousarray(v[valid_t]) for k, v in p_cols.items()}
+
+    start_date_str = str(p_meta.get('session_start_date') or '')
+    if start_date_str:
+        try:
+            pre_date = datetime.date.fromisoformat(start_date_str[:10])
+            if pre_date != target_date:
+                day_shift_s = (pre_date - target_date).days * 86400.0
+                p_cols = dict(p_cols)
+                p_cols['Time'] = p_cols['Time'] + day_shift_s
+        except ValueError:
+            pass
+
+    return p_cols
+
+
+def _segment_has_any_samples(segment_path: str) -> bool:
+    """Check whether a .brt1 segment file contains at least one valid telemetry sample."""
+    if not os.path.exists(segment_path):
+        return False
     try:
-        d_obj = datetime.date.fromisoformat(start_date_str[:10])
-    except ValueError:
-        d_obj = datetime.date(1970, 1, 1)
-    midnight = datetime.datetime(d_obj.year, d_obj.month, d_obj.day)
+        with open(segment_path, 'rb') as f:
+            magic_hdr = f.read(3)
+            if len(magic_hdr) < 3:
+                return False
+            m_len, m_type = struct.unpack('<HB', magic_hdr)
+            if m_type != 0x01 or f.read(m_len) != b'BRT1':
+                return False
 
-    cols_to_read = [c for c in p_order if c in p_cols]
-    n_rows = len(p_cols['Time'])
-    records: list[dict[str, Any]] = []
-    for i in range(n_rows):
-        t_sec = float(p_cols['Time'][i])
-        if math.isnan(t_sec):
-            continue
-        rec: dict[str, Any] = {}
-        for c_name in cols_to_read:
-            val = float(p_cols[c_name][i])
-            if math.isnan(val) or math.isinf(val):
-                rec[c_name] = ''
-            elif c_name == 'Time':
-                dt_sample = midnight + datetime.timedelta(seconds=val)
-                rec['Time'] = dt_sample.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
-            elif c_name == 'Lap':
-                rec['Lap'] = str(int(round(val)))
+            meta_hdr = f.read(3)
+            if len(meta_hdr) < 3:
+                return False
+            meta_len, meta_type = struct.unpack('<HB', meta_hdr)
+            if meta_type != 0x02:
+                return False
+            meta_payload = f.read(meta_len)
+            if len(meta_payload) < meta_len:
+                return False
+
+            meta_json = json.loads(meta_payload.decode('utf-8'))
+            ch_names = [str(c['name']) for c in (meta_json.get('channels') or [])]
+            m = len(ch_names)
+            if m == 0:
+                return False
+            time_idx = ch_names.index('Time') if 'Time' in ch_names else None
+            time_is_valid = (time_idx is None)
+
+            while True:
+                hdr = f.read(3)
+                if len(hdr) < 3:
+                    return False
+                c_len, c_type = struct.unpack('<HB', hdr)
+                if c_type == 0xFF:
+                    return False
+                payload = f.read(c_len)
+                if len(payload) < c_len:
+                    return False
+                if c_type == 0x03:
+                    if c_len != m * 8:
+                        return False
+                    if time_idx is None:
+                        return True
+                    t_val = struct.unpack_from('<d', payload, time_idx * 8)[0]
+                    time_is_valid = not math.isnan(t_val)
+                    if time_is_valid:
+                        return True
+                elif c_type == 0x04:
+                    row_sz = m * 2
+                    if row_sz == 0 or c_len % row_sz != 0:
+                        return False
+                    if c_len > 0:
+                        if time_idx is None:
+                            return True
+                        if time_is_valid:
+                            d_t = struct.unpack_from('<h', payload, time_idx * 2)[0]
+                            if d_t != -32768:
+                                return True
+                            time_is_valid = False
+    except Exception:
+        return False
+
+
+def process_telemetry_summary_from_columns(
+    cols: dict[str, np.ndarray],
+    session_info: CSVSessionMetadata,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Compute session metadata_json and leaderboard summary DataFrame directly from NumPy columns."""
+    dt = session_info.session_start_datetime
+
+    track_info, resolved_track_name = resolve_track(
+        session_info.track_name, session_info.track_configuration
+    )
+    centerline = None
+    if track_info:
+        centerline = track_info.get('center_line')
+    else:
+        logger.warning(f"Track data not found for: '{resolved_track_name}'")
+        track_info = {}
+
+    origin: track_data.TrackOrigin | None = session_info.origin
+    if origin is None:
+        try:
+            if session_info.league == 'kartsim':
+                origin = rfactor.get_track_origin(resolved_track_name)
+            elif session_info.league in ('acevo', 'ac'):
+                origin = assetto_corsa.get_track_origin(resolved_track_name)
+        except ValueError as e:
+            raise NotFound(str(e)) from e
+
+    time_arr = np.asarray(cols.get('Time', np.zeros(0, dtype=np.float64)), dtype=np.float64)
+    n_records = len(time_arr)
+
+    lat_arr = np.full(n_records, np.nan, dtype=np.float64)
+    lon_arr = np.full(n_records, np.nan, dtype=np.float64)
+    if origin is not None and 'x' in cols and 'z' in cols:
+        lat_xz, lon_xz = telemetry_calculators.compute_gps_from_local_xz(cols['x'], cols['z'], origin)
+        xz_valid = np.isfinite(lat_xz) & np.isfinite(lon_xz)
+        lat_arr[xz_valid] = lat_xz[xz_valid]
+        lon_arr[xz_valid] = lon_xz[xz_valid]
+        need_fallback = ~xz_valid
+    else:
+        need_fallback = np.ones(n_records, dtype=bool)
+
+    if np.any(need_fallback) and 'Latitude' in cols and 'Longitude' in cols:
+        raw_lat = np.asarray(cols['Latitude'], dtype=np.float64)
+        raw_lon = np.asarray(cols['Longitude'], dtype=np.float64)
+        valid_gps = (
+            need_fallback
+            & np.isfinite(raw_lat) & (raw_lat != 0.0)
+            & np.isfinite(raw_lon) & (raw_lon != 0.0)
+        )
+        lat_arr[valid_gps] = raw_lat[valid_gps]
+        lon_arr[valid_gps] = raw_lon[valid_gps]
+
+    ref_lat: float | None = None
+    ref_lon: float | None = None
+    max_dist_m = 5000.0
+    if track_info:
+        if centerline and isinstance(centerline, list):
+            cl_lat_vals = [p['lat'] for p in centerline if isinstance(p, dict) and 'lat' in p]
+            cl_lon_vals = [p['lon'] for p in centerline if isinstance(p, dict) and 'lon' in p]
+            if cl_lat_vals and cl_lon_vals:
+                ref_lat = float(np.mean(cl_lat_vals))
+                ref_lon = float(np.mean(cl_lon_vals))
+        if ref_lat is None:
+            origin_dict = track_info.get('origin')
+            if origin_dict and isinstance(origin_dict, dict) and 'lat' in origin_dict and 'lon' in origin_dict:
+                ref_lat = float(origin_dict['lat'])
+                ref_lon = float(origin_dict['lon'])
+
+    valid_coord = (
+        np.isfinite(lat_arr)
+        & np.isfinite(lon_arr)
+        & ~((lat_arr == 0.0) & (lon_arr == 0.0))
+        & (lat_arr >= -90.0) & (lat_arr <= 90.0)
+        & (lon_arr >= -180.0) & (lon_arr <= 180.0)
+    )
+    if ref_lat is None and np.any(valid_coord):
+        ref_lat = float(np.median(lat_arr[valid_coord]))
+        ref_lon = float(np.median(lon_arr[valid_coord]))
+        max_dist_m = 10000.0
+
+    if ref_lat is not None and ref_lon is not None:
+        dlat = (lat_arr - ref_lat) * 111_000.0
+        dlon = (lon_arr - ref_lon) * 111_000.0 * math.cos(math.radians(ref_lat))
+        in_bounds = valid_coord & ((dlat * dlat + dlon * dlon) <= (max_dist_m * max_dist_m))
+        lat_arr = np.where(in_bounds, lat_arr, np.nan)
+        lon_arr = np.where(in_bounds, lon_arr, np.nan)
+
+    lap_col = np.ones(n_records, dtype=int)
+    lap_distance_m = np.full(n_records, np.nan, dtype=np.float64)
+    turns: list[dict] = []
+    lap_length = 1000.0
+    sector_end: list[Any] = []
+
+    if track_info and centerline:
+        cl_lat = np.array([p['lat'] for p in centerline], dtype=float)
+        cl_lon = np.array([p['lon'] for p in centerline], dtype=float)
+        cl_dist = np.array([p['dist'] for p in centerline], dtype=float)
+        lap_length = float(track_info.get('lap_length', 1000.0))
+        turns = track_info.get('turns', [])
+        sector_end = track_info.get('sector_end', [])
+
+        lap_col = _telemetry_native.detect_lap_crossings(
+            lat_arr, lon_arr, cl_lat, cl_lon, cl_dist, lap_length
+        )
+        lap_distance_m = _telemetry_native.interpolate_lap_distances(
+            lat_arr, lon_arr, lap_col, cl_lat, cl_lon, cl_dist, lap_length
+        )
+    else:
+        if 'Lap' in cols:
+            raw_lap = np.asarray(cols['Lap'], dtype=np.float64)
+            lap_col = np.where(np.isfinite(raw_lap), raw_lap, 1.0).astype(int)
+        if 'Lap Distance' in cols:
+            lap_distance_m = np.asarray(cols['Lap Distance'], dtype=np.float64)
+
+    laps_data: list[dict[str, Any]] = []
+    if n_records > 0:
+        is_monotonic = n_records == 1 or bool(np.all(lap_col[1:] >= lap_col[:-1]))
+        if is_monotonic:
+            split_idxs = np.flatnonzero(lap_col[1:] != lap_col[:-1]) + 1
+            starts = np.concatenate(([0], split_idxs))
+            ends = np.concatenate((split_idxs - 1, [n_records - 1]))
+            for s_idx, e_idx in zip(starts, ends):
+                l_num = int(lap_col[s_idx])
+                t0 = float(time_arr[s_idx])
+                t1 = float(time_arr[e_idx])
+                dt_sec = (t1 - t0) if (math.isfinite(t0) and math.isfinite(t1)) else 0.0
+                laps_data.append({
+                    'num': l_num,
+                    'time': dt_sec,
+                    'dists': lap_distance_m[s_idx:e_idx + 1],
+                })
+        else:
+            for l_num_np in np.unique(lap_col):
+                l_num = int(l_num_np)
+                lap_idxs = np.flatnonzero(lap_col == l_num)
+                t0 = float(time_arr[lap_idxs[0]])
+                t1 = float(time_arr[lap_idxs[-1]])
+                dt_sec = (t1 - t0) if (math.isfinite(t0) and math.isfinite(t1)) else 0.0
+                laps_data.append({
+                    'num': l_num,
+                    'time': dt_sec,
+                    'dists': lap_distance_m[lap_idxs],
+                })
+
+    best_lap_time = ''
+    best_lap_num = ''
+
+    valid_lap_nums = set()
+    for lap in laps_data:
+        if is_lap_valid(lap['dists'], turns, lap_length):
+            valid_lap_nums.add(lap['num'])
+
+    candidate_times = [lap['time'] for lap in laps_data if lap['time'] > 0 and lap['num'] in valid_lap_nums]
+    if candidate_times:
+        median_lap_time = float(np.median(candidate_times))
+        if median_lap_time > 0:
+            for lap in laps_data:
+                if lap['num'] in valid_lap_nums and lap['time'] > 10.0 * median_lap_time:
+                    valid_lap_nums.remove(lap['num'])
+
+    valid_laps = [lap for lap in laps_data if lap['time'] > 0 and lap['num'] in valid_lap_nums]
+    if valid_laps:
+        best_lap_info = min(valid_laps, key=lambda x: x['time'])
+        best_lap_time = sanitize.format_time(best_lap_info['time'])
+        best_lap_num = str(best_lap_info['num'])
+
+    max_lap_num = int(max(lap['num'] for lap in laps_data)) if laps_data else 0
+
+    headers = ['Pos', 'Positions Gained', 'No', 'Name', 'Laps', 'Time', '', 'Avg Speed', 'Gap', 'Best', 'On']
+    for idx in range(1, max_lap_num + 1):
+        headers.append(f'Lap {idx}')
+
+    lap_dict = {
+        lap['num']: sanitize.format_time(lap['time'])
+        for lap in laps_data
+        if lap['num'] in valid_lap_nums
+    }
+
+    kart_num_str = str(session_info.kart_number) if session_info.kart_number is not None else ''
+    summary_row = [
+        '1', '0', kart_num_str, session_info.driver_name, str(len(valid_laps)),
+        '', '', '', '', best_lap_time, best_lap_num
+    ]
+    for idx in range(1, max_lap_num + 1):
+        summary_row.append(lap_dict.get(idx, ''))
+
+    df_summary = pd.DataFrame([summary_row], columns=headers)
+
+    track_conditions = session_info.track_conditions
+    weather = session_info.weather
+    if not track_conditions and 'Avg Track Wetness' in cols:
+        wet_arr = np.asarray(cols['Avg Track Wetness'], dtype=np.float64)
+        wet_valid = wet_arr[np.isfinite(wet_arr)]
+        if wet_valid.size > 0:
+            avg_wetness = float(np.mean(wet_valid))
+            if avg_wetness > 0.1:
+                inferred = 'Wet'
+            elif avg_wetness > 0.02:
+                inferred = 'Damp'
             else:
-                rec[c_name] = val
-        records.append(rec)
-    return records
+                inferred = 'Dry'
+            track_conditions = inferred
+            if not weather:
+                weather = inferred
+
+    canonical_track_name = (
+        (track_info.get('track_name') if track_info else None)
+        or sanitize.humanize_track_name(resolved_track_name)
+    )
+
+    metadata_json: dict[str, Any] = {
+        'alphatiming_url': '',
+        'session_start_datetime': (
+            dt.strftime('%Y-%m-%d %H:%M:%S')
+            if (getattr(session_info, 'has_seconds', False) or dt.second)
+            else dt.strftime('%Y-%m-%d %H:%M')
+        ),
+        'track_name': canonical_track_name,
+        'meeting_name': canonical_track_name,
+        'league': session_info.league,
+        'class_name': session_info.class_name,
+        'session_name': session_info.session_name,
+        'short_name': session_info.session_name,
+        'track_conditions': track_conditions,
+        'temperature': session_info.temperature,
+        'weather': weather,
+        'track_temperature': '',
+        'sector_end': sector_end,
+    }
+
+    if session_info.distance_to_rear_axle is not None:
+        metadata_json['distance_to_rear_axle'] = session_info.distance_to_rear_axle
+    if session_info.track_configuration is not None:
+        metadata_json['track_configuration'] = session_info.track_configuration
+    if session_info.origin is not None:
+        metadata_json['track_origin_lat'] = session_info.origin.lat
+        metadata_json['track_origin_lon'] = session_info.origin.lon
+        metadata_json['track_origin_heading'] = session_info.origin.heading
+    if session_info.camera_projection is not None:
+        metadata_json['camera_projection'] = session_info.camera_projection
+
+    return metadata_json, df_summary
 
 
 def _match_existing_aux_session_filename(
@@ -2174,88 +2493,165 @@ def _resolve_upload_session_context(
 class _PrimarySummaryUpdater:
     """Maintains 15s / EOS session leaderboard summary updates for primary telemetry streams."""
 
-    def __init__(self, ctx: _UploadSessionContext, preexisting_records: list[dict[str, Any]]) -> None:
+    def __init__(self, ctx: _UploadSessionContext, preexisting_cols: dict[str, np.ndarray]) -> None:
         self.ctx = ctx
-        self._preexisting = preexisting_records
+        self._preexisting: dict[str, np.ndarray] | None = preexisting_cols or None
         self._pruned_and_merged = False
-        self._all_raw_records: list[dict[str, Any]] = []
-        self._buffered_records: list[dict[str, Any]] = []
+        self._acc_cols: dict[str, np.ndarray] = {}
+        self._acc_count = 0
+        self._tracked_names: list[str] = []
+        self._buf_cols: dict[str, array.array[float]] = {}
+        self._buf_count = 0
         self.db_session_id: str | None = None
 
-    def add_record(self, rec: dict[str, Any]) -> None:
-        self._buffered_records.append(rec)
+    def init_stream_channels(self, tracked_names: list[str]) -> None:
+        self._tracked_names = list(tracked_names)
+        self._buf_cols = {name: array.array('d') for name in self._tracked_names}
+        self._buf_count = 0
+
+    def append_sample(self, values: list[float]) -> None:
+        if not self.ctx.has_alphatiming:
+            for name, val in zip(self._tracked_names, values):
+                self._buf_cols[name].append(val)
+        self._buf_count += 1
+
+    def append_batch(self, batch_cols: dict[str, np.ndarray], count: int) -> None:
+        if count <= 0:
+            return
+        if not self.ctx.has_alphatiming:
+            for name in self._tracked_names:
+                arr = batch_cols.get(name)
+                if arr is not None:
+                    self._buf_cols[name].frombytes(np.ascontiguousarray(arr, dtype=np.float64).tobytes())
+                else:
+                    self._buf_cols[name].extend([math.nan] * count)
+        self._buf_count += count
 
     def has_buffered(self) -> bool:
-        return bool(self._buffered_records)
+        return self._buf_count > 0
 
     def flush(self) -> None:
-        if not self._buffered_records:
+        if self._buf_count == 0:
             return
-        new_records = list(self._buffered_records)
-        self._buffered_records.clear()
+        n_new = self._buf_count
+        self._buf_count = 0
+
+        if self.ctx.has_alphatiming:
+            for buf in self._buf_cols.values():
+                del buf[:]
+            meeting_folder_name = os.path.basename(self.ctx.meeting_dir)
+            self.db_session_id = f'{meeting_folder_name}_{self.ctx.session_filename}'
+            invalidate_plot_cache([self.db_session_id, self.ctx.session_filename])
+            return
+
+        new_cols: dict[str, np.ndarray] = {}
+        for name, buf in self._buf_cols.items():
+            arr = np.frombuffer(buf, dtype=np.float64).copy()
+            del buf[:]
+            new_cols[name] = arr
+        if 'Time' not in new_cols:
+            new_cols['Time'] = np.full(n_new, np.nan, dtype=np.float64)
 
         if not self._pruned_and_merged:
-            new_timestamps = [
-                dt for r in new_records
-                if r.get('Time') and (dt := to_naive_datetime(r.get('Time'))) is not None
-            ]
-            if new_timestamps and self._preexisting:
-                min_new_ts = min(new_timestamps)
-                kept = [
-                    r for r in self._preexisting
-                    if (dt_old := to_naive_datetime(r.get('Time'))) is not None and dt_old < min_new_ts
-                ]
-                self._all_raw_records.extend(kept)
-            self._all_raw_records.extend(new_records)
+            if self._preexisting and 'Time' in self._preexisting:
+                new_t = new_cols['Time']
+                valid_new_t = new_t[np.isfinite(new_t)]
+                if valid_new_t.size > 0:
+                    min_new_t = float(np.min(valid_new_t))
+                    pre_t = self._preexisting['Time']
+                    keep_pre = np.isfinite(pre_t) & (pre_t < min_new_t - 1e-6)
+                    n_keep = int(np.sum(keep_pre))
+                    if n_keep > 0:
+                        all_keys = list(dict.fromkeys([*self._preexisting.keys(), *new_cols.keys()]))
+                        merged: dict[str, np.ndarray] = {}
+                        for col in all_keys:
+                            part_a = (
+                                self._preexisting[col][keep_pre]
+                                if col in self._preexisting
+                                else np.full(n_keep, np.nan, dtype=np.float64)
+                            )
+                            part_b = (
+                                new_cols[col]
+                                if col in new_cols
+                                else np.full(n_new, np.nan, dtype=np.float64)
+                            )
+                            merged[col] = np.concatenate([part_a, part_b])
+                        self._acc_cols = merged
+                        self._acc_count = n_keep + n_new
+                    else:
+                        self._acc_cols = new_cols
+                        self._acc_count = n_new
+                else:
+                    self._acc_cols = new_cols
+                    self._acc_count = n_new
+            else:
+                self._acc_cols = new_cols
+                self._acc_count = n_new
+            self._preexisting = None
             self._pruned_and_merged = True
         else:
-            self._all_raw_records.extend(new_records)
+            if self._acc_count == 0:
+                self._acc_cols = new_cols
+                self._acc_count = n_new
+            else:
+                all_keys = list(dict.fromkeys([*self._acc_cols.keys(), *new_cols.keys()]))
+                merged_next: dict[str, np.ndarray] = {}
+                for col in all_keys:
+                    part_a = (
+                        self._acc_cols[col]
+                        if col in self._acc_cols
+                        else np.full(self._acc_count, np.nan, dtype=np.float64)
+                    )
+                    part_b = (
+                        new_cols[col]
+                        if col in new_cols
+                        else np.full(n_new, np.nan, dtype=np.float64)
+                    )
+                    merged_next[col] = np.concatenate([part_a, part_b])
+                self._acc_cols = merged_next
+                self._acc_count += n_new
 
-        if not self._all_raw_records:
+        if self._acc_count == 0:
             return
 
         metadata = self.ctx.metadata
-        _, metadata_json, df_summary = process_telemetry_derivative_data(
-            self._all_raw_records, metadata, DATA_DIR
+        metadata_json, df_summary = process_telemetry_summary_from_columns(
+            self._acc_cols, metadata
         )
 
-        if not self.ctx.has_alphatiming:
-            lock_path = f'{self.ctx.summary_path}.lock'
-            with session_file_lock(lock_path):
-                if os.path.exists(self.ctx.meta_path):
-                    try:
-                        with open(self.ctx.meta_path, 'r', encoding='utf-8') as f:
-                            ex_meta = json.load(f)
-                        ex_dt_str = ex_meta.get('session_start_datetime')
-                        if ex_dt_str:
-                            ex_dt = session_time.parse_session_start_datetime_tolerant(ex_dt_str)
-                            resolved_dt = session_time.resolve_start_datetime_overwrite(
-                                ex_dt, metadata.session_start_datetime, getattr(metadata, 'has_seconds', False)
-                            )
-                            metadata_json['session_start_datetime'] = (
-                                resolved_dt.strftime('%Y-%m-%d %H:%M:%S')
-                                if (getattr(metadata, 'has_seconds', False) or resolved_dt.second)
-                                else resolved_dt.strftime('%Y-%m-%d %H:%M')
-                            )
-                        for k in ('temperature', 'weather', 'track_conditions', 'track_temperature'):
-                            if not metadata_json.get(k) and ex_meta.get(k):
-                                metadata_json[k] = ex_meta[k]
-                        if not metadata_json.get('camera_projection') and ex_meta.get('camera_projection') is not None:
-                            ex_proj = telemetry_brtc.normalize_camera_projection(ex_meta.get('camera_projection'))
-                            if ex_proj is not None:
-                                metadata_json['camera_projection'] = ex_proj
-                    except Exception:
-                        pass
+        lock_path = f'{self.ctx.summary_path}.lock'
+        with session_file_lock(lock_path):
+            if os.path.exists(self.ctx.meta_path):
+                try:
+                    with open(self.ctx.meta_path, 'r', encoding='utf-8') as f:
+                        ex_meta = json.load(f)
+                    ex_dt_str = ex_meta.get('session_start_datetime')
+                    if ex_dt_str:
+                        ex_dt = session_time.parse_session_start_datetime_tolerant(ex_dt_str)
+                        resolved_dt = session_time.resolve_start_datetime_overwrite(
+                            ex_dt, metadata.session_start_datetime, getattr(metadata, 'has_seconds', False)
+                        )
+                        metadata_json['session_start_datetime'] = (
+                            resolved_dt.strftime('%Y-%m-%d %H:%M:%S')
+                            if (getattr(metadata, 'has_seconds', False) or resolved_dt.second)
+                            else resolved_dt.strftime('%Y-%m-%d %H:%M')
+                        )
+                    for k in ('temperature', 'weather', 'track_conditions', 'track_temperature'):
+                        if not metadata_json.get(k) and ex_meta.get(k):
+                            metadata_json[k] = ex_meta[k]
+                    if not metadata_json.get('camera_projection') and ex_meta.get('camera_projection') is not None:
+                        ex_proj = telemetry_brtc.normalize_camera_projection(ex_meta.get('camera_projection'))
+                        if ex_proj is not None:
+                            metadata_json['camera_projection'] = ex_proj
+                except Exception:
+                    pass
 
-                with open(self.ctx.meta_path, 'w', encoding='utf-8') as f:
-                    json.dump(metadata_json, f, indent=4)
+            with open(self.ctx.meta_path, 'w', encoding='utf-8') as f:
+                json.dump(metadata_json, f, indent=4)
 
-                df_merged_summary = merge_driver_summary(self.ctx.summary_path, df_summary)
-                df_merged_summary.to_csv(self.ctx.summary_path, index=False)
-                self.db_session_id = populate_db.populate_single_session(self.ctx.meta_path, db.conn, DATA_DIR)
-        else:
-            meeting_folder_name = os.path.basename(self.ctx.meeting_dir)
-            self.db_session_id = f'{meeting_folder_name}_{self.ctx.session_filename}'
+            df_merged_summary = merge_driver_summary(self.ctx.summary_path, df_summary)
+            df_merged_summary.to_csv(self.ctx.summary_path, index=False)
+            self.db_session_id = populate_db.populate_single_session(self.ctx.meta_path, db.conn, DATA_DIR)
 
         invalidate_plot_cache([self.db_session_id, self.ctx.session_filename])
 
@@ -2295,10 +2691,24 @@ def _stream_brt1_into_segment(
     """Stream incoming BRT1 chunks directly into segment_path on disk (shared by primary & aux)."""
     m = len(channel_names)
     time_idx = channel_names.index('Time') if 'Time' in channel_names else None
-    current_values = [math.nan] * m
     sample_count = 0
+    chunks_since_time_check = 0
     last_flush = time.time()
     start_naive = ctx.metadata.session_start_datetime.replace(tzinfo=None)
+    ref_midnight = start_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+    time_offset_s = (start_naive - ref_midnight).total_seconds()
+
+    tracked: list[tuple[str, int, float]] = []
+    if summary_updater is not None and not ctx.has_alphatiming:
+        tracked = [
+            (name, idx, channel_scales[idx])
+            for idx, name in enumerate(channel_names)
+            if name in SUMMARY_REQUIRED_CHANNELS
+        ]
+        summary_updater.init_stream_channels([t[0] for t in tracked])
+    n_tracked = len(tracked)
+    tracked_vals = [math.nan] * n_tracked
+    tracked_time_pos = next((k for k, (name, _, _) in enumerate(tracked) if name == 'Time'), None)
 
     channels_spec = [
         {'name': name, 'scale': sc}
@@ -2311,21 +2721,11 @@ def _stream_brt1_into_segment(
         ensure_ascii=False,
     ).encode('utf-8')
 
-    def _make_summary_record() -> dict[str, Any]:
-        rec: dict[str, Any] = {}
-        for idx, (c_name, c_val) in enumerate(zip(channel_names, current_values)):
-            if math.isnan(c_val):
-                rec[c_name] = ''
-            elif idx == time_idx:
-                dt_rec = start_naive + datetime.timedelta(seconds=c_val)
-                rec[c_name] = dt_rec.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
-            elif c_name == 'Lap':
-                rec[c_name] = str(int(round(c_val)))
-            else:
-                rec[c_name] = round(float(c_val), 8)
-        return rec
+    sample_size = m * 2
+    baseline_hdr = struct.pack('<HB', m * 8, 0x03)
+    single_delta_hdr = struct.pack('<HB', sample_size, 0x04)
 
-    with open(segment_path, 'wb') as seg_file:
+    with open(segment_path, 'wb', buffering=256 * 1024) as seg_file:
         seg_file.write(telemetry_store.pack_brt1_chunk(0x01, b'BRT1'))
         seg_file.write(telemetry_store.pack_brt1_chunk(0x02, meta_bytes))
 
@@ -2336,32 +2736,89 @@ def _stream_brt1_into_segment(
                         f'Invalid chunk length {len(payload)} for baseline chunk with {m} channels '
                         f'(expected {m * 8}).'
                     )
-                seg_file.write(telemetry_store.pack_brt1_chunk(0x03, payload))
-                current_values = list(struct.unpack(f'<{m}d', payload))
-                if time_idx is None or not math.isnan(current_values[time_idx]):
+                seg_file.write(baseline_hdr)
+                seg_file.write(payload)
+                t_valid = True
+                if time_idx is not None:
+                    t_raw = struct.unpack_from('<d', payload, time_idx * 8)[0]
+                    t_valid = not math.isnan(t_raw)
+                if n_tracked:
+                    for k in range(n_tracked):
+                        tracked_vals[k] = struct.unpack_from('<d', payload, tracked[k][1] * 8)[0]
+                if t_valid:
                     sample_count += 1
                     if summary_updater is not None:
-                        summary_updater.add_record(_make_summary_record())
+                        if n_tracked:
+                            if tracked_time_pos is not None:
+                                sample_row = list(tracked_vals)
+                                sample_row[tracked_time_pos] += time_offset_s
+                                summary_updater.append_sample(sample_row)
+                            else:
+                                summary_updater.append_sample(tracked_vals)
+                        else:
+                            summary_updater.append_batch({}, 1)
             elif chunk_type == 0x04:
-                sample_size = m * 2
-                if sample_size == 0 or len(payload) % sample_size != 0:
+                payload_len = len(payload)
+                if sample_size == 0 or payload_len % sample_size != 0:
                     raise BadRequest(
-                        f'Invalid chunk length {len(payload)} for delta chunk with {m} channels '
+                        f'Invalid chunk length {payload_len} for delta chunk with {m} channels '
                         f'(must be multiple of {sample_size}).'
                     )
-                seg_file.write(telemetry_store.pack_brt1_chunk(0x04, payload))
-                if summary_updater is not None:
-                    for deltas in struct.iter_unpack(f'<{m}h', payload):
-                        for j in range(m):
-                            d_val = deltas[j]
-                            if d_val == -32768:
-                                current_values[j] = math.nan
+                seg_file.write(
+                    single_delta_hdr if payload_len == sample_size else struct.pack('<HB', payload_len, 0x04)
+                )
+                seg_file.write(payload)
+                n_rows = payload_len // sample_size
+                sample_count += n_rows
+                if summary_updater is not None and n_rows > 0:
+                    if n_tracked:
+                        if n_rows == 1:
+                            for k in range(n_tracked):
+                                ch_idx = tracked[k][1]
+                                d_val = struct.unpack_from('<h', payload, ch_idx * 2)[0]
+                                if d_val == -32768:
+                                    tracked_vals[k] = math.nan
+                                else:
+                                    tracked_vals[k] += d_val * tracked[k][2]
+                            if tracked_time_pos is not None:
+                                sample_row = list(tracked_vals)
+                                sample_row[tracked_time_pos] += time_offset_s
+                                summary_updater.append_sample(sample_row)
                             else:
-                                current_values[j] += d_val * channel_scales[j]
-                        sample_count += 1
-                        summary_updater.add_record(_make_summary_record())
-                else:
-                    sample_count += len(payload) // sample_size
+                                summary_updater.append_sample(tracked_vals)
+                        else:
+                            deltas_mat = np.frombuffer(payload, dtype='<i2').reshape(n_rows, m)
+                            batch_cols: dict[str, np.ndarray] = {}
+                            for k in range(n_tracked):
+                                t_name, ch_idx, sc = tracked[k]
+                                col_d = deltas_mat[:, ch_idx]
+                                col_arr: np.ndarray
+                                if math.isnan(tracked_vals[k]):
+                                    col_arr = np.full(n_rows, np.nan, dtype=np.float64)
+                                else:
+                                    nan_mask = (col_d == -32768)
+                                    if not np.any(nan_mask):
+                                        col_arr = (
+                                            tracked_vals[k] + np.cumsum(col_d, dtype=np.int64) * sc
+                                        ).astype(np.float64, copy=False)
+                                        tracked_vals[k] = float(col_arr[-1])
+                                    else:
+                                        col_arr = np.empty(n_rows, dtype=np.float64)
+                                        first_nan = int(np.argmax(nan_mask))
+                                        if first_nan > 0:
+                                            col_arr[:first_nan] = (
+                                                tracked_vals[k]
+                                                + np.cumsum(col_d[:first_nan], dtype=np.int64) * sc
+                                            )
+                                        col_arr[first_nan:] = np.nan
+                                        tracked_vals[k] = math.nan
+                                if k == tracked_time_pos:
+                                    col_arr = col_arr + time_offset_s
+                                batch_cols[t_name] = col_arr
+                            del deltas_mat, col_d
+                            summary_updater.append_batch(batch_cols, n_rows)
+                    else:
+                        summary_updater.append_batch({}, n_rows)
             elif chunk_type in (0x01, 0x02):
                 pass
             elif chunk_type == 0xFF:
@@ -2370,12 +2827,15 @@ def _stream_brt1_into_segment(
             else:
                 raise BadRequest(f'Unknown BRT1 chunk type: 0x{chunk_type:02x}')
 
-            now = time.time()
-            if now - last_flush >= STREAM_FLUSH_INTERVAL_SEC:
-                seg_file.flush()
-                if summary_updater is not None and summary_updater.has_buffered():
-                    summary_updater.flush()
-                last_flush = time.time()
+            chunks_since_time_check += 1
+            if chunks_since_time_check >= 256:
+                chunks_since_time_check = 0
+                now = time.time()
+                if now - last_flush >= STREAM_FLUSH_INTERVAL_SEC:
+                    seg_file.flush()
+                    if summary_updater is not None and summary_updater.has_buffered():
+                        summary_updater.flush()
+                    last_flush = time.time()
 
         seg_file.flush()
         if summary_updater is not None and summary_updater.has_buffered():
@@ -2398,20 +2858,37 @@ def _stream_csv_into_segment(
         return 0
 
     start_naive = ctx.metadata.session_start_datetime.replace(tzinfo=None)
+    ref_midnight = start_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+    time_offset_s = (start_naive - ref_midnight).total_seconds()
+    time_idx = channel_names.index('Time') if 'Time' in channel_names else None
+
+    tracked_indices: list[int] = []
+    tracked_time_pos: int | None = None
+    if summary_updater is not None and not ctx.has_alphatiming:
+        tracked_names: list[str] = []
+        for idx, ch in enumerate(channel_names):
+            if ch in SUMMARY_REQUIRED_CHANNELS:
+                if ch == 'Time':
+                    tracked_time_pos = len(tracked_names)
+                tracked_names.append(ch)
+                tracked_indices.append(idx)
+        summary_updater.init_stream_channels(tracked_names)
+
     encoder = telemetry_store.BRT1SegmentEncoder(
         segment_path=segment_path,
         meta_dict=_build_segment_meta_dict(ctx.metadata),
         channel_names=channel_names,
     )
     sample_count = 0
+    rows_since_time_check = 0
     last_flush = time.time()
 
     try:
         for record in records_iter:
             row_vals: list[float] = []
-            for ch in channel_names:
+            for idx, ch in enumerate(channel_names):
                 raw_v = record.get(ch)
-                if ch == 'Time':
+                if idx == time_idx:
                     dt = to_naive_datetime(raw_v)
                     if dt is not None:
                         row_vals.append((dt - start_naive).total_seconds())
@@ -2425,14 +2902,23 @@ def _stream_csv_into_segment(
             encoder.append_row(row_vals)
             sample_count += 1
             if summary_updater is not None:
-                summary_updater.add_record(record)
+                if tracked_indices:
+                    summary_row = [row_vals[i] for i in tracked_indices]
+                    if tracked_time_pos is not None:
+                        summary_row[tracked_time_pos] += time_offset_s
+                    summary_updater.append_sample(summary_row)
+                else:
+                    summary_updater.append_batch({}, 1)
 
-            now = time.time()
-            if now - last_flush >= STREAM_FLUSH_INTERVAL_SEC:
-                encoder.flush()
-                if summary_updater is not None and summary_updater.has_buffered():
-                    summary_updater.flush()
-                last_flush = time.time()
+            rows_since_time_check += 1
+            if rows_since_time_check >= 256:
+                rows_since_time_check = 0
+                now = time.time()
+                if now - last_flush >= STREAM_FLUSH_INTERVAL_SEC:
+                    encoder.flush()
+                    if summary_updater is not None and summary_updater.has_buffered():
+                        summary_updater.flush()
+                    last_flush = time.time()
 
         encoder.close(write_eos=True)
         if summary_updater is not None and summary_updater.has_buffered():
@@ -2477,12 +2963,14 @@ def stream_upload() -> Any:
     ctx = _resolve_upload_session_context(metadata, acl)
     is_primary = (metadata.stream == '')
 
-    preexisting_records = (
-        _load_preexisting_primary_records_for_summary(ctx.telemetry_dir, ctx.driver_stem)
-        if is_primary
-        else []
+    preexisting_cols = (
+        _load_preexisting_primary_summary_columns(
+            ctx.telemetry_dir, ctx.driver_stem, metadata.session_start_datetime.date()
+        )
+        if is_primary and not ctx.has_alphatiming
+        else {}
     )
-    summary_updater = _PrimarySummaryUpdater(ctx, preexisting_records) if is_primary else None
+    summary_updater = _PrimarySummaryUpdater(ctx, preexisting_cols) if is_primary else None
     segment_path = telemetry_store.create_active_segment_path(
         ctx.telemetry_dir, ctx.driver_stem, metadata.stream
     )
@@ -2509,11 +2997,7 @@ def stream_upload() -> Any:
             )
     except Exception:
         # Clean up if no valid samples were written before the error
-        try:
-            _, _, _, seg_cols, _ = telemetry_store.read_brt1_segment(segment_path)
-            has_any = any(len(arr) > 0 for arr in seg_cols.values())
-        except Exception:
-            has_any = False
+        has_any = _segment_has_any_samples(segment_path)
         if not has_any:
             _cleanup_empty_segment(segment_path, ctx.telemetry_dir, ctx.driver_stem)
         elif summary_updater is not None and summary_updater.has_buffered():

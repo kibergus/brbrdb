@@ -30,6 +30,7 @@ import pandas as pd
 import pytest
 from werkzeug.exceptions import BadRequest, NotFound
 import app
+import telemetry_brtc
 import telemetry_store
 import upload_handlers
 from upload_handlers import (
@@ -3285,3 +3286,431 @@ def test_process_telemetry_derivative_data_ned_quat_slip_angles() -> None:
     # course=0, heading=355 -> rear slip = +5.0 deg; wheel heading = 355+5=360=0 -> front slip = 0.0 deg
     assert float(df_telemetry.iloc[3]['Slip Angle Rear']) == pytest.approx(5.0, abs=0.05)
     assert float(df_telemetry.iloc[3]['Slip Angle Front']) == pytest.approx(0.0, abs=0.05)
+
+
+def test_process_telemetry_summary_from_columns_matches_derivative_data() -> None:
+    """Verify columnar summary computation matches process_telemetry_derivative_data identically."""
+    start_dt = datetime.datetime(2026, 11, 20, 18, 30, 36)
+    midnight = datetime.datetime(2026, 11, 20)
+    track_data = db.get_track('PFI')
+    assert track_data is not None and track_data.get('center_line')
+    cl = track_data['center_line']
+    origin = rfactor.get_track_origin('PFI')
+
+    # Invert approximate rFactor local (x, z) around PFI centerline so we exercise x/z->GPS + lap detection
+    # by constructing two full laps along the centerline coordinates plus an out-of-bounds outlier point.
+    # For GPS-based test, use centerline lat/lon directly; for x/z test, place near PFI origin with 1 lap.
+    n_pts = len(cl)
+    records_xz: list[dict[str, Any]] = []
+    time_vals: list[float] = []
+    x_vals: list[float] = []
+    z_vals: list[float] = []
+    wet_vals: list[float] = []
+
+    for lap_idx in range(2):
+        for idx, pt in enumerate(cl[::10]):
+            t = start_dt + datetime.timedelta(seconds=lap_idx * 68.0 + idx * 0.2)
+            # Small realistic local coords in meters around origin (exercise x/z conversion)
+            xv = (idx * 3.0) % 120.0
+            zv = (idx * 2.5) % 100.0
+            if lap_idx == 0 and idx == 0:
+                xv, zv = 1e7, 1e7  # Geographic outlier to filter out
+            records_xz.append({
+                'Time': t.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z',
+                'x': xv,
+                'z': zv,
+                'Speed': 20.0,
+                'Avg Track Wetness': 0.04,  # Damp
+            })
+            time_vals.append((t - midnight).total_seconds())
+            x_vals.append(xv)
+            z_vals.append(zv)
+            wet_vals.append(0.04)
+
+    session_xz = CSVSessionMetadata(
+        driver_name='Driver A',
+        track_name='PFI',
+        league='kartsim',
+        class_name='iame_waterswift_restricted_cadet_uk',
+        session_name='Practice',
+        session_start_datetime=start_dt,
+        has_seconds=True,
+        kart_number='5',
+        camera_projection={'vfov_deg': 50.0, 'resolution_px': [1920, 1080]},
+    )
+
+    with patch('upload_handlers.db.get_track', return_value=track_data):
+        _, meta_rec, sum_rec = upload_handlers.process_telemetry_derivative_data(records_xz, session_xz, '/tmp')
+        meta_col, sum_col = upload_handlers.process_telemetry_summary_from_columns(
+            {
+                'Time': np.array(time_vals, dtype=np.float64),
+                'x': np.array(x_vals, dtype=np.float64),
+                'z': np.array(z_vals, dtype=np.float64),
+                'Avg Track Wetness': np.array(wet_vals, dtype=np.float64),
+            },
+            session_xz,
+        )
+    assert meta_col == meta_rec
+    assert sum_col.equals(sum_rec)
+    assert meta_col['track_conditions'] == 'Damp'
+
+    # Case B: GPS-only session with centerline lap crossings across 2 full laps + outlier + Wet condition
+    records_gps: list[dict[str, Any]] = []
+    gps_t: list[float] = []
+    gps_lat: list[float] = []
+    gps_lon: list[float] = []
+    gps_wet: list[float] = []
+    step_cl = cl[::5]
+    for lap_idx in range(2):
+        for idx, pt in enumerate(step_cl):
+            t = start_dt + datetime.timedelta(seconds=lap_idx * 68.5 + idx * 0.25)
+            lat_v = 85.0 if (lap_idx == 0 and idx == 1) else float(pt['lat'])
+            lon_v = 85.0 if (lap_idx == 0 and idx == 1) else float(pt['lon'])
+            records_gps.append({
+                'Time': t.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z',
+                'Latitude': lat_v,
+                'Longitude': lon_v,
+                'Speed': 18.0,
+                'Avg Track Wetness': 0.25,
+            })
+            gps_t.append((t - midnight).total_seconds())
+            gps_lat.append(lat_v)
+            gps_lon.append(lon_v)
+            gps_wet.append(0.25)
+    # Close loop back onto S/F
+    t_end = start_dt + datetime.timedelta(seconds=2 * 68.5)
+    records_gps.append({
+        'Time': t_end.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z',
+        'Latitude': float(cl[0]['lat']),
+        'Longitude': float(cl[0]['lon']),
+        'Speed': 18.0,
+        'Avg Track Wetness': 0.25,
+    })
+    gps_t.append((t_end - midnight).total_seconds())
+    gps_lat.append(float(cl[0]['lat']))
+    gps_lon.append(float(cl[0]['lon']))
+    gps_wet.append(0.25)
+
+    session_gps = CSVSessionMetadata(
+        driver_name='Driver B',
+        track_name='PFI',
+        league='club100',
+        class_name='cadet',
+        session_name='Heat 1',
+        session_start_datetime=start_dt,
+        has_seconds=True,
+        origin=origin,
+    )
+    assert n_pts > 0
+    with patch('upload_handlers.db.get_track', return_value=track_data):
+        _, meta_rec_g, sum_rec_g = upload_handlers.process_telemetry_derivative_data(records_gps, session_gps, '/tmp')
+        meta_col_g, sum_col_g = upload_handlers.process_telemetry_summary_from_columns(
+            {
+                'Time': np.array(gps_t, dtype=np.float64),
+                'Latitude': np.array(gps_lat, dtype=np.float64),
+                'Longitude': np.array(gps_lon, dtype=np.float64),
+                'Avg Track Wetness': np.array(gps_wet, dtype=np.float64),
+            },
+            session_gps,
+        )
+    assert meta_col_g == meta_rec_g
+    assert sum_col_g.equals(sum_rec_g)
+    assert meta_col_g['track_conditions'] == 'Wet'
+
+    # Case C: unknown acevo track raises NotFound
+    session_unknown = CSVSessionMetadata(
+        driver_name='Driver A',
+        track_name='Unknown Circuit',
+        league='acevo',
+        class_name='gt3',
+        session_name='Practice',
+        session_start_datetime=start_dt,
+    )
+    with patch('upload_handlers.db.get_track', return_value={}):
+        with pytest.raises(NotFound):
+            upload_handlers.process_telemetry_summary_from_columns(
+                {'Time': np.array([1.0]), 'x': np.array([0.0]), 'z': np.array([0.0])},
+                session_unknown,
+            )
+
+
+def test_stream_upload_mid_stream_live_flush_and_readable_brtc(tmp_path: Path) -> None:
+    """Verify active BRT1 streaming flushes mid-stream and stays readable via ensure_readable_brtc."""
+    client = app.app.test_client()
+    mock_keys = {
+        'test_key': {
+            'upload_sessions': {'drivers': ['Driver A'], 'leagues': ['kartsim']},
+            'see_telemetry': True,
+        }
+    }
+    meta = {
+        'Track name': 'Rowrah',
+        'Date': '2026-05-10',
+        'Time': '14:30:00',
+        'Driver name': 'Driver A',
+        'League': 'kartsim',
+        'Class': 'cadet',
+        'Session': 'Practice',
+    }
+    channels = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'x', 'scale': 0.01},
+        {'name': 'z', 'scale': 0.01},
+        {'name': 'Speed', 'scale': 0.01},
+    ]
+
+    records_part1 = [
+        {'Time': round(i * 0.01, 3), 'x': float(i), 'z': float(i) * 0.5, 'Speed': 15.0 + (i % 5)}
+        for i in range(300)
+    ]
+    records_part2 = [
+        {'Time': round(i * 0.01, 3), 'x': float(i), 'z': float(i) * 0.5, 'Speed': 16.0}
+        for i in range(300, 400)
+    ]
+
+    full_bytes = encode_brt1_stream(meta, channels, records_part1 + records_part2) + encode_brt1_chunk(0xFF, b'')
+    # Split inside the stream after 300 samples so >256 chunks are processed before the next read()
+    header_plus_300 = encode_brt1_stream(meta, channels, records_part1)
+    split_pos = len(header_plus_300)
+    part1 = full_bytes[:split_pos]
+    part2 = full_bytes[split_pos:]
+
+    meeting_dir = tmp_path / 'kartsim' / 'cadet' / '2026_05_10_rowrah'
+    tel_dir = meeting_dir / 'telemetry'
+    stem = '14_30_practice_driver_a'
+    observed_mid_stream: dict[str, Any] = {}
+
+    class _TwoStageStream:
+        def __init__(self, first: bytes, second: bytes, on_mid_read: Any) -> None:
+            self._parts = [first, second]
+            self._idx = 0
+            self._cursor = 0
+            self._total_len = len(first) + len(second)
+            self._on_mid_read = on_mid_read
+
+        def tell(self) -> int:
+            return self._cursor
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            if whence == 2:
+                self._cursor = self._total_len + offset
+            elif whence == 1:
+                self._cursor += offset
+            else:
+                self._cursor = offset
+            return self._cursor
+
+        def read(self, _size: int = -1) -> bytes:
+            if self._idx == 1:
+                self._on_mid_read()
+            if self._idx < len(self._parts):
+                chunk = self._parts[self._idx]
+                self._idx += 1
+                self._cursor += len(chunk)
+                return chunk
+            return b''
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch('upload_handlers.STREAM_FLUSH_INTERVAL_SEC', 0.0),
+        patch('upload_handlers.db.get_track', return_value={}),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+        patch(
+            'upload_handlers.populate_db.populate_single_session',
+            return_value='2026_05_10_rowrah_14_30_practice',
+        ) as mock_populate,
+    ):
+        def _inspect_mid_stream() -> None:
+            observed_mid_stream['populate_calls'] = mock_populate.call_count
+            observed_mid_stream['meta_exists'] = (meeting_dir / '14_30_practice_metadata.json').exists()
+            observed_mid_stream['summary_exists'] = (meeting_dir / '14_30_practice.csv').exists()
+            pair = telemetry_store.ensure_readable_brtc(str(tel_dir), stem, track_info={})
+            observed_mid_stream['pair'] = pair
+            if pair is not None:
+                p_man = telemetry_brtc.read_brtc_manifest(pair[0])
+                observed_mid_stream['mid_rows'] = p_man.get('row_count')
+
+        resp = client.post(
+            '/api/upload/stream',
+            headers={'X-API-Key': 'test_key', 'Content-Type': 'application/octet-stream'},
+            input_stream=_TwoStageStream(part1, part2, _inspect_mid_stream),
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp.status_code == 200
+
+    assert observed_mid_stream['populate_calls'] >= 1
+    assert observed_mid_stream['meta_exists'] is True
+    assert observed_mid_stream['summary_exists'] is True
+    assert observed_mid_stream['pair'] is not None
+    assert 256 <= observed_mid_stream['mid_rows'] <= 300
+
+    cols_final, _, _ = telemetry_store.read_driver_columns(str(tel_dir), stem, requested_channels=['Time', 'Speed'])
+    assert len(cols_final['Time']) == 400
+    assert cols_final['Speed'][350] == pytest.approx(16.0, abs=0.05)
+
+
+def test_brt1_large_68_channel_upload_with_preexisting_and_abort_cleanup(tmp_path: Path) -> None:
+    """Verify 68-channel compressed BRT1 upload, preexisting pruning, and abort keep/cleanup."""
+    client = app.app.test_client()
+    mock_keys = {
+        'test_key': {
+            'upload_sessions': {'drivers': ['Driver A'], 'leagues': ['kartsim']},
+            'see_telemetry': True,
+        }
+    }
+    meeting_dir = tmp_path / 'kartsim' / 'cadet' / '2026_05_10_rowrah'
+    tel_dir = meeting_dir / 'telemetry'
+    tel_dir.mkdir(parents=True)
+    stem = '14_30_practice_driver_a'
+
+    # 68 channels mimicking KartSim rFactor plugin
+    ch_names = ['Time', 'x', 'z', 'Speed', 'Avg Track Wetness'] + [f'AuxCh{i}' for i in range(63)]
+    ch_scales = [0.001, 0.01, 0.01, 0.01, 0.001] + [0.01] * 63
+    m = len(ch_names)
+
+    # Preexisting primary.brtc with 1,000 rows (t = 52200.00..52209.99 -> 14:30:00..14:30:09.99)
+    n_pre = 1000
+    pre_cols = {
+        'Time': np.array([52200.0 + i * 0.01 for i in range(n_pre)], dtype=np.float64),
+        'x': np.linspace(0.0, 50.0, n_pre, dtype=np.float64),
+        'z': np.linspace(0.0, 25.0, n_pre, dtype=np.float64),
+        'Speed': np.full(n_pre, 15.0, dtype=np.float64),
+        'Avg Track Wetness': np.zeros(n_pre, dtype=np.float64),
+    }
+    for i in range(63):
+        pre_cols[f'AuxCh{i}'] = np.full(n_pre, float(i), dtype=np.float64)
+
+    telemetry_brtc.write_brtc(
+        telemetry_store.primary_brtc_path(str(tel_dir), stem),
+        columns=pre_cols,
+        metadata={
+            'driver_name': 'Driver A',
+            'track_name': 'Rowrah',
+            'league': 'kartsim',
+            'class_name': 'cadet',
+            'session_name': 'Practice',
+            'session_start_date': '2026-05-10',
+            'session_start_time': '14:30:00',
+        },
+        column_order=ch_names,
+    )
+
+    # Build 20,000-sample 68-channel BRT1 stream starting at t = 5.00s (14:30:05.00 -> prunes 500 preexisting rows)
+    n_new = 20000
+    meta = {
+        'Track name': 'Rowrah',
+        'Date': '2026-05-10',
+        'Time': '14:30:00',
+        'Driver name': 'Driver A',
+        'League': 'kartsim',
+        'Class': 'cadet',
+        'Session': 'Practice',
+    }
+    channels_spec = [{'name': nm, 'scale': sc} for nm, sc in zip(ch_names, ch_scales)]
+    raw_stream = bytearray()
+    raw_stream.extend(encode_brt1_chunk(0x01, b'BRT1'))
+    raw_stream.extend(encode_brt1_chunk(
+        0x02, json.dumps({'metadata': meta, 'channels': channels_spec}).encode('utf-8')
+    ))
+    base_row = [5.0, 25.0, 12.5, 20.0, 0.0] + [float(i) for i in range(63)]
+    raw_stream.extend(encode_brt1_chunk(0x03, struct.pack(f'<{m}d', *base_row)))
+
+    delta_row = [10, 1, 1, 0, 0] + [0] * 63
+    delta_bytes = struct.pack(f'<{m}h', *delta_row)
+    single_chunk = encode_brt1_chunk(0x04, delta_bytes)
+    raw_stream.extend(single_chunk * (n_new - 1))
+    raw_stream.extend(encode_brt1_chunk(0xFF, b''))
+    compressed_stream = brotli.compress(bytes(raw_stream), quality=4)
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch('upload_handlers.db.get_track', return_value={}),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+        patch(
+            'upload_handlers.populate_db.populate_single_session',
+            return_value='2026_05_10_rowrah_14_30_practice',
+        ),
+    ):
+        resp = client.post(
+            '/api/upload/stream',
+            data=compressed_stream,
+            headers={
+                'X-API-Key': 'test_key',
+                'Content-Type': 'application/octet-stream',
+                'Content-Encoding': 'br',
+            },
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp.status_code == 200
+
+    merged_cols, _, _ = telemetry_store.read_driver_columns(
+        str(tel_dir), stem, requested_channels=['Time', 'Speed']
+    )
+    assert len(merged_cols['Time']) == 20500
+    assert merged_cols['Time'][0] == pytest.approx(52200.0, abs=1e-3)
+    assert merged_cols['Time'][499] == pytest.approx(52204.99, abs=1e-3)
+    assert merged_cols['Time'][500] == pytest.approx(52205.00, abs=1e-3)
+    assert merged_cols['Speed'][500] == pytest.approx(20.0, abs=1e-2)
+
+    # Part 2: Aborted stream after valid chunks keeps partial segment via _segment_has_any_samples
+    abort_stem = '15_00_practice_driver_a'
+    abort_meta = dict(meta, Time='15:00:00')
+    partial_raw = bytearray()
+    partial_raw.extend(encode_brt1_chunk(0x01, b'BRT1'))
+    partial_raw.extend(encode_brt1_chunk(
+        0x02, json.dumps({'metadata': abort_meta, 'channels': channels_spec}).encode('utf-8')
+    ))
+    partial_raw.extend(encode_brt1_chunk(0x03, struct.pack(f'<{m}d', *base_row)))
+    partial_raw.extend(single_chunk * 5)
+    partial_raw.extend(b'\x20\x00\x04\x01\x02')  # Truncated trailing chunk
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch('upload_handlers.db.get_track', return_value={}),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+        patch(
+            'upload_handlers.populate_db.populate_single_session',
+            return_value='2026_05_10_rowrah_15_00_practice',
+        ),
+    ):
+        resp_abort = client.post(
+            '/api/upload/stream',
+            data=bytes(partial_raw),
+            headers={'X-API-Key': 'test_key', 'Content-Type': 'application/octet-stream'},
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp_abort.status_code == 400
+
+    abort_prim = tel_dir / f'{abort_stem}.active' / '_primary'
+    segs_kept = list(abort_prim.glob('*.brt1'))
+    assert len(segs_kept) == 1
+    assert upload_handlers._segment_has_any_samples(str(segs_kept[0])) is True
+
+    # Part 3: Aborted stream with 0 valid samples cleans up segment and empty .active dir
+    empty_stem = '16_00_practice_driver_a'
+    empty_meta = dict(meta, Time='16:00:00')
+    empty_abort = bytearray()
+    empty_abort.extend(encode_brt1_chunk(0x01, b'BRT1'))
+    empty_abort.extend(encode_brt1_chunk(
+        0x02, json.dumps({'metadata': empty_meta, 'channels': channels_spec}).encode('utf-8')
+    ))
+    empty_abort.extend(b'\x02\x00\x77\x00\x00')  # Unknown chunk type before any sample
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('upload_handlers.DATA_DIR', str(tmp_path)),
+        patch('upload_handlers.db.get_track', return_value={}),
+        patch('upload_handlers.db.load', return_value=pd.DataFrame()),
+    ):
+        resp_empty = client.post(
+            '/api/upload/stream',
+            data=bytes(empty_abort),
+            headers={'X-API-Key': 'test_key', 'Content-Type': 'application/octet-stream'},
+            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        )
+        assert resp_empty.status_code == 400
+
+    assert not (tel_dir / f'{empty_stem}.active').exists()

@@ -137,12 +137,38 @@ def compute_gps_from_local_xz(
     origin: rt_track_data.TrackOrigin,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert simulator local (x, z) meter arrays to GPS (Latitude, Longitude) arrays."""
-    n = len(x_arr)
+    x_f = np.asarray(x_arr, dtype=np.float64)
+    z_f = np.asarray(z_arr, dtype=np.float64)
+    n = len(x_f)
     lat_arr = np.full(n, np.nan, dtype=np.float64)
     lon_arr = np.full(n, np.nan, dtype=np.float64)
-    valid = np.isfinite(x_arr) & np.isfinite(z_arr)
+    valid = np.isfinite(x_f) & np.isfinite(z_f)
+    if not np.any(valid):
+        return lat_arr, lon_arr
+
+    origin_type = type(origin)
+    if origin_type is rfactor.RFactorTrackOrigin or origin_type is assetto_corsa.AssettoCorsaTrackOrigin:
+        east = x_f[valid].copy()
+        north = z_f[valid].copy() if origin_type is rfactor.RFactorTrackOrigin else -z_f[valid]
+
+        angle_deg = origin.correction.angle_deg - origin.heading
+        if angle_deg != 0.0:
+            angle_rad = math.radians(angle_deg)
+            cos_a = math.cos(angle_rad)
+            sin_a = math.sin(angle_rad)
+            east_rot = east * cos_a - north * sin_a
+            north_rot = east * sin_a + north * cos_a
+            east, north = east_rot, north_rot
+
+        east += origin.correction.east_m
+        north += origin.correction.north_m
+        m_per_deg_lat, m_per_deg_lon = rt_track_data.wgs84_meters_per_degree(origin.lat)
+        lat_arr[valid] = origin.lat + (north / m_per_deg_lat)
+        lon_arr[valid] = origin.lon + (east / m_per_deg_lon)
+        return lat_arr, lon_arr
+
     for i in np.where(valid)[0]:
-        p_lat, p_lon = origin.to_gps(float(x_arr[i]), float(z_arr[i]))
+        p_lat, p_lon = origin.to_gps(float(x_f[i]), float(z_f[i]))
         lat_arr[i] = p_lat
         lon_arr[i] = p_lon
     return lat_arr, lon_arr

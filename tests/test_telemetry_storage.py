@@ -34,7 +34,7 @@ import pytest
 import _telemetry_native
 import app as flask_app
 from mcp_server import image_tools, server as mcp_server
-from race_tools import rfactor
+from race_tools import assetto_corsa, rfactor, track_data as rt_track_data
 import telemetry_brtc
 import telemetry_calculators
 import telemetry_store
@@ -1704,3 +1704,118 @@ def test_sim_quat_kinematics_slip_angles_ned_frd() -> None:
     assert float(d_cols['Slip Angle Rear'][3]) == pytest.approx(-10.0, abs=0.1)
     assert float(d_cols['Slip Angle Rear'][4]) == pytest.approx(0.0, abs=0.05)
     assert float(d_cols['Slip Angle Front'][4]) == pytest.approx(-10.0, abs=0.05)
+
+
+def test_compute_gps_from_local_xz_vectorized_matches_scalar() -> None:
+    """Verify vectorized x/z -> GPS matches scalar TrackOrigin.to_gps across rFactor, AC, and custom origins."""
+    x_arr = np.array([0.0, 125.5, -340.25, np.nan, 42.0, np.inf], dtype=np.float64)
+    z_arr = np.array([0.0, -210.75, 88.125, 10.0, np.nan, 5.0], dtype=np.float64)
+
+    origins: list[rt_track_data.TrackOrigin] = [
+        rfactor.RFactorTrackOrigin(
+            lat=53.0384039,
+            lon=-0.6612883,
+            correction=rt_track_data.Correction(north_m=-5.0, east_m=27.0, angle_deg=-0.5),
+            heading=17.5,
+        ),
+        rfactor.RFactorTrackOrigin(lat=51.0, lon=0.0),
+        assetto_corsa.AssettoCorsaTrackOrigin(
+            lat=45.61389,
+            lon=9.28624,
+            correction=rt_track_data.Correction(north_m=819.5, east_m=-33.0, angle_deg=-0.21),
+            heading=-12.25,
+        ),
+    ]
+
+    class _CustomOrigin(rt_track_data.TrackOrigin):
+        def to_gps(self, x: float, z: float) -> tuple[float, float]:
+            return self.lat + z * 1e-5, self.lon + x * 1e-5
+
+    origins.append(_CustomOrigin(lat=50.0, lon=-1.0))
+
+    for origin in origins:
+        lat_vec, lon_vec = telemetry_calculators.compute_gps_from_local_xz(x_arr, z_arr, origin)
+        for i, (xv, zv) in enumerate(zip(x_arr, z_arr)):
+            if math.isfinite(xv) and math.isfinite(zv):
+                exp_lat, exp_lon = origin.to_gps(float(xv), float(zv))
+                assert lat_vec[i] == pytest.approx(exp_lat, abs=1e-12)
+                assert lon_vec[i] == pytest.approx(exp_lon, abs=1e-12)
+            else:
+                assert np.isnan(lat_vec[i])
+                assert np.isnan(lon_vec[i])
+
+
+def test_read_brt1_segment_header_and_selective_vectorized_decode(tmp_path: Path) -> None:
+    """Verify header-only read, vectorized 0x04 delta runs, NaN stickiness, recovery, and channel subset."""
+    seg_path = tmp_path / 'sample.brt1'
+    meta = {
+        'Track name': 'PFI',
+        'Date': '2026-11-20',
+        'Time': '18:30:36',
+        'Driver name': 'Driver A',
+        'League': 'kartsim',
+        'Class': 'cadet',
+        'Session': 'Practice',
+    }
+    channels = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'x', 'scale': 0.01},
+        {'name': 'z', 'scale': 0.01},
+        {'name': 'Speed', 'scale': 0.01},
+        {'name': 'Avg Track Wetness', 'scale': 0.001},
+        {'name': 'Lap', 'scale': 1.0},
+    ]
+
+    raw = bytearray()
+    raw.extend(telemetry_store.pack_brt1_chunk(0x01, b'BRT1'))
+    raw.extend(telemetry_store.pack_brt1_chunk(
+        0x02, json.dumps({'metadata': meta, 'channels': channels}).encode('utf-8')
+    ))
+    # Row 0: baseline 0x03
+    raw.extend(telemetry_store.pack_brt1_chunk(0x03, struct.pack('<6d', 0.0, 10.0, 20.0, 15.0, 0.05, 1.0)))
+    # Row 1: single-sample 0x04
+    raw.extend(telemetry_store.pack_brt1_chunk(0x04, struct.pack('<6h', 10, 50, -30, 25, 0, 0)))
+    # Rows 2..3: batched multi-sample 0x04 where Speed & Wetness go NaN at row 2, then keep sending non-NaN deltas
+    # at row 3 (NaN must stay sticky until next 0x03 keyframe!).
+    row2 = struct.pack('<6h', 10, 50, -30, -32768, -32768, 0)
+    row3 = struct.pack('<6h', 10, 50, -30, 100, 5, 0)
+    raw.extend(telemetry_store.pack_brt1_chunk(0x04, row2 + row3))
+    # Row 4: recovery 0x03 keyframe restoring Speed and Wetness
+    raw.extend(telemetry_store.pack_brt1_chunk(0x03, struct.pack('<6d', 0.04, 12.0, 18.8, 16.0, 0.08, 2.0)))
+    # Row 5: single-sample 0x04 after recovery
+    raw.extend(telemetry_store.pack_brt1_chunk(0x04, struct.pack('<6h', 10, 10, 10, 10, 2, 0)))
+    # Trailing partial chunk (truncated mid-write, no EOS)
+    raw.extend(b'\x20\x00\x04\x01\x02\x03')
+
+    seg_path.write_bytes(bytes(raw))
+
+    h_meta, h_names, h_scales, h_dt = telemetry_store.read_brt1_segment_header(str(seg_path))
+    assert h_meta['Driver name'] == 'Driver A'
+    assert h_names == ['Time', 'x', 'z', 'Speed', 'Avg Track Wetness', 'Lap']
+    assert h_scales['x'] == pytest.approx(0.01)
+    assert h_dt.hour == 18 and h_dt.minute == 30 and h_dt.second == 36
+
+    _, full_names, _, full_cols, _ = telemetry_store.read_brt1_segment(str(seg_path))
+    assert full_names == h_names
+    assert len(full_cols['Time']) == 6
+    assert np.allclose(full_cols['Time'], [0.0, 0.01, 0.02, 0.03, 0.04, 0.05], atol=1e-6)
+    assert np.allclose(full_cols['x'], [10.0, 10.5, 11.0, 11.5, 12.0, 12.1], atol=1e-6)
+    assert full_cols['Speed'][0] == pytest.approx(15.0)
+    assert full_cols['Speed'][1] == pytest.approx(15.25)
+    assert np.isnan(full_cols['Speed'][2])
+    assert np.isnan(full_cols['Speed'][3])
+    assert full_cols['Speed'][4] == pytest.approx(16.0)
+    assert full_cols['Speed'][5] == pytest.approx(16.1)
+    assert np.isnan(full_cols['Avg Track Wetness'][2])
+    assert np.isnan(full_cols['Avg Track Wetness'][3])
+    assert full_cols['Avg Track Wetness'][5] == pytest.approx(0.082)
+
+    _, sel_names, sel_scales, sel_cols, _ = telemetry_store.read_brt1_segment(
+        str(seg_path), requested_channels={'x', 'z'}
+    )
+    assert sel_names == ['Time', 'x', 'z']
+    assert set(sel_scales.keys()) == {'Time', 'x', 'z'}
+    assert set(sel_cols.keys()) == {'Time', 'x', 'z'}
+    np.testing.assert_allclose(sel_cols['Time'], full_cols['Time'], atol=1e-12)
+    np.testing.assert_allclose(sel_cols['x'], full_cols['x'], atol=1e-12)
+    np.testing.assert_allclose(sel_cols['z'], full_cols['z'], atol=1e-12)

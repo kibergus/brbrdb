@@ -422,11 +422,89 @@ def _parse_segment_start_datetime(meta_raw: dict[str, Any]) -> datetime.datetime
             return datetime.datetime(1970, 1, 1)
 
 
+def read_brt1_segment_header(
+    segment_path: str,
+) -> tuple[dict[str, Any], list[str], dict[str, float], datetime.datetime]:
+    """Read only the 0x01 magic and 0x02 metadata chunks from a .brt1 segment file."""
+    with open(segment_path, 'rb') as f:
+        magic_hdr = f.read(3)
+        if len(magic_hdr) < 3:
+            raise ValueError(f'Invalid BRT1 header in segment {segment_path}')
+        m_len, m_type = struct.unpack('<HB', magic_hdr)
+        magic_payload = f.read(m_len)
+        if len(magic_payload) < m_len or m_type != 0x01 or magic_payload != b'BRT1':
+            raise ValueError(f'Invalid BRT1 header in segment {segment_path}')
+
+        meta_hdr = f.read(3)
+        if len(meta_hdr) < 3:
+            raise ValueError(f'Missing BRT1 metadata chunk in segment {segment_path}')
+        meta_len, meta_type = struct.unpack('<HB', meta_hdr)
+        if meta_type != 0x02:
+            raise ValueError(f'Missing BRT1 metadata chunk in segment {segment_path}')
+        meta_payload = f.read(meta_len)
+        if len(meta_payload) < meta_len:
+            raise ValueError(f'Missing BRT1 metadata chunk in segment {segment_path}')
+
+    meta_json = json.loads(meta_payload.decode('utf-8'))
+    raw_meta: dict[str, Any] = dict(meta_json.get('metadata') or {})
+    channels_list = meta_json.get('channels') or []
+    channel_names = [str(c['name']) for c in channels_list]
+    scales = [float(c['scale']) for c in channels_list]
+    scales_map = {name: sc for name, sc in zip(channel_names, scales)}
+    start_dt = _parse_segment_start_datetime(raw_meta)
+    return raw_meta, channel_names, scales_map, start_dt
+
+
+def _decode_brt1_delta_run(
+    delta_run: bytearray,
+    total_channels: int,
+    sel_indices: list[int],
+    sel_scales: list[float],
+    cur_vals: np.ndarray,
+    sel_time_pos: int | None,
+) -> np.ndarray | None:
+    """Decode a contiguous run of 0x04 delta payloads for selected channels using NumPy."""
+    n_rows = len(delta_run) // (total_channels * 2)
+    if n_rows <= 0:
+        return None
+    deltas_all = np.frombuffer(delta_run, dtype='<i2').reshape(n_rows, total_channels)
+    deltas_sel = deltas_all[:, sel_indices]
+    n_sel = len(sel_indices)
+    block = np.empty((n_rows, n_sel), dtype=np.float64)
+
+    for k in range(n_sel):
+        cur = float(cur_vals[k])
+        if math.isnan(cur):
+            block[:, k] = np.nan
+            continue
+        col_d = deltas_sel[:, k]
+        nan_mask = (col_d == -32768)
+        if not np.any(nan_mask):
+            block[:, k] = cur + np.cumsum(col_d, dtype=np.int64) * sel_scales[k]
+            cur_vals[k] = float(block[-1, k])
+        else:
+            first_nan = int(np.argmax(nan_mask))
+            if first_nan > 0:
+                block[:first_nan, k] = cur + np.cumsum(col_d[:first_nan], dtype=np.int64) * sel_scales[k]
+            block[first_nan:, k] = np.nan
+            cur_vals[k] = math.nan
+
+    if sel_time_pos is not None:
+        valid_mask = np.isfinite(block[:, sel_time_pos])
+        if not np.any(valid_mask):
+            return None
+        if not np.all(valid_mask):
+            block = block[valid_mask]
+    return block
+
+
 def read_brt1_segment(
     segment_path: str,
+    requested_channels: set[str] | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, float], dict[str, np.ndarray], datetime.datetime]:
     """Decode a .brt1 segment file into (raw_meta, channel_names, scales_map, columns_dict, start_dt).
 
+    When requested_channels is provided, only those channels (plus 'Time' when present) are decoded.
     Tolerates a partially written trailing chunk so active mid-stream segments can be read safely
     without locks.
     """
@@ -436,71 +514,102 @@ def read_brt1_segment(
     pos = 0
     n_bytes = len(data)
 
-    def _next_chunk() -> tuple[int, bytes] | None:
+    def _next_header_and_bounds() -> tuple[int, int, int] | None:
         nonlocal pos
         if pos + 3 > n_bytes:
             return None
         c_len, c_type = struct.unpack_from('<HB', data, pos)
-        if pos + 3 + c_len > n_bytes:
+        p_start = pos + 3
+        p_end = p_start + c_len
+        if p_end > n_bytes:
             return None
-        payload = data[pos + 3:pos + 3 + c_len]
-        pos += 3 + c_len
-        return c_type, payload
+        pos = p_end
+        return c_type, p_start, p_end
 
-    magic = _next_chunk()
-    if magic is None or magic[0] != 0x01 or magic[1] != b'BRT1':
+    magic_hdr = _next_header_and_bounds()
+    if magic_hdr is None or magic_hdr[0] != 0x01 or data[magic_hdr[1]:magic_hdr[2]] != b'BRT1':
         raise ValueError(f'Invalid BRT1 header in segment {segment_path}')
-    meta_chunk = _next_chunk()
-    if meta_chunk is None or meta_chunk[0] != 0x02:
+    meta_hdr = _next_header_and_bounds()
+    if meta_hdr is None or meta_hdr[0] != 0x02:
         raise ValueError(f'Missing BRT1 metadata chunk in segment {segment_path}')
 
-    meta_json = json.loads(meta_chunk[1].decode('utf-8'))
+    meta_json = json.loads(data[meta_hdr[1]:meta_hdr[2]].decode('utf-8'))
     raw_meta: dict[str, Any] = dict(meta_json.get('metadata') or {})
     channels_list = meta_json.get('channels') or []
     channel_names = [str(c['name']) for c in channels_list]
     scales = [float(c['scale']) for c in channels_list]
-    scales_map = {name: sc for name, sc in zip(channel_names, scales)}
     m = len(channel_names)
-    time_idx = channel_names.index('Time') if 'Time' in channel_names else None
     start_dt = _parse_segment_start_datetime(raw_meta)
 
     if m == 0:
         return raw_meta, [], {}, {}, start_dt
 
-    rows: list[list[float]] = []
-    current_vals = [math.nan] * m
+    if requested_channels is None:
+        sel_indices = list(range(m))
+    else:
+        sel_indices = [
+            j for j, name in enumerate(channel_names)
+            if name in requested_channels or name == 'Time'
+        ]
+    if not sel_indices:
+        return raw_meta, [], {}, {}, start_dt
 
-    while (chunk := _next_chunk()) is not None:
-        c_type, payload = chunk
+    sel_names = [channel_names[j] for j in sel_indices]
+    sel_scales = [scales[j] for j in sel_indices]
+    sel_scales_map = {name: sc for name, sc in zip(sel_names, sel_scales)}
+    sel_time_pos = sel_names.index('Time') if 'Time' in sel_names else None
+
+    blocks: list[np.ndarray] = []
+    cur_vals = np.full(len(sel_indices), np.nan, dtype=np.float64)
+    delta_run = bytearray()
+    mv = memoryview(data)
+
+    def _flush_run() -> None:
+        if not delta_run:
+            return
+        decoded = _decode_brt1_delta_run(
+            delta_run, m, sel_indices, sel_scales, cur_vals, sel_time_pos
+        )
+        delta_run.clear()
+        if decoded is not None:
+            blocks.append(decoded)
+
+    while pos + 3 <= n_bytes:
+        c_len, c_type = struct.unpack_from('<HB', data, pos)
+        p_start = pos + 3
+        p_end = p_start + c_len
+        if p_end > n_bytes:
+            break
+        pos = p_end
+
         if c_type == 0x03:
-            if len(payload) != m * 8:
+            _flush_run()
+            if c_len != m * 8:
                 break
-            current_vals = list(struct.unpack(f'<{m}d', payload))
-            if time_idx is None or not math.isnan(current_vals[time_idx]):
-                rows.append(list(current_vals))
+            row_all = np.frombuffer(mv[p_start:p_end], dtype='<f8')
+            cur_vals[:] = row_all[sel_indices]
+            del row_all
+            if sel_time_pos is None or not math.isnan(float(cur_vals[sel_time_pos])):
+                blocks.append(cur_vals.reshape(1, -1).copy())
         elif c_type == 0x04:
             row_sz = m * 2
-            if row_sz == 0 or len(payload) % row_sz != 0:
+            if row_sz == 0 or c_len % row_sz != 0:
                 break
-            for deltas in struct.iter_unpack(f'<{m}h', payload):
-                for j in range(m):
-                    d_val = deltas[j]
-                    if d_val == -32768:
-                        current_vals[j] = math.nan
-                    else:
-                        current_vals[j] += d_val * scales[j]
-                if time_idx is None or not math.isnan(current_vals[time_idx]):
-                    rows.append(list(current_vals))
+            delta_run.extend(mv[p_start:p_end])
         elif c_type == 0xFF:
+            _flush_run()
             break
 
-    if not rows:
-        empty_cols = {name: np.zeros(0, dtype=np.float64) for name in channel_names}
-        return raw_meta, channel_names, scales_map, empty_cols, start_dt
+    _flush_run()
+    mv.release()
 
-    mat = np.array(rows, dtype=np.float64)
-    cols_dict = {name: np.ascontiguousarray(mat[:, j]) for j, name in enumerate(channel_names)}
-    return raw_meta, channel_names, scales_map, cols_dict, start_dt
+    if not blocks:
+        empty_cols = {name: np.zeros(0, dtype=np.float64) for name in sel_names}
+        return raw_meta, sel_names, sel_scales_map, empty_cols, start_dt
+
+    mat = blocks[0] if len(blocks) == 1 else np.vstack(blocks)
+    cols_dict = {name: np.ascontiguousarray(mat[:, j]) for j, name in enumerate(sel_names)}
+    return raw_meta, sel_names, sel_scales_map, cols_dict, start_dt
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +1022,7 @@ def _merge_stream_data(
     existing_brtc: str | None,
     existing_csv: str | None,
     segment_paths: list[str],
+    requested_channels: set[str] | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, np.ndarray], dict[str, float]]:
     """Merge pre-existing .brtc (or .csv) with chronological .brt1 segments."""
     acc_meta: dict[str, Any] = {}
@@ -920,13 +1030,31 @@ def _merge_stream_data(
     acc_cols: dict[str, np.ndarray] = {}
     pref_scales: dict[str, float] = {}
     base_date: datetime.date | None = None
+    req_set = (set(requested_channels) | {'Time'}) if requested_channels is not None else None
 
     if existing_brtc and os.path.exists(existing_brtc):
         manifest = telemetry_brtc.read_brtc_manifest(existing_brtc)
         acc_meta = dict(manifest.get('metadata') or {})
-        acc_order = list(manifest.get('column_order') or [])
-        acc_cols = telemetry_brtc.read_brtc_columns(existing_brtc, manifest=manifest)
+        manifest_order = list(manifest.get('column_order') or [])
+        if req_set is not None:
+            req_list = [c for c in manifest_order if c in req_set]
+            present_lower = {c.lower() for c in req_list}
+            for c in sorted(req_set):
+                if c.lower() not in present_lower:
+                    req_list.append(c)
+            acc_cols = telemetry_brtc.read_brtc_columns(
+                existing_brtc, channel_names=req_list, manifest=manifest
+            )
+            acc_order = [c for c in manifest_order if c in acc_cols]
+            for c in acc_cols:
+                if c not in acc_order:
+                    acc_order.append(c)
+        else:
+            acc_order = manifest_order
+            acc_cols = telemetry_brtc.read_brtc_columns(existing_brtc, manifest=manifest)
         for col_name, col_info in (manifest.get('columns') or {}).items():
+            if req_set is not None and col_name not in acc_cols:
+                continue
             if isinstance(col_info, dict) and col_info.get('preferred_scale'):
                 try:
                     sc_existing = float(col_info['preferred_scale'])
@@ -943,14 +1071,20 @@ def _merge_stream_data(
     elif existing_csv and os.path.exists(existing_csv):
         csv_meta, csv_order, csv_cols, csv_date = read_legacy_csv_raw_columns(existing_csv, strip_derived=True)
         acc_meta = csv_meta
-        acc_order = csv_order
-        acc_cols = csv_cols
+        if req_set is not None:
+            acc_cols = {k: v for k, v in csv_cols.items() if k in req_set}
+            acc_order = [c for c in csv_order if c in acc_cols]
+        else:
+            acc_order = csv_order
+            acc_cols = csv_cols
         if csv_date.year > 1970:
             base_date = csv_date
 
     for seg_path in segment_paths:
         try:
-            raw_meta, ch_names, sc_map, seg_cols, start_dt = read_brt1_segment(seg_path)
+            raw_meta, ch_names, sc_map, seg_cols, start_dt = read_brt1_segment(
+                seg_path, requested_channels=req_set
+            )
         except Exception as e:
             logger.warning('Skipping unreadable BRT1 segment %s: %s', seg_path, e)
             continue
@@ -1473,7 +1607,7 @@ def extract_driver_name(telemetry_dir: str, driver_stem: str) -> str | None:
             for fn in sorted(os.listdir(act_p)):
                 if fn.endswith('.brt1'):
                     try:
-                        raw_meta, _, _, _, start_dt = read_brt1_segment(os.path.join(act_p, fn))
+                        raw_meta, _, _, start_dt = read_brt1_segment_header(os.path.join(act_p, fn))
                         norm = _normalize_metadata_dict(raw_meta, start_dt)
                         if norm.get('driver_name'):
                             return str(norm['driver_name'])
@@ -1515,7 +1649,7 @@ def extract_camera_projection(telemetry_dir: str, driver_stem: str) -> dict[str,
             for fn in sorted(os.listdir(act_p)):
                 if fn.endswith('.brt1'):
                     try:
-                        raw_meta, _, _, _, start_dt = read_brt1_segment(os.path.join(act_p, fn))
+                        raw_meta, _, _, start_dt = read_brt1_segment_header(os.path.join(act_p, fn))
                         norm = _normalize_metadata_dict(raw_meta, start_dt)
                         proj = telemetry_brtc.normalize_camera_projection(norm.get('camera_projection'))
                         if proj is not None:
