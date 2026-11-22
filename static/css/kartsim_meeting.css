@@ -743,12 +743,20 @@ body {
     padding: 4px 2px;
 }
 
+.agent-heatmap-canvas,
+.agent-cursor-canvas {
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
 .agent-overlay-legend {
     position: absolute;
     bottom: 14px;
     left: 14px;
     z-index: 25;
     pointer-events: none;
+    user-select: none;
     display: flex;
     flex-direction: column;
     gap: 6px;

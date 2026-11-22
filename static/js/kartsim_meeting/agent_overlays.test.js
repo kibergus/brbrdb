@@ -448,6 +448,152 @@ describe('agent_overlays.js', () => {
         expect(state.agentOverlays.get('theta_heat').heatmapOverlay).not.toBeNull();
     });
 
+    it('mounts heatmap canvas in overlayLayer without pointer/wheel capture and rasterizes once across zoom ticks', async () => {
+        const overlayLayerPane = createMockElement('div', elementRegistry);
+        const overlayMouseTargetPane = createMockElement('div', elementRegistry);
+        const floatPane = createMockElement('div', elementRegistry);
+        let currentZoom = 17;
+        let pxScale = 10000;
+        const mapListeners = {};
+
+        class MultiPaneOverlayView {
+            constructor() {
+                this._map = null;
+            }
+            setMap(m) {
+                const prev = this._map;
+                this._map = m;
+                if (m && !prev && typeof this.onAdd === 'function') {
+                    this.onAdd();
+                    if (typeof this.draw === 'function') this.draw();
+                } else if (!m && prev && typeof this.onRemove === 'function') {
+                    this.onRemove();
+                }
+            }
+            getMap() {
+                return this._map;
+            }
+            getPanes() {
+                return {
+                    mapPane: createMockElement('div', elementRegistry),
+                    overlayLayer: overlayLayerPane,
+                    overlayMouseTarget: overlayMouseTargetPane,
+                    floatPane
+                };
+            }
+            getProjection() {
+                return {
+                    fromLatLngToDivPixel: (ll) => {
+                        const lat = typeof ll.lat === 'function' ? ll.lat() : ll.lat;
+                        const lng = typeof ll.lng === 'function' ? ll.lng() : ll.lng;
+                        return {
+                            x: 100 + (lng - 0.5) * pxScale,
+                            y: 100 - (lat - 51.3) * pxScale
+                        };
+                    }
+                };
+            }
+        }
+
+        google.maps.OverlayView = MultiPaneOverlayView;
+        state.map = {
+            data: trackLimitsDataLayer,
+            getDiv: () => ({ clientWidth: 400, clientHeight: 400 }),
+            getCenter: () => ({ lat: () => 51.3005, lng: () => 0.5005 }),
+            getZoom: () => currentZoom,
+            addListener: vi.fn((ev, fn) => {
+                mapListeners[ev] = mapListeners[ev] || [];
+                mapListeners[ev].push(fn);
+                return { remove: vi.fn() };
+            })
+        };
+
+        const heatmapGeoJson = {
+            type: 'FeatureCollection',
+            metadata: {
+                id: 'speed_heat',
+                label: 'Corner Speed Heatmap',
+                render: 'heatmap',
+                value_property: 'speed',
+                colormap: 'turbo',
+                domain: [40, 100],
+                radius_m: 8.0,
+                opacity: 0.75
+            },
+            features: [
+                {
+                    type: 'Feature',
+                    properties: { speed: 55 },
+                    geometry: { type: 'Point', coordinates: [0.5000, 51.3000] }
+                },
+                {
+                    type: 'Feature',
+                    properties: { speed: 85 },
+                    geometry: { type: 'Point', coordinates: [0.5008, 51.3006] }
+                }
+            ]
+        };
+
+        vi.stubGlobal('fetch', vi.fn(async () => ({
+            ok: true,
+            json: async () => heatmapGeoJson
+        })));
+
+        state.activeOverlayIds.add('speed_heat');
+        await syncAgentOverlaysManifest([
+            {
+                id: 'speed_heat',
+                label: 'Corner Speed Heatmap',
+                render: 'heatmap',
+                url: 'http://127.0.0.1:38472/files/study1/overlays/speed_heat.geojson',
+                mtime: 42.0
+            }
+        ]);
+
+        const entry = state.agentOverlays.get('speed_heat');
+        const overlay = entry.heatmapOverlay;
+        expect(overlay).not.toBeNull();
+        expect(overlay.canvas).not.toBeNull();
+
+        // Must mount strictly in overlayLayer, never overlayMouseTarget or floatPane
+        expect(overlayLayerPane.children).toContain(overlay.canvas);
+        expect(overlayMouseTargetPane.children).toHaveLength(0);
+        expect(floatPane.children).toHaveLength(0);
+
+        // Must never capture pointer or mouse-wheel events
+        expect(overlay.canvas.style.pointerEvents).toBe('none');
+        expect(overlay.canvas.style.userSelect).toBe('none');
+        expect(mapListeners.bounds_changed).toBeUndefined();
+        expect(mapListeners.zoom_changed).toHaveLength(1);
+
+        // Should have rasterized once with non-zero alpha pixels within padded geo bounds
+        expect(overlay._rasterizeCount).toBe(1);
+        expect(overlay.canvas._putImageDataCalls).toHaveLength(1);
+        const rgba = overlay._lastImageData.data;
+        let nonZeroAlphaCount = 0;
+        for (let i = 3; i < rgba.length; i += 4) {
+            if (rgba[i] > 0) nonZeroAlphaCount++;
+        }
+        expect(nonZeroAlphaCount).toBeGreaterThan(20);
+
+        const initialWidth = parseFloat(overlay.canvas.style.width);
+        const initialHeight = parseFloat(overlay.canvas.style.height);
+        expect(initialWidth).toBeGreaterThan(0);
+        expect(initialHeight).toBeGreaterThan(0);
+
+        // Simulate zoom-in ticks: must reposition/scale CSS bounds without re-rasterizing
+        currentZoom = 18;
+        pxScale = 20000;
+        mapListeners.zoom_changed.forEach((fn) => fn());
+        overlay.draw();
+        overlay.draw();
+
+        expect(overlay._rasterizeCount).toBe(1);
+        expect(overlay.canvas._putImageDataCalls).toHaveLength(1);
+        expect(parseFloat(overlay.canvas.style.width)).toBeCloseTo(initialWidth * 2, 1);
+        expect(parseFloat(overlay.canvas.style.height)).toBeCloseTo(initialHeight * 2, 1);
+    });
+
     it('supports plasma/magma/hot/ylorrd colormaps and reversed _r LUT variants', () => {
         const fwd = buildColormapLut('rdylgn');
         const rev = buildColormapLut('rdylgn_r');

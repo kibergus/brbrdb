@@ -95,6 +95,7 @@ const COLORMAP_STOPS = {
 const _lutCache = new Map();
 let _sharedInfoWindow = null;
 let _HeatmapOverlayClass = null;
+let _HeatmapOverlayBaseRef = null;
 
 export function buildColormapLut(colormapName) {
     const key = String(colormapName || 'turbo').toLowerCase();
@@ -344,10 +345,34 @@ function extractHeatmapSamples(geojson, valueProp) {
     return samples;
 }
 
+const EARTH_CIRCUMFERENCE_M = 40075016.68557849;
+
+function latToMercatorY(lat) {
+    const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
+    const sinLat = Math.sin((clamped * Math.PI) / 180);
+    return 0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI);
+}
+
+function mercatorYToLat(y) {
+    const clamped = Math.max(0, Math.min(1, y));
+    const n = Math.PI - 2 * Math.PI * clamped;
+    return (180 / Math.PI) * Math.atan(Math.sinh(n));
+}
+
+function lngToMercatorX(lng) {
+    return (lng + 180) / 360;
+}
+
+function mercatorXToLng(x) {
+    return x * 360 - 180;
+}
+
 function getHeatmapOverlayClass() {
-    if (_HeatmapOverlayClass) return _HeatmapOverlayClass;
     if (typeof google === 'undefined' || !google.maps || !google.maps.OverlayView) {
         return null;
+    }
+    if (_HeatmapOverlayClass && _HeatmapOverlayBaseRef === google.maps.OverlayView) {
+        return _HeatmapOverlayClass;
     }
 
     class AgentCanvasHeatmapOverlay extends google.maps.OverlayView {
@@ -357,6 +382,10 @@ function getHeatmapOverlayClass() {
             this.options = options || {};
             this.canvas = null;
             this._mapListeners = [];
+            this._bounds = null;
+            this._rasterized = false;
+            this._rasterizeCount = 0;
+            this._lastImageData = null;
         }
 
         onAdd() {
@@ -366,80 +395,118 @@ function getHeatmapOverlayClass() {
             canvas.className = 'agent-heatmap-canvas';
             canvas.style.position = 'absolute';
             canvas.style.pointerEvents = 'none';
+            canvas.style.userSelect = 'none';
+            canvas.style.webkitUserSelect = 'none';
             canvas.style.left = '0px';
             canvas.style.top = '0px';
             this.canvas = canvas;
 
             const panes = typeof this.getPanes === 'function' ? this.getPanes() : null;
-            const targetPane = panes && (panes.overlayLayer || panes.overlayMouseTarget || panes.mapPane);
+            const targetPane = panes && (panes.overlayLayer || panes.mapPane);
             if (targetPane && typeof targetPane.appendChild === 'function') {
                 targetPane.appendChild(canvas);
             }
 
             const map = typeof this.getMap === 'function' ? this.getMap() : null;
             if (map && typeof map.addListener === 'function') {
-                this._mapListeners.push(map.addListener('bounds_changed', () => this.draw()));
-                this._mapListeners.push(map.addListener('zoom_changed', () => this.draw()));
+                this._mapListeners.push(map.addListener('zoom_changed', () => this._updatePosition()));
             }
         }
 
-        draw() {
-            if (!this.canvas) return;
-            const projection = typeof this.getProjection === 'function' ? this.getProjection() : null;
-            const map = typeof this.getMap === 'function' ? this.getMap() : null;
-            if (!projection || !map) return;
+        _rasterize(map) {
+            if (!this.canvas || this._rasterized) return;
+            this._rasterized = true;
 
-            const mapDiv = (typeof map.getDiv === 'function' && map.getDiv()) ||
-                           (typeof document !== 'undefined' ? document.getElementById('map') : null);
-            const width = Math.max(1, (mapDiv && mapDiv.clientWidth) || 512);
-            const height = Math.max(1, (mapDiv && mapDiv.clientHeight) || 512);
-
-            if (this.canvas.width !== width) this.canvas.width = width;
-            if (this.canvas.height !== height) this.canvas.height = height;
-            this.canvas.style.width = `${width}px`;
-            this.canvas.style.height = `${height}px`;
-
-            const centerObj = typeof map.getCenter === 'function' ? map.getCenter() : null;
-            const centerLat = centerObj ? (typeof centerObj.lat === 'function' ? centerObj.lat() : Number(centerObj.lat || 0)) : 0;
-            const centerLng = centerObj ? (typeof centerObj.lng === 'function' ? centerObj.lng() : Number(centerObj.lng || 0)) : 0;
-            const zoom = (typeof map.getZoom === 'function' && Number.isFinite(map.getZoom())) ? map.getZoom() : 17;
-
-            let originX = 0;
-            let originY = 0;
-            if (typeof projection.fromLatLngToDivPixel === 'function') {
-                const centerLatLng = (google.maps.LatLng && !(centerObj && typeof centerObj.lat === 'function'))
-                    ? new google.maps.LatLng(centerLat, centerLng)
-                    : (centerObj || { lat: () => centerLat, lng: () => centerLng });
-                const centerPx = projection.fromLatLngToDivPixel(centerLatLng);
-                if (centerPx && Number.isFinite(centerPx.x) && Number.isFinite(centerPx.y)) {
-                    originX = Math.round(centerPx.x - width / 2);
-                    originY = Math.round(centerPx.y - height / 2);
-                }
+            if (this.samples.length === 0) {
+                this._bounds = null;
+                return;
             }
-            this.canvas.style.left = `${originX}px`;
-            this.canvas.style.top = `${originY}px`;
+
+            let minLat = Infinity;
+            let maxLat = -Infinity;
+            let minMx = Infinity;
+            let maxMx = -Infinity;
+            let minMy = Infinity;
+            let maxMy = -Infinity;
+            const sampleCoords = [];
+            for (let i = 0; i < this.samples.length; i++) {
+                const s = this.samples[i];
+                if (!s || !Number.isFinite(s.lat) || !Number.isFinite(s.lng)) continue;
+                const mx = lngToMercatorX(s.lng);
+                const my = latToMercatorY(s.lat);
+                if (s.lat < minLat) minLat = s.lat;
+                if (s.lat > maxLat) maxLat = s.lat;
+                if (mx < minMx) minMx = mx;
+                if (mx > maxMx) maxMx = mx;
+                if (my < minMy) minMy = my;
+                if (my > maxMy) maxMy = my;
+                sampleCoords.push({ mx, my, weight: s.weight });
+            }
+            if (sampleCoords.length === 0) {
+                this._bounds = null;
+                return;
+            }
+            const midLat = (minLat + maxLat) * 0.5;
+
+            let radiusM;
+            if (
+                Number.isFinite(this.options.radiusPx) &&
+                this.options.radiusPx > 0 &&
+                !this.options.hasExplicitRadiusM
+            ) {
+                const refZoom = (map && typeof map.getZoom === 'function' && Number.isFinite(map.getZoom()))
+                    ? map.getZoom()
+                    : 17;
+                const metersPerPx = Math.max(
+                    0.01,
+                    (156543.03392 * Math.cos((midLat * Math.PI) / 180)) / Math.pow(2, refZoom)
+                );
+                radiusM = Math.max(0.25, this.options.radiusPx * metersPerPx);
+            } else {
+                radiusM = (Number.isFinite(this.options.radiusM) && this.options.radiusM > 0)
+                    ? this.options.radiusM
+                    : 5.0;
+            }
+
+            const cosLat = Math.max(1e-4, Math.cos((midLat * Math.PI) / 180));
+            const worldUnitsPerMeter = 1 / (EARTH_CIRCUMFERENCE_M * cosLat);
+            const radiusWorld = radiusM * worldUnitsPerMeter;
+            const padWorld = Math.max(radiusWorld * 3.0, 1e-8);
+
+            const westMx = minMx - padWorld;
+            const eastMx = maxMx + padWorld;
+            const northMy = Math.max(0, minMy - padWorld);
+            const southMy = Math.min(1, maxMy + padWorld);
+
+            this._bounds = {
+                swLat: mercatorYToLat(southMy),
+                swLng: mercatorXToLng(westMx),
+                neLat: mercatorYToLat(northMy),
+                neLng: mercatorXToLng(eastMx)
+            };
+
+            const MAX_RASTER_DIM = 1024;
+            const MIN_RASTER_DIM = 96;
+            const spanMx = Math.max(1e-10, eastMx - westMx);
+            const spanMy = Math.max(1e-10, southMy - northMy);
+            const spanXM = spanMx / worldUnitsPerMeter;
+            const spanYM = spanMy / worldUnitsPerMeter;
+            const maxSpanM = Math.max(spanXM, spanYM, 1e-3);
+            const desiredPxPerM = Math.max(1.5, Math.min(8.0, 10.0 / Math.max(0.5, radiusM)));
+            const pxPerM = Math.min(MAX_RASTER_DIM / maxSpanM, Math.max(desiredPxPerM, MIN_RASTER_DIM / maxSpanM));
+            const rasterW = Math.max(1, Math.min(MAX_RASTER_DIM, Math.round(spanXM * pxPerM)));
+            const rasterH = Math.max(1, Math.min(MAX_RASTER_DIM, Math.round(spanYM * pxPerM)));
+
+            this.canvas.width = rasterW;
+            this.canvas.height = rasterH;
 
             const ctx = typeof this.canvas.getContext === 'function' ? this.canvas.getContext('2d') : null;
             if (!ctx) return;
             if (typeof ctx.clearRect === 'function') {
-                ctx.clearRect(0, 0, width, height);
-            }
-            if (this.samples.length === 0) return;
-
-            let rPx;
-            if (Number.isFinite(this.options.radiusPx) && this.options.radiusPx > 0) {
-                rPx = this.options.radiusPx;
-            } else {
-                const radiusM = Number.isFinite(this.options.radiusM) && this.options.radiusM > 0
-                    ? this.options.radiusM
-                    : 5.0;
-                const metersPerPx = Math.max(
-                    0.01,
-                    (156543.03392 * Math.cos((centerLat * Math.PI) / 180)) / Math.pow(2, zoom)
-                );
-                rPx = Math.max(2, Math.min(120, radiusM / metersPerPx));
+                ctx.clearRect(0, 0, rasterW, rasterH);
             }
 
+            const rPx = Math.max(1.5, radiusM * pxPerM);
             const sigma = Math.max(1.0, rPx / 2.0);
             const kRad = Math.min(150, Math.max(2, Math.ceil(sigma * 2.5)));
             const twoSigmaSq = 2 * sigma * sigma;
@@ -449,33 +516,27 @@ function getHeatmapOverlayClass() {
                 kernel1D[d + kRad] = Math.exp(-(d * d) / twoSigmaSq);
             }
 
-            const gridLen = width * height;
+            const gridLen = rasterW * rasterH;
             const wSum = new Float32Array(gridLen);
             const kSum = new Float32Array(gridLen);
             const kPeak = new Float32Array(gridLen);
 
-            for (let i = 0; i < this.samples.length; i++) {
-                const s = this.samples[i];
-                const ll = google.maps.LatLng
-                    ? new google.maps.LatLng(s.lat, s.lng)
-                    : { lat: () => s.lat, lng: () => s.lng };
-                const pt = projection.fromLatLngToDivPixel(ll);
-                if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-
-                const cx = Math.round(pt.x - originX);
-                const cy = Math.round(pt.y - originY);
-                if (cx + kRad < 0 || cx - kRad >= width || cy + kRad < 0 || cy - kRad >= height) {
+            for (let i = 0; i < sampleCoords.length; i++) {
+                const s = sampleCoords[i];
+                const cx = Math.round(((s.mx - westMx) / spanMx) * rasterW);
+                const cy = Math.round(((s.my - northMy) / spanMy) * rasterH);
+                if (cx + kRad < 0 || cx - kRad >= rasterW || cy + kRad < 0 || cy - kRad >= rasterH) {
                     continue;
                 }
 
                 const yStart = Math.max(0, cy - kRad);
-                const yEnd = Math.min(height - 1, cy + kRad);
+                const yEnd = Math.min(rasterH - 1, cy + kRad);
                 const xStart = Math.max(0, cx - kRad);
-                const xEnd = Math.min(width - 1, cx + kRad);
+                const xEnd = Math.min(rasterW - 1, cx + kRad);
 
                 for (let py = yStart; py <= yEnd; py++) {
                     const ky = kernel1D[py - cy + kRad];
-                    const rowOffset = py * width;
+                    const rowOffset = py * rasterW;
                     for (let px = xStart; px <= xEnd; px++) {
                         const kVal = ky * kernel1D[px - cx + kRad];
                         if (kVal < 0.01) continue;
@@ -503,8 +564,8 @@ function getHeatmapOverlayClass() {
             }
 
             const imgData = typeof ctx.createImageData === 'function'
-                ? ctx.createImageData(width, height)
-                : { data: new Uint8ClampedArray(gridLen * 4), width, height };
+                ? ctx.createImageData(rasterW, rasterH)
+                : { data: new Uint8ClampedArray(gridLen * 4), width: rasterW, height: rasterH };
             const rgba = imgData.data;
 
             for (let i = 0; i < gridLen; i++) {
@@ -533,6 +594,45 @@ function getHeatmapOverlayClass() {
                 ctx.putImageData(imgData, 0, 0);
             }
             this._lastImageData = imgData;
+            this._rasterizeCount++;
+        }
+
+        _updatePosition() {
+            if (!this.canvas || !this._bounds) return;
+            const projection = typeof this.getProjection === 'function' ? this.getProjection() : null;
+            if (!projection || typeof projection.fromLatLngToDivPixel !== 'function') return;
+
+            const makeLatLng = (lat, lng) => (google.maps.LatLng
+                ? new google.maps.LatLng(lat, lng)
+                : { lat: () => lat, lng: () => lng });
+
+            const swPx = projection.fromLatLngToDivPixel(makeLatLng(this._bounds.swLat, this._bounds.swLng));
+            const nePx = projection.fromLatLngToDivPixel(makeLatLng(this._bounds.neLat, this._bounds.neLng));
+            if (
+                !swPx || !nePx ||
+                !Number.isFinite(swPx.x) || !Number.isFinite(swPx.y) ||
+                !Number.isFinite(nePx.x) || !Number.isFinite(nePx.y)
+            ) {
+                return;
+            }
+
+            const left = Math.min(swPx.x, nePx.x);
+            const top = Math.min(nePx.y, swPx.y);
+            const width = Math.max(1, Math.abs(nePx.x - swPx.x));
+            const height = Math.max(1, Math.abs(swPx.y - nePx.y));
+
+            this.canvas.style.left = `${left}px`;
+            this.canvas.style.top = `${top}px`;
+            this.canvas.style.width = `${width}px`;
+            this.canvas.style.height = `${height}px`;
+        }
+
+        draw() {
+            if (!this.canvas) return;
+            if (!this._rasterized) {
+                this._rasterize(typeof this.getMap === 'function' ? this.getMap() : null);
+            }
+            this._updatePosition();
         }
 
         onRemove() {
@@ -549,10 +649,13 @@ function getHeatmapOverlayClass() {
                 this.canvas.parentNode.removeChild(this.canvas);
             }
             this.canvas = null;
+            this._bounds = null;
+            this._rasterized = false;
         }
     }
 
     _HeatmapOverlayClass = AgentCanvasHeatmapOverlay;
+    _HeatmapOverlayBaseRef = google.maps.OverlayView;
     return _HeatmapOverlayClass;
 }
 
@@ -693,11 +796,14 @@ function attachHeatmapLayer(entry) {
     entry.colormap = colormap;
     entry.unit = meta.unit ? String(meta.unit) : '';
 
+    const rawRadiusM = Number(meta.radius_m);
+    const hasExplicitRadiusM = Number.isFinite(rawRadiusM) && rawRadiusM > 0;
     const overlay = new HeatmapCls(samples, {
         colormap,
         domain,
         opacity: Number.isFinite(Number(meta.opacity)) ? Number(meta.opacity) : 0.75,
-        radiusM: Number.isFinite(Number(meta.radius_m)) ? Number(meta.radius_m) : 5.0,
+        radiusM: hasExplicitRadiusM ? rawRadiusM : 5.0,
+        hasExplicitRadiusM,
         radiusPx: Number.isFinite(Number(meta.radius_px)) ? Number(meta.radius_px) : null,
         densityMode
     });
