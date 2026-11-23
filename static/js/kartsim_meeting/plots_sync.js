@@ -23,7 +23,7 @@ import { getSpeedAtDistance, getBrakingPointsInRange, getPointAtDistance, getPoi
 import { parseLapTime, getSteeringTicks } from '../utils.js';
 export { getSteeringTicks };
 import { debouncedUpdateURL } from './url_sync.js';
-import { updateAllPolylineColors } from './map.js';
+import { updateAllPolylineColors, setDistanceMarkerPosition } from './map.js';
 import { getGroupColor, hexToRgba } from './palette.js';
 import { getSessionColor } from './lap_selection.js';
 import { updateCursorOverlays } from './agent_overlays.js';
@@ -51,6 +51,7 @@ let _activeHeatmapCollector = null;
 
 export const loadedChannels = new Set();
 export const loadingChannels = new Map();
+const pendingSinglePlotRenders = new Set();
 
 const COLUMN_MAPPINGS = {
     steering: ['Steering Angle'],
@@ -536,46 +537,55 @@ export function updateSlipAnglePlot(targetDist) {
 
     const placeholder = document.getElementById('slip_angle-chart-placeholder');
     const chartDiv = document.getElementById('slip_angle-chart');
-
-    if (state.allSessionsData && state.allSessionsData.length > 0 && !isChannelAvailable('slip_angle')) {
-        if (placeholder) {
-            placeholder.style.display = 'flex';
-            placeholder.innerHTML = 'Slip angle telemetry is not available for this session';
-        }
-        if (chartDiv) chartDiv.style.display = 'none';
-        return;
-    }
-
-    const activeColorMode = state.slipAngleColorMode || 'brake_throttle';
-    const channelsToLoad = [];
-    if (!state.allSessionsData || state.allSessionsData.length === 0 || isChannelAvailable('slip_angle')) {
-        channelsToLoad.push('slip_angle');
-    }
-    if (!state.allSessionsData || state.allSessionsData.length === 0 || isChannelAvailable('force')) {
-        channelsToLoad.push('force');
-    }
-    if (activeColorMode === 'longitudinal_accel' && (!state.allSessionsData || isChannelAvailable('gforce'))) {
-        channelsToLoad.push('gforce');
-    } else if (activeColorMode === 'weight_transfer' && (!state.allSessionsData || isChannelAvailable('tyre_load'))) {
-        channelsToLoad.push('tyre_load');
-    }
-
-    const needsLoad = channelsToLoad.some(ch => !loadedChannels.has(ch));
-    if (needsLoad) {
-        if (placeholder) {
-            placeholder.style.display = 'flex';
-            placeholder.innerHTML = `
+    const loadingHtml = `
                 <div style="display: flex; flex-direction: column; align-items: center; gap: 8px;">
                     <div class="loading-spinner" style="width: 24px; height: 24px; border: 2px solid rgba(255,255,255,0.1); border-top-color: #38bdf8; border-radius: 50%; animation: spin 1s linear infinite;"></div>
                     <div>Loading tyre telemetry...</div>
                 </div>
             `;
+    const setPlaceholder = (html) => {
+        if (placeholder) {
+            placeholder.style.display = 'flex';
+            placeholder.innerHTML = html;
         }
         if (chartDiv) chartDiv.style.display = 'none';
+    };
+
+    if (!state.allSessionsData || state.allSessionsData.length === 0) {
+        setPlaceholder(
+            state.isLoadingTelemetry
+                ? loadingHtml
+                : 'Select laps and move distance slider<br>to see slip angle vs lateral force'
+        );
+        return;
+    }
+
+    if (!isChannelAvailable('slip_angle')) {
+        setPlaceholder('Slip angle telemetry is not available for this session');
+        return;
+    }
+
+    const activeColorMode = state.slipAngleColorMode || 'brake_throttle';
+    const channelsToLoad = [];
+    if (isChannelAvailable('slip_angle')) {
+        channelsToLoad.push('slip_angle');
+    }
+    if (isChannelAvailable('force')) {
+        channelsToLoad.push('force');
+    }
+    if (activeColorMode === 'longitudinal_accel' && isChannelAvailable('gforce')) {
+        channelsToLoad.push('gforce');
+    } else if (activeColorMode === 'weight_transfer' && isChannelAvailable('tyre_load')) {
+        channelsToLoad.push('tyre_load');
+    }
+
+    const needsLoad = channelsToLoad.some(ch => !loadedChannels.has(ch));
+    if (needsLoad) {
+        setPlaceholder(loadingHtml);
 
         Promise.all(channelsToLoad.map(ch => ensureChannelLoaded(ch)))
             .then(() => {
-                if (state.activeRightTab === 'slip_angle') {
+                if (state.activeRightTab === 'slip_angle' && channelsToLoad.every(ch => loadedChannels.has(ch))) {
                     updateSlipAnglePlot(targetDist);
                 }
             }).catch(err => {
@@ -1928,7 +1938,7 @@ export function renderSingleChannelPlot(activeTab) {
 
     if (lazyTabs.includes(activeTab) || isCustomGroup) {
         if (!loadedChannels.has(activeTab)) {
-            if (loadingChannels.has(activeTab)) {
+            if (pendingSinglePlotRenders.has(activeTab)) {
                 return;
             }
 
@@ -1963,9 +1973,11 @@ export function renderSingleChannelPlot(activeTab) {
                 return;
             }
 
+            pendingSinglePlotRenders.add(activeTab);
             ensureChannelLoaded(activeTab)
                 .then(() => {
-                    if (state.activePlotChannels.has(activeTab)) {
+                    pendingSinglePlotRenders.delete(activeTab);
+                    if (state.activePlotChannels.has(activeTab) && loadedChannels.has(activeTab)) {
                         if (targetEl) {
                             clearPlotHeatmap(targetEl);
                             Plotly.purge(targetEl);
@@ -1975,6 +1987,7 @@ export function renderSingleChannelPlot(activeTab) {
                     }
                 })
                 .catch(err => {
+                    pendingSinglePlotRenders.delete(activeTab);
                     console.error(`Error loading telemetry channel ${activeTab}:`, err);
                     if (targetEl) {
                         targetEl.innerHTML = `
@@ -2857,6 +2870,24 @@ function _interpAt(xs, ys, x) {
 }
 
 const _hoverPlots = new Set();
+let _isHoverPreviewActive = false;
+
+function _clampTrackDistance(dist) {
+    if (state.trackData && Number.isFinite(state.trackData.lap_length) && state.trackData.lap_length > 0) {
+        return Math.max(0, Math.min(state.trackData.lap_length, dist));
+    }
+    return dist;
+}
+
+function _updateSliderUI(dist) {
+    if (!Number.isFinite(dist) || typeof document === 'undefined' || typeof document.getElementById !== 'function') {
+        return;
+    }
+    const slider = document.getElementById('distance-slider');
+    const display = document.getElementById('distance-display');
+    if (slider) slider.value = dist;
+    if (display) display.textContent = Math.round(dist) + 'm';
+}
 
 function _hideHover(gd) {
     if (!gd._hoverEls) return;
@@ -2951,12 +2982,33 @@ function _renderHover(gd, dist) {
 }
 
 function _broadcastHover(dist) {
+    const validDist = (dist !== null && Number.isFinite(dist)) ? dist : null;
     _hoverPlots.forEach(p => {
         if (!p.isConnected) { _hoverPlots.delete(p); return; }
         if (p.offsetParent === null) return;
-        if (dist === null) _hideHover(p); else _renderHover(p, dist);
+        if (validDist === null) _hideHover(p); else _renderHover(p, validDist);
     });
-    updateCursorOverlays(dist !== null ? dist : (state.currentTargetDist ?? null));
+    if (validDist !== null) {
+        if (!state.isPlaying) {
+            const previewDist = _clampTrackDistance(validDist);
+            _isHoverPreviewActive = true;
+            setDistanceMarkerPosition(previewDist);
+            _updateSliderUI(previewDist);
+            updateCursorOverlays(previewDist);
+        }
+    } else {
+        if (_isHoverPreviewActive) {
+            _isHoverPreviewActive = false;
+            if (!state.isPlaying) {
+                const permanentDist = Number.isFinite(state.currentTargetDist)
+                    ? state.currentTargetDist
+                    : (Number.isFinite(state.playbackDistance) ? state.playbackDistance : 0);
+                setDistanceMarkerPosition(permanentDist);
+                _updateSliderUI(permanentDist);
+            }
+        }
+        updateCursorOverlays(state.currentTargetDist ?? null);
+    }
 }
 
 /**

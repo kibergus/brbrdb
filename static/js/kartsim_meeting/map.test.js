@@ -17,7 +17,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { state } from './state.js';
-import { addTrackMarker, addTrackMarkerAtDistance, initTrackMarkers, clearLapPolylines, calculateSegmentColor, setTrajectoryColorMode, loadBaseColumnsForSessions, hasBrakeChannel, loadTrackPoints, LAP_PALETTE, matchesRequestedLap, createLapPolylines } from './map.js';
+import { addTrackMarker, addTrackMarkerAtDistance, initTrackMarkers, clearLapPolylines, calculateSegmentColor, setTrajectoryColorMode, loadBaseColumnsForSessions, hasBrakeChannel, loadTrackPoints, LAP_PALETTE, matchesRequestedLap, createLapPolylines, setDistanceMarkerPosition } from './map.js';
 
 function createMockElement(tagName = 'div') {
     const children = [];
@@ -691,6 +691,59 @@ describe('loadTrackPoints default color mode', () => {
             expect(matchesRequestedLap(requestedB, 'id1-1', session1, lap1_1, 1)).toBe(false);
             expect(matchesRequestedLap(requestedB, 'id0-1', session0, lap1_1, 0)).toBe(false);
             expect(matchesRequestedLap(requestedB, 'id0-11', session0, lap1_11, 0)).toBe(false);
+        });
+    });
+
+    describe('setDistanceMarkerPosition', () => {
+        it('updates distanceMarker path without mutating state.currentTargetDist', () => {
+            state.currentTargetDist = 42;
+            state.trackData = {
+                lap_length: 200,
+                center_line: [
+                    { dist: 0, lat: 51.0, lng: -1.0, heading: 0 },
+                    { dist: 100, lat: 51.001, lng: -1.001, heading: 0 },
+                    { dist: 200, lat: 51.002, lng: -1.002, heading: 0 }
+                ]
+            };
+            const setPath = vi.fn();
+            state.distanceMarker = { setPath };
+
+            setDistanceMarkerPosition(150);
+
+            expect(setPath).toHaveBeenCalledTimes(1);
+            expect(setPath.mock.calls[0][0]).toHaveLength(2);
+            expect(state.currentTargetDist).toBe(42);
+        });
+
+        it('clamps out-of-range distances to start and end of center_line', () => {
+            state.trackData = {
+                lap_length: 200,
+                center_line: [
+                    { dist: 0, lat: 51.0, lng: -1.0, heading: 0 },
+                    { dist: 100, lat: 51.001, lng: -1.001, heading: 0 },
+                    { dist: 200, lat: 51.002, lng: -1.002, heading: 0 }
+                ]
+            };
+            const setPath = vi.fn();
+            state.distanceMarker = { setPath };
+
+            const interpolateSpy = vi.spyOn(global.google.maps.geometry.spherical, 'interpolate');
+
+            setDistanceMarkerPosition(-50);
+            expect(interpolateSpy).toHaveBeenLastCalledWith(
+                expect.objectContaining({ lat: 51.0 }),
+                expect.objectContaining({ lat: 51.001 }),
+                0
+            );
+
+            setDistanceMarkerPosition(350);
+            expect(interpolateSpy).toHaveBeenLastCalledWith(
+                expect.objectContaining({ lat: 51.001 }),
+                expect.objectContaining({ lat: 51.002 }),
+                1
+            );
+
+            interpolateSpy.mockRestore();
         });
     });
 });

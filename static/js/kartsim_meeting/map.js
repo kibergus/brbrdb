@@ -1610,24 +1610,20 @@ export function initTrackMarkers() {
     return trackDataPromise;
 }
 
-export function updateDistanceMarker(targetDist) {
-    if (!state.trackData || !state.distanceMarker) return;
+export function setDistanceMarkerPosition(targetDist) {
+    if (!state.trackData || !state.distanceMarker || !Number.isFinite(targetDist)) return;
     const points = state.trackData.center_line;
-    state.currentTargetDist = targetDist;
-    debouncedUpdateURL();
-    updateCursorOverlays(targetDist);
+    if (!points || points.length < 2) return;
 
-    import('./plots_sync.js').then(plots => {
-        plots.updateExpandablePlotsIndicator();
-        plots.updateTelemetryPlots(targetDist);
-    });
-
-    let idx = findSegmentIndex(points, targetDist);
+    const idx = findSegmentIndex(points, targetDist);
     let p1, p2;
 
     if (idx !== -1) {
         p1 = points[idx];
         p2 = points[idx + 1] || points[idx];
+    } else if (targetDist >= points[points.length - 1].dist) {
+        p1 = points[points.length - 2];
+        p2 = points[points.length - 1];
     } else {
         p1 = points[0];
         p2 = points[1];
@@ -1637,7 +1633,8 @@ export function updateDistanceMarker(targetDist) {
         return;
     }
 
-    const fraction = (targetDist - p1.dist) / (p2.dist - p1.dist || 0.0001);
+    const clampedDist = Math.max(p1.dist, Math.min(p2.dist, targetDist));
+    const fraction = (clampedDist - p1.dist) / (p2.dist - p1.dist || 0.0001);
     const pos = safeInterpolate(p1, p2, fraction);
 
     let h1 = p1.heading;
@@ -1658,4 +1655,18 @@ export function updateDistanceMarker(targetDist) {
     if (typeof state.distanceMarker.setPath === 'function') {
         state.distanceMarker.setPath([left, right]);
     }
+}
+
+export function updateDistanceMarker(targetDist) {
+    if (!state.trackData || !state.distanceMarker) return;
+    state.currentTargetDist = targetDist;
+    debouncedUpdateURL();
+    updateCursorOverlays(targetDist);
+
+    import('./plots_sync.js').then(plots => {
+        plots.updateExpandablePlotsIndicator();
+        plots.updateTelemetryPlots(targetDist);
+    });
+
+    setDistanceMarkerPosition(targetDist);
 }

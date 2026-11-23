@@ -221,8 +221,15 @@ export function updateURL() {
         } else {
             params.delete('study');
         }
+        const hasDefaultOnBuiltinOverlay = Boolean(
+            state.agentOverlays &&
+            state.agentOverlays.get('gaze_sightline') &&
+            state.agentOverlays.get('gaze_sightline').builtin
+        );
         if (state.activeOverlayIds && state.activeOverlayIds.size > 0) {
             params.set('overlays', Array.from(state.activeOverlayIds).join(','));
+        } else if (hasDefaultOnBuiltinOverlay) {
+            params.set('overlays', 'none');
         } else {
             params.delete('overlays');
         }

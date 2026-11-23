@@ -149,4 +149,32 @@ describe('url_sync.js updateURL', () => {
         delete state.groupSelectionsStats['C'];
         state.groupEnabled['B'] = true;
     });
+
+    it('serializes overlays=none when built-in gaze_sightline is registered and user disabled overlays', () => {
+        state.agentOverlays = new Map([
+            ['gaze_sightline', { descriptor: { id: 'gaze_sightline' }, builtin: true }]
+        ]);
+        state.activeOverlayIds = new Set();
+
+        updateURL();
+
+        expect(mockReplaceState).toHaveBeenCalled();
+        let urlCall = mockReplaceState.mock.calls[mockReplaceState.mock.calls.length - 1][2];
+        expect(urlCall).toContain('overlays=none');
+
+        // Without the built-in default-on overlay, empty activeOverlayIds omits the param
+        state.agentOverlays = new Map();
+        vi.stubGlobal('window', {
+            location: {
+                search: '?session_id=s1&overlays=none',
+                pathname: '/telemetry/test'
+            },
+            history: {
+                replaceState: mockReplaceState
+            }
+        });
+        updateURL();
+        urlCall = mockReplaceState.mock.calls[mockReplaceState.mock.calls.length - 1][2];
+        expect(urlCall).not.toContain('overlays=');
+    });
 });
