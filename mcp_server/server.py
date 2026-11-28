@@ -320,16 +320,23 @@ def get_pace_summary(
     reference_lap: int | None = None
 ) -> dict[str, Any]:
     """
-    Returns a structured summary of the theoretical vs. actual best lap for a session or day,
-    including per-turn deltas (with 0-indexed `turn_index` and canonical `turns[i].name` preserved
-    verbatim without prepending `"Turn "`, falling back to 1-based `"Turn {i + 1}"` only when
-    unnamed) and prioritized improvement opportunities.
+    Returns a uniform structured summary of theoretical vs. actual best lap and per-turn deltas
+    for all matching drivers, without promoting single-driver or comparison fields to the root.
 
-    When `reference_driver_name` (or `reference_lap`) is provided, computes a per-turn cross-driver
-    benchmark (`turn_comparison`) between `driver_name` and `reference_driver_name` (each entry
-    includes a 0-indexed `turn_index` and canonical `turn_name`).
-    When `driver_name` is omitted on a multi-driver session, returns per-driver summaries (`drivers`)
-    and automatic cross-driver comparisons against the fastest driver (`comparisons`).
+    Always returns `{"fastest_driver": str, "drivers": {driver_name: {...}}, "comparisons": {driver_name: {...}}}`:
+    - `fastest_driver`: Driver name with the lowest `actual_best_s` in `drivers`.
+    - `drivers`: Mapping ordered fastest-first by `actual_best_s`. Each entry contains
+      `driver_name`, `session_id`, `actual_best_lap`, `actual_best_session`, `actual_best_s`,
+      `theoretical_best_s`, `total_delta_s`, and `turns` (with 0-indexed `turn_index` and
+      canonical `turns[i].name` preserved verbatim without prepending `"Turn "`, falling back
+      to 1-based `"Turn {i + 1}"` only when unnamed).
+    - `comparisons`: Mapping of compared driver name to cross-driver benchmark (`driver_name`,
+      `reference_driver_name`, `driver_best_lap`, `reference_best_lap`, `total_best_lap_gap_s`,
+      `turn_comparison` with 0-indexed `turn_index` and canonical `turn_name`):
+      - Empty `{}` for a single driver when neither `reference_driver_name` nor `reference_lap` is set.
+      - All non-fastest drivers compared against `fastest_driver` when `driver_name` is omitted
+        on a multi-driver query.
+      - Target driver(s) compared against `reference_driver_name` / `reference_lap` when specified.
 
     Parameters:
     - track: Track name
@@ -339,8 +346,7 @@ def get_pace_summary(
     - reference_driver_name: Optional benchmark full driver name (case-insensitive)
     - reference_lap: Optional specific lap number for the reference driver (defaults to their best lap)
 
-    Returns summary dictionary with actual vs theoretical best lap, prioritized turn deltas, and
-    cross-driver comparison when applicable.
+    Returns uniform `{fastest_driver, drivers, comparisons}` summary dictionary.
     """
     return lap_tools.get_pace_summary_impl(
         track=track,

@@ -271,13 +271,17 @@ def test_get_aggregates() -> None:
 def test_get_pace_summary() -> None:
     pace = server.get_pace_summary(track="Lydd", date="2026-07-12")
     assert isinstance(pace, dict)
-    assert "actual_best_s" in pace
-    assert "theoretical_best_s" in pace
-    assert "total_delta_s" in pace
-    assert "turns" in pace
-    assert isinstance(pace["turns"], list)
-    if pace["turns"]:
-        assert [t["turn_index"] for t in pace["turns"]] == list(range(len(pace["turns"])))
+    assert set(pace.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert pace["fastest_driver"] in pace["drivers"]
+    assert pace["comparisons"] == {}
+    drv = pace["drivers"][pace["fastest_driver"]]
+    assert "actual_best_s" in drv
+    assert "theoretical_best_s" in drv
+    assert "total_delta_s" in drv
+    assert "turns" in drv
+    assert isinstance(drv["turns"], list)
+    if drv["turns"]:
+        assert [t["turn_index"] for t in drv["turns"]] == list(range(len(drv["turns"])))
 
 
 def test_get_trajectory_plot() -> None:
@@ -668,20 +672,25 @@ def test_get_pace_summary_multi_driver_and_reference(tmp_path: Path, monkeypatch
         driver_name="katia guseinova",
         reference_driver_name="kartsim coach rs"
     )
-    assert cross["driver_name"] == "Katia Guseinova"
-    assert cross["reference_driver_name"] == "KartSim Coach RS"
-    assert cross["driver_best_lap"]["lap_number"] == 2
-    assert cross["driver_best_lap"]["lap_time_s"] == pytest.approx(10.8, abs=0.01)
-    assert cross["reference_best_lap"]["lap_number"] == 2
-    assert cross["reference_best_lap"]["lap_time_s"] == pytest.approx(9.5, abs=0.01)
-    assert cross["total_best_lap_gap_s"] == pytest.approx(1.3, abs=0.01)
-    assert len(cross["turn_comparison"]) == 2
-    assert {tc["turn_index"] for tc in cross["turn_comparison"]} == {0, 1}
-    assert [t["name"] for t in cross["turns"]] == ["Christmas", "The Boot"]
+    assert set(cross.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert cross["fastest_driver"] == "Katia Guseinova"
+    assert list(cross["drivers"].keys()) == ["Katia Guseinova"]
+    assert [t["name"] for t in cross["drivers"]["Katia Guseinova"]["turns"]] == ["Christmas", "The Boot"]
+    assert list(cross["comparisons"].keys()) == ["Katia Guseinova"]
+    comp = cross["comparisons"]["Katia Guseinova"]
+    assert comp["driver_name"] == "Katia Guseinova"
+    assert comp["reference_driver_name"] == "KartSim Coach RS"
+    assert comp["driver_best_lap"]["lap_number"] == 2
+    assert comp["driver_best_lap"]["lap_time_s"] == pytest.approx(10.8, abs=0.01)
+    assert comp["reference_best_lap"]["lap_number"] == 2
+    assert comp["reference_best_lap"]["lap_time_s"] == pytest.approx(9.5, abs=0.01)
+    assert comp["total_best_lap_gap_s"] == pytest.approx(1.3, abs=0.01)
+    assert len(comp["turn_comparison"]) == 2
+    assert {tc["turn_index"] for tc in comp["turn_comparison"]} == {0, 1}
     assert [
-        tc["turn_name"] for tc in sorted(cross["turn_comparison"], key=lambda x: x["turn_index"])
+        tc["turn_name"] for tc in sorted(comp["turn_comparison"], key=lambda x: x["turn_index"])
     ] == ["Christmas", "The Boot"]
-    for tc in cross["turn_comparison"]:
+    for tc in comp["turn_comparison"]:
         assert tc["best_lap_delta_s"] > 0
         assert tc["median_delta_s"] > 0
         assert tc["vmin_delta_kmh"] < 0
@@ -704,21 +713,47 @@ def test_get_pace_summary_multi_driver_and_reference(tmp_path: Path, monkeypatch
         reference_driver_name="KartSim Coach RS",
         reference_lap=1
     )
-    assert cross_lap1["reference_best_lap"]["lap_number"] == 1
-    assert cross_lap1["reference_best_lap"]["lap_time_s"] == pytest.approx(10.0, abs=0.01)
+    assert set(cross_lap1.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert cross_lap1["comparisons"]["Katia Guseinova"]["reference_best_lap"]["lap_number"] == 1
+    assert (
+        cross_lap1["comparisons"]["Katia Guseinova"]["reference_best_lap"]["lap_time_s"]
+        == pytest.approx(10.0, abs=0.01)
+    )
 
-    # 3. Omitting driver_name on a multi-driver session returns per-driver breakdown + comparisons
+    # 3. Omitting driver_name on a multi-driver session returns per-driver breakdown + comparisons without root hoisting
     multi = server.get_pace_summary(
         track="Whilton Mill",
         date="2026-11-05",
         session_id="18_43_practice"
     )
-    assert "drivers" in multi
-    assert set(multi["drivers"].keys()) == {"KartSim Coach RS", "Katia Guseinova"}
+    assert set(multi.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert list(multi["drivers"].keys()) == ["KartSim Coach RS", "Katia Guseinova"]
+    for d_name, d_summary in multi["drivers"].items():
+        assert d_summary["driver_name"] == d_name
     assert multi["fastest_driver"] == "KartSim Coach RS"
-    assert "Katia Guseinova" in multi["comparisons"]
+    assert list(multi["comparisons"].keys()) == ["Katia Guseinova"]
     assert multi["comparisons"]["Katia Guseinova"]["total_best_lap_gap_s"] == pytest.approx(1.3, abs=0.01)
     assert [t["name"] for t in multi["drivers"]["Katia Guseinova"]["turns"]] == ["Christmas", "The Boot"]
+
+    # 4. Omitting driver_name with explicit reference_driver_name compares all non-reference drivers
+    all_vs_ref = server.get_pace_summary(
+        track="Whilton Mill",
+        date="2026-11-05",
+        session_id="18_43_practice",
+        reference_driver_name="KartSim Coach RS"
+    )
+    assert set(all_vs_ref.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert list(all_vs_ref["drivers"].keys()) == ["KartSim Coach RS", "Katia Guseinova"]
+    assert list(all_vs_ref["comparisons"].keys()) == ["Katia Guseinova"]
+
+    # Omitting both driver_name and reference_driver_name with reference_lap raises ValueError
+    with pytest.raises(ValueError, match="Multiple drivers found"):
+        server.get_pace_summary(
+            track="Whilton Mill",
+            date="2026-11-05",
+            session_id="18_43_practice",
+            reference_lap=1
+        )
 
 
 def test_long_pit_wait_lap_marked_invalid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1302,15 +1337,24 @@ def test_get_pace_summary_day_wide_matches_single_session_lap_numbers(
         driver_name="Driver A",
     )
 
-    assert single["actual_best_lap"] == 4
-    assert single["actual_best_s"] == pytest.approx(9.51, abs=0.001)
-    assert day_wide["actual_best_lap"] == single["actual_best_lap"]
-    assert day_wide["actual_best_s"] == pytest.approx(single["actual_best_s"], abs=0.001)
-    assert day_wide["actual_best_session"] == "18_06_practice_driver_a"
-    assert day_wide["session_id"] == "18_06_practice"
-    assert [t["turn_index"] for t in day_wide["turns"]] == [0, 1]
-    assert [t["best_lap"] for t in day_wide["turns"]] == [4, 4]
-    assert [t["best_session"] for t in day_wide["turns"]] == ["18_06_practice_driver_a", "18_06_practice_driver_a"]
+    assert set(single.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert set(day_wide.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert single["fastest_driver"] == "Driver A"
+    assert day_wide["fastest_driver"] == "Driver A"
+    assert single["comparisons"] == {}
+    assert day_wide["comparisons"] == {}
+
+    single_drv = single["drivers"]["Driver A"]
+    day_drv = day_wide["drivers"]["Driver A"]
+    assert single_drv["actual_best_lap"] == 4
+    assert single_drv["actual_best_s"] == pytest.approx(9.51, abs=0.001)
+    assert day_drv["actual_best_lap"] == single_drv["actual_best_lap"]
+    assert day_drv["actual_best_s"] == pytest.approx(single_drv["actual_best_s"], abs=0.001)
+    assert day_drv["actual_best_session"] == "18_06_practice_driver_a"
+    assert day_drv["session_id"] == "18_06_practice"
+    assert [t["turn_index"] for t in day_drv["turns"]] == [0, 1]
+    assert [t["best_lap"] for t in day_drv["turns"]] == [4, 4]
+    assert [t["best_session"] for t in day_drv["turns"]] == ["18_06_practice_driver_a", "18_06_practice_driver_a"]
 
 
 def test_get_stats_canonical_session_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1403,9 +1447,11 @@ def test_pace_summary_and_aggregates_preserve_canonical_turn_names(
     monkeypatch.setattr(lap_tools, "_load_all_telemetry_laps", lambda *args, **kwargs: laps_fixture)
 
     pace = server.get_pace_summary(track="Silverstone", date="2026-11-21")
-    assert [t["turn_index"] for t in pace["turns"]] == [0, 1, 2, 3]
-    assert [t["name"] for t in pace["turns"]] == ["Turn 1", "Priory", "1", "Turn 4"]
-    assert "Turn Priory" not in [t["name"] for t in pace["turns"]]
+    assert set(pace.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    pace_drv = pace["drivers"]["Driver A"]
+    assert [t["turn_index"] for t in pace_drv["turns"]] == [0, 1, 2, 3]
+    assert [t["name"] for t in pace_drv["turns"]] == ["Turn 1", "Priory", "1", "Turn 4"]
+    assert "Turn Priory" not in [t["name"] for t in pace_drv["turns"]]
 
     aggs = server.get_aggregates(track="Silverstone", date="2026-11-21")
     for expected_key in ("Turn 1", "Priory", "1", "Turn 4"):
@@ -1419,3 +1465,78 @@ def test_pace_summary_and_aggregates_preserve_canonical_turn_names(
     unnamed_stats = json.loads(server.get_stats(track="Silverstone", date="2026-11-21", turn_index=3))
     assert unnamed_stats[0]["turn_index"] == 3
     assert unnamed_stats[0]["turn_name"] == "Turn 4"
+
+
+def test_get_pace_summary_multi_driver_separate_sessions_no_root_hoisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Day-wide multi-driver query across separate single-driver sessions must return uniform
+    {fastest_driver, drivers, comparisons} with each driver's name matching its own session."""
+    tel_dir = tmp_path / "telemetry"
+    tel_dir.mkdir()
+
+    def _make_csv(driver: str, laps_spec: list[tuple[int, float]]) -> str:
+        lines = [
+            "Format,RaceTools CSV",
+            f"Driver name,{driver}",
+            "",
+            "Time,Latitude,Longitude,Record,Lap,Lap Distance (m),Speed",
+        ]
+        t_cur = 0.0
+        rec = 1
+        for lap_num, dur in laps_spec:
+            for frac, dist in [(0.0, 0.0), (0.5, 100.0), (1.0, 200.0)]:
+                ts = pd.Timestamp("2026-11-25T16:00:00Z") + pd.Timedelta(seconds=t_cur + dur * frac)
+                ts_str = ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                lines.append(f"{ts_str},52.275,-1.095,{rec},{lap_num},{dist},22.0")
+                rec += 1
+            t_cur += dur
+        return "\n".join(lines) + "\n"
+
+    (tel_dir / "16_00_practice_katia_guseinova.csv").write_text(
+        _make_csv("Katia Guseinova", [(1, 10.2), (2, 9.5)])
+    )
+    (tel_dir / "17_00_practice_alexey_guseynov.csv").write_text(
+        _make_csv("Alexey Guseynov", [(1, 11.4), (2, 10.8)])
+    )
+
+    class DummySession:
+        def __init__(self, sid: str) -> None:
+            self.meeting_dir = str(tmp_path)
+            self.meeting_folder = "2026-11-25_willow"
+            self.session_id = sid
+            self.league = "kartsim"
+            self.class_name = ["ka100"]
+            self.date = "2026-11-25"
+            self.track_name = "Willow Springs Reverse"
+
+    sessions = [DummySession("16_00_practice"), DummySession("17_00_practice")]
+    mock_track = {
+        "lap_length": 200.0,
+        "sector_end": [100.0, 200.0],
+        "turns": [
+            {"name": "Turn 1", "start": 0.0, "apex": [50.0], "end": 100.0},
+            {"name": "Turn 2", "start": 100.0, "apex": [150.0], "end": 200.0},
+        ],
+    }
+
+    monkeypatch.setattr("race_db.RaceDB.find_sessions", lambda self, **kwargs: list(sessions))
+    monkeypatch.setattr("race_db.RaceDB.get_track", lambda self, track: mock_track)
+    monkeypatch.setattr(
+        "race_db.RaceDB.get_session_drivers",
+        lambda self, sid, mf=None: ["Katia Guseinova"] if sid == "16_00_practice" else ["Alexey Guseynov"]
+    )
+    monkeypatch.setattr("race_db.RaceDB.load", lambda self, **kwargs: pd.DataFrame())
+    monkeypatch.setattr(lap_tools, "is_lap_valid", lambda dists, turns, length: True)
+
+    res = server.get_pace_summary(track="Willow Springs Reverse", date="2026-11-25")
+    assert set(res.keys()) == {"fastest_driver", "drivers", "comparisons"}
+    assert "driver_name" not in res
+    assert res["fastest_driver"] == "Katia Guseinova"
+    assert list(res["drivers"].keys()) == ["Katia Guseinova", "Alexey Guseynov"]
+    assert res["drivers"]["Katia Guseinova"]["driver_name"] == "Katia Guseinova"
+    assert res["drivers"]["Katia Guseinova"]["actual_best_session"] == "16_00_practice_katia_guseinova"
+    assert res["drivers"]["Alexey Guseynov"]["driver_name"] == "Alexey Guseynov"
+    assert res["drivers"]["Alexey Guseynov"]["actual_best_session"] == "17_00_practice_alexey_guseynov"
+    assert list(res["comparisons"].keys()) == ["Alexey Guseynov"]
+    assert res["comparisons"]["Alexey Guseynov"]["reference_driver_name"] == "Katia Guseinova"

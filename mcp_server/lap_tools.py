@@ -622,7 +622,26 @@ def get_pace_summary_impl(
     if not laps_data:
         raise ValueError(f"No valid telemetry data found for track={track!r}, date={date!r}")
 
+    by_driver: dict[str, list[dict[str, Any]]] = {}
+    for lp in laps_data:
+        d_key = lp.get('driver_name') or driver_name or 'Unknown'
+        by_driver.setdefault(d_key, []).append(lp)
+
+    driver_summaries = {
+        d: _compute_single_driver_pace_summary(d_laps, d)
+        for d, d_laps in by_driver.items()
+    }
+    sorted_drivers = sorted(
+        by_driver.keys(),
+        key=lambda d: driver_summaries[d]['actual_best_s']
+    )
+    fastest_driver = sorted_drivers[0]
+
     if reference_driver_name is not None or reference_lap is not None:
+        if driver_name is None and reference_driver_name is None and len(by_driver) > 1:
+            raise ValueError(
+                "Multiple drivers found; specify driver_name or reference_driver_name when using reference_lap."
+            )
         ref_filter = reference_driver_name if reference_driver_name is not None else driver_name
         ref_laps = _load_all_telemetry_laps(track, date, session_id, ref_filter)
         if not ref_laps:
@@ -630,37 +649,26 @@ def get_pace_summary_impl(
                 f"No valid telemetry data found for reference_driver_name={reference_driver_name!r} "
                 f"on track={track!r}, date={date!r}"
             )
-        summary = _compute_single_driver_pace_summary(laps_data, driver_name)
-        comp = _compute_cross_driver_comparison(laps_data, ref_laps, reference_lap=reference_lap)
-        summary.update(comp)
-        return summary
+        ref_resolved = (ref_laps[0].get('driver_name') or '').strip().lower()
+        if driver_name is None and len(by_driver) > 1:
+            target_drivers = [
+                d for d in sorted_drivers
+                if d.strip().lower() != ref_resolved
+            ]
+        else:
+            target_drivers = sorted_drivers
+        comparisons = {
+            d: _compute_cross_driver_comparison(by_driver[d], ref_laps, reference_lap=reference_lap)
+            for d in target_drivers
+        }
+    else:
+        comparisons = {
+            d: _compute_cross_driver_comparison(by_driver[d], by_driver[fastest_driver])
+            for d in sorted_drivers[1:]
+        }
 
-    if driver_name is None:
-        by_driver: dict[str, list[dict[str, Any]]] = {}
-        for lp in laps_data:
-            d_key = lp.get('driver_name') or 'Unknown'
-            by_driver.setdefault(d_key, []).append(lp)
-
-        if len(by_driver) > 1:
-            driver_summaries = {
-                d: _compute_single_driver_pace_summary(d_laps, d)
-                for d, d_laps in by_driver.items()
-            }
-            sorted_drivers = sorted(
-                by_driver.keys(),
-                key=lambda d: driver_summaries[d]['actual_best_s']
-            )
-            fastest_driver = sorted_drivers[0]
-            comparisons = {
-                d: _compute_cross_driver_comparison(by_driver[d], by_driver[fastest_driver])
-                for d in sorted_drivers[1:]
-            }
-            res = dict(driver_summaries[fastest_driver])
-            res["drivers"] = {d: driver_summaries[d] for d in sorted_drivers}
-            res["fastest_driver"] = fastest_driver
-            res["comparisons"] = comparisons
-            primary_target = sorted_drivers[1]
-            res.update(comparisons[primary_target])
-            return res
-
-    return _compute_single_driver_pace_summary(laps_data, driver_name)
+    return {
+        "fastest_driver": fastest_driver,
+        "drivers": {d: driver_summaries[d] for d in sorted_drivers},
+        "comparisons": comparisons,
+    }
