@@ -180,7 +180,7 @@
 
 <script>
     const DRIVER_CONFIG = {
-        rawProgressionData: {{ progression | tojson | default ('[]') | safe }},
+        rawProgressionData: {{ progression | default([], true) | tojson }},
         violinPlotBaseUrl: "{{ url_for('plots.driver_plot', name=name) }}",
         percentilePlotBaseUrl: "{{ url_for('plots.driver_percentile_plot', name=name) }}"
     };

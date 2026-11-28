@@ -501,8 +501,8 @@
 
 <script>
     window.KART_CONFIG = {
-        getTrackPointsUrl: "{{ get_track_points_url | safe }}",
-        getTrackDataUrl: "{{ url_for('location.get_track_data', track=track) | safe }}",
+        getTrackPointsUrl: {{ get_track_points_url | tojson }},
+        getTrackDataUrl: {{ url_for('location.get_track_data', track=track) | tojson }},
         trackName: "{{ track }}",
         sessionId: "{{ selected_session_id or '' }}",
         isReportMode: {{ 'true' if is_report_mode else 'false' }},

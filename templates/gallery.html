@@ -113,7 +113,7 @@
     {# Render Videos #}
     {% for video in videos %}
     <div class="gallery-card video-card-item" data-url="{{ video.url }}" data-thumb="{{ video.thumb_url }}" data-filename="{{ video.filename }}" data-spherical="{{ 'true' if video.spherical else 'false' }}" onclick="handleVideoCardClick(this)">
-        <script type="application/json" class="video-markers-json">{{ video.markers | tojson | safe }}</script>
+        <script type="application/json" class="video-markers-json">{{ video.markers | tojson }}</script>
         <div class="gallery-media-wrapper">
             <img src="{{ video.thumb_url }}" alt="{{ video.filename }}" loading="lazy">
             {% if video.spherical %}
