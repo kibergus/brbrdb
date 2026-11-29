@@ -17,6 +17,7 @@ venv/
 video_cache/
 *.log
 access_logger.py
+tests/test_access_logger.py
 node_modules/
 tests/goldens_diff/goldens/rendered
 
