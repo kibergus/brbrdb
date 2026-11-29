@@ -417,5 +417,62 @@ describe('custom_channels.js & custom plot groups', () => {
         expect(idMap.get('folder-btn-more')).toBeDefined();
         expect(collectAvailablePlotGroups(tabsContainer).find(g => g.id === 'eeg')?.label).toBe('EEG');
     });
+
+    it('matches driver-suffixed series session_id via csv_file on single-driver sessions and enforces driver filter on multiplayer', () => {
+        const singlePts = [{ dist: 0, time: 0, speed: 60 }, { dist: 50, time: 3, speed: 70 }];
+        const katiaPts = [{ dist: 0, time: 0, speed: 61 }, { dist: 50, time: 3, speed: 71 }];
+        const coachPts = [{ dist: 0, time: 0, speed: 65 }, { dist: 50, time: 2.8, speed: 75 }];
+
+        state.allSessionsData = [
+            {
+                session_id: '18_16_practice',
+                csv_file: '18_16_practice_katia_guseinova.csv',
+                driver_name: 'Katia Guseinova',
+                laps: [{ lap_num: 13 }]
+            },
+            {
+                session_id: '18_43_practice_katia_guseinova',
+                csv_file: '18_43_practice_katia_guseinova.csv',
+                driver_name: 'Katia Guseinova',
+                laps: [{ lap_num: 36 }]
+            },
+            {
+                session_id: '18_43_practice_kartsim_coach_rs',
+                csv_file: '18_43_practice_kartsim_coach_rs.csv',
+                driver_name: 'KartSim Coach RS',
+                laps: [{ lap_num: 25 }]
+            }
+        ];
+        state.lapDataLookup = {
+            '18_16_practice-13': { session_id: '18_16_practice', lap_num: 13, points: singlePts },
+            '18_43_practice_katia_guseinova-36': { session_id: '18_43_practice_katia_guseinova', lap_num: 36, points: katiaPts },
+            '18_43_practice_kartsim_coach_rs-25': { session_id: '18_43_practice_kartsim_coach_rs', lap_num: 25, points: coachPts }
+        };
+
+        // 1. Driver-suffixed session_id (with and without .csv) resolves bare single-driver session via csv_file
+        applyCustomChannelPayloadToLaps({
+            channel_id: 'brake_bar',
+            series: [
+                { session_id: '18_16_practice_katia_guseinova.csv', lap_num: 13, align: 'distance', x: [0, 50], y: [10, 20] },
+                { session_id: '18_43_practice_katia_guseinova', lap_num: 36, align: 'distance', x: [0, 50], y: [30, 40] }
+            ]
+        });
+        const fk = customChannelFieldKey('brake_bar');
+        expect(singlePts[0][fk]).toBeCloseTo(10, 5);
+        expect(singlePts[1][fk]).toBeCloseTo(20, 5);
+        expect(katiaPts[0][fk]).toBeCloseTo(30, 5);
+        expect(coachPts[0][fk]).toBeUndefined();
+
+        // 2. Bare session_id + driver must enforce driver as an AND condition on multiplayer sessions
+        applyCustomChannelPayloadToLaps({
+            channel_id: 'brake_bar',
+            series: [
+                { session_id: '18_43_practice', driver: 'Katia Guseinova', lap_num: 36, align: 'distance', x: [0, 50], y: [50, 60] },
+                { session_id: '18_43_practice', driver: 'Katia Guseinova', lap_num: 25, align: 'distance', x: [0, 50], y: [70, 80] }
+            ]
+        });
+        expect(katiaPts[0][fk]).toBeCloseTo(50, 5);
+        expect(coachPts[0][fk]).toBeUndefined();
+    });
 });
 

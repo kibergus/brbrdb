@@ -135,19 +135,30 @@ function clearCustomFieldFromAllLaps(channelId) {
     }
 }
 
+function stripCsvSuffix(val) {
+    return String(val || '').replace(/\.csv$/i, '').trim().toLowerCase();
+}
+
 function sessionMatchesTarget(session, targetSessionId, targetDriver) {
     if (!session) return false;
     if (targetSessionId) {
-        const sId = String(session.session_id || '').toLowerCase();
-        const want = String(targetSessionId).toLowerCase();
-        if (sId === want || sId.includes(want)) {
-            return true;
+        const sId = stripCsvSuffix(session.session_id);
+        const csvStem = stripCsvSuffix(session.csv_file);
+        const want = stripCsvSuffix(targetSessionId);
+        const idMatches = Boolean(want) && (
+            sId === want ||
+            sId.includes(want) ||
+            (csvStem && csvStem === want)
+        );
+        if (!idMatches) {
+            return false;
         }
-        return false;
     }
     if (targetDriver) {
-        const dName = String(session.driver_name || '').toLowerCase();
-        return dName === String(targetDriver).toLowerCase();
+        const dName = String(session.driver_name || '').trim().toLowerCase();
+        if (dName !== String(targetDriver).trim().toLowerCase()) {
+            return false;
+        }
     }
     return true;
 }
@@ -199,9 +210,17 @@ export function applyCustomChannelPayloadToLaps(channelPayload) {
                 }
             }
         } else if (state.lapDataLookup) {
+            const wantSid = targetSessionId ? stripCsvSuffix(targetSessionId) : '';
+            const wantDrv = targetDriver ? String(targetDriver).trim().toLowerCase() : '';
             for (const lapObj of Object.values(state.lapDataLookup)) {
                 if (!lapObj || !Array.isArray(lapObj.points)) continue;
-                if (targetSessionId && String(lapObj.session_id || '').toLowerCase() !== String(targetSessionId).toLowerCase()) {
+                if (wantSid) {
+                    const lapSid = stripCsvSuffix(lapObj.session_id);
+                    const lapCsvStem = stripCsvSuffix(lapObj.csv_file);
+                    const idMatches = lapSid === wantSid || lapSid.includes(wantSid) || (lapCsvStem && lapCsvStem === wantSid);
+                    if (!idMatches) continue;
+                }
+                if (wantDrv && lapObj.driver_name && String(lapObj.driver_name).trim().toLowerCase() !== wantDrv) {
                     continue;
                 }
                 if (targetLapNum !== null && Number(lapObj.lap_num) !== targetLapNum) continue;

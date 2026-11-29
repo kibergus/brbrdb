@@ -22,6 +22,7 @@ import numpy as np
 
 from database import db
 import location_handlers
+from race_tools import sanitize
 import telemetry_store
 from upload_handlers import is_lap_valid
 from mcp_server import image_tools
@@ -53,8 +54,18 @@ def _load_all_telemetry_laps(
             continue
 
         session_drivers = db.get_session_drivers(s.session_id, s.meeting_folder)
+        all_dir_stems = telemetry_store.list_driver_stems(tel_dir)
+        clean_sid = s.session_id[:-4] if s.session_id.endswith('.csv') else s.session_id
+        session_stems = [
+            st for st in all_dir_stems
+            if location_handlers._match_session(st, raw_sessions) == s.session_id
+        ]
+        is_multi_driver_session = (
+            len(session_stems) > 1 or
+            (session_id is not None and session_id.startswith(f"{clean_sid}_"))
+        )
 
-        for stem in telemetry_store.list_driver_stems(tel_dir):
+        for stem in all_dir_stems:
             csv_file = f'{stem}.csv'
             if session_id and (session_id != csv_file and session_id != stem and not csv_file.startswith(session_id)):
                 continue
@@ -80,6 +91,14 @@ def _load_all_telemetry_laps(
             driver_label = csv_driver or (session_drivers[0] if session_drivers else 'Unknown')
             if driver_name and driver_name.strip().lower() != driver_label.strip().lower():
                 continue
+
+            if is_multi_driver_session:
+                if driver_label and driver_label != 'Unknown':
+                    viewer_stem = f"{clean_sid}_{sanitize.sanitize_filename(driver_label)}"
+                else:
+                    viewer_stem = stem
+            else:
+                viewer_stem = clean_sid
 
             df_official = db.load(leagues=s.league, classes=s.class_name, date=s.date, track=track)
             location_handlers._override_with_official_laps(laps, df_official, s.session_id, csv_driver)
@@ -156,7 +175,7 @@ def _load_all_telemetry_laps(
 
                 all_laps_data.append({
                     'session_id': s.session_id,
-                    'lap_id_stem': stem,
+                    'lap_id_stem': viewer_stem,
                     'date': s.date,
                     'driver_name': driver_label,
                     'lap': l_num,

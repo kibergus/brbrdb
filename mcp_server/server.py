@@ -326,7 +326,9 @@ def get_pace_summary(
     Always returns `{"fastest_driver": str, "drivers": {driver_name: {...}}, "comparisons": {driver_name: {...}}}`:
     - `fastest_driver`: Driver name with the lowest `actual_best_s` in `drivers`.
     - `drivers`: Mapping ordered fastest-first by `actual_best_s`. Each entry contains
-      `driver_name`, `session_id`, `actual_best_lap`, `actual_best_session`, `actual_best_s`,
+      `driver_name`, `session_id`, `actual_best_lap`, `actual_best_session` (and `turns[i].best_session`,
+      both using the viewer's lap-ID stem convention: bare `session_id` on single-driver sessions,
+      `{session_id}_{driver_slug}` on multi-driver sessions), `actual_best_s`,
       `theoretical_best_s`, `total_delta_s`, and `turns` (with 0-indexed `turn_index` and
       canonical `turns[i].name` preserved verbatim without prepending `"Turn "`, falling back
       to 1-based `"Turn {i + 1}"` only when unnamed).
