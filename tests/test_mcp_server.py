@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import time
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import urlsplit
 import uuid
 import numpy as np
@@ -61,6 +62,19 @@ def test_list_sessions_filtered_by_track() -> None:
     assert len(sessions) > 0
     for s in sessions:
         assert "lydd" in s["track"].lower()
+
+
+def test_list_sessions_advertises_gps_channels(tmp_path: Path) -> None:
+    cols = ['Record', 'Time', 'Latitude', 'Longitude', 'Altitude', 'x', 'z', 'Speed']
+    with (
+        patch('telemetry_store.list_driver_stems', return_value=['s1_alice']),
+        patch('telemetry_store.read_session_header', return_value=(cols, 'Alice')),
+    ):
+        channels, drivers = session_tools.collect_session_telemetry_channels_and_drivers(
+            tel_dir=str(tmp_path), session_id='s1', drivers=[],
+        )
+    assert channels == ['Latitude', 'Longitude', 'Altitude', 'x', 'z', 'Speed']
+    assert drivers == ['Alice']
 
 
 def test_list_sessions_filtered_by_driver() -> None:

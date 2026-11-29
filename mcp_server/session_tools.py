@@ -61,7 +61,8 @@ def collect_session_telemetry_channels_and_drivers(
     """Collect union of active telemetry channels and discovered driver names for a session."""
     telemetry_channels: list[str] = []
     seen_channels: set[str] = set()
-    skip = {'record', 'time', 'latitude', 'longitude', 'altitude'}
+    # Record and Time are reserved: get_telemetry_data always returns Time and never Record.
+    skip = {'record', 'time'}
     updated_drivers = list(drivers)
     target_drv = driver_filter.strip().lower() if driver_filter else None
 
