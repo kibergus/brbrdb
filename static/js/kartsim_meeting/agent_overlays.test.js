@@ -56,22 +56,15 @@ function createMockElement(tagName, registry) {
             add(c) { this._set.add(c); },
             remove(c) { this._set.delete(c); },
             toggle(c, force) {
-                if (force === undefined) {
-                    if (this._set.has(c)) { this._set.delete(c); return false; }
-                    this._set.add(c);
-                    return true;
-                }
-                if (force) this._set.add(c); else this._set.delete(c);
-                return Boolean(force);
+                const next = force !== undefined ? Boolean(force) : !this._set.has(c);
+                if (next) this._set.add(c); else this._set.delete(c);
+                return next;
             },
             contains(c) { return this._set.has(c); }
         },
         setAttribute(k, v) { this.attributes[k] = String(v); },
         getAttribute(k) { return this.attributes[k] ?? null; },
-        addEventListener(ev, fn) {
-            this.listeners[ev] = this.listeners[ev] || [];
-            this.listeners[ev].push(fn);
-        },
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
         appendChild(child) {
             child.parentNode = this;
             this.children.push(child);
@@ -108,9 +101,9 @@ function createMockElement(tagName, registry) {
             lineWidth: 1,
             lineDashOffset: 0,
             _lineDash: [],
-            clearRect: vi.fn((...args) => { el._drawOps.push(['clearRect', ...args]); }),
+            clearRect: vi.fn((...args) => el._drawOps.push(['clearRect', ...args])),
             createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
-            putImageData: (imgData, x, y) => { el._putImageDataCalls.push({ imgData, x, y }); },
+            putImageData: (imgData, x, y) => el._putImageDataCalls.push({ imgData, x, y }),
             save: vi.fn(() => {
                 stateStack.push({
                     globalAlpha: ctx.globalAlpha,
@@ -124,19 +117,16 @@ function createMockElement(tagName, registry) {
             restore: vi.fn(() => {
                 if (stateStack.length > 0) {
                     const prev = stateStack.pop();
-                    ctx.globalAlpha = prev.globalAlpha;
-                    ctx.strokeStyle = prev.strokeStyle;
-                    ctx.lineWidth = prev.lineWidth;
-                    ctx.lineDashOffset = prev.lineDashOffset;
+                    Object.assign(ctx, prev);
                     ctx._lineDash = prev.dash;
                 }
                 el._drawOps.push(['restore']);
             }),
-            beginPath: vi.fn(() => { el._drawOps.push(['beginPath']); }),
-            closePath: vi.fn(() => { el._drawOps.push(['closePath']); }),
-            moveTo: vi.fn((x, y) => { el._drawOps.push(['moveTo', x, y]); }),
-            lineTo: vi.fn((x, y) => { el._drawOps.push(['lineTo', x, y]); }),
-            arc: vi.fn((x, y, r) => { el._drawOps.push(['arc', x, y, r]); }),
+            beginPath: vi.fn(() => el._drawOps.push(['beginPath'])),
+            closePath: vi.fn(() => el._drawOps.push(['closePath'])),
+            moveTo: vi.fn((x, y) => el._drawOps.push(['moveTo', x, y])),
+            lineTo: vi.fn((x, y) => el._drawOps.push(['lineTo', x, y])),
+            arc: vi.fn((x, y, r) => el._drawOps.push(['arc', x, y, r])),
             stroke: vi.fn(() => {
                 el._drawOps.push(['stroke']);
                 el._strokeAlphas.push(ctx.globalAlpha);
@@ -148,16 +138,57 @@ function createMockElement(tagName, registry) {
                     dash: [...ctx._lineDash]
                 });
             }),
-            fill: vi.fn(() => { el._drawOps.push(['fill']); }),
-            fillRect: vi.fn((...args) => { el._drawOps.push(['fillRect', ...args]); }),
-            strokeRect: vi.fn((...args) => { el._drawOps.push(['strokeRect', ...args]); }),
-            fillText: vi.fn((txt) => { el._drawOps.push(['fillText', txt]); }),
+            fill: vi.fn(() => el._drawOps.push(['fill'])),
+            fillRect: vi.fn((...args) => el._drawOps.push(['fillRect', ...args])),
+            strokeRect: vi.fn((...args) => el._drawOps.push(['strokeRect', ...args])),
+            fillText: vi.fn((txt) => el._drawOps.push(['fillText', txt])),
             setLineDash: vi.fn((d) => { ctx._lineDash = Array.isArray(d) ? [...d] : []; }),
             measureText: vi.fn((txt) => ({ width: String(txt || '').length * 7 }))
         };
         el.getContext = vi.fn(() => ctx);
     }
     return el;
+}
+
+function makeOverlayViewClass(registry, { panes = null, getPxScale = () => 10000 } = {}) {
+    return class {
+        constructor() {
+            this._map = null;
+            this._defaultPanes = panes || { overlayLayer: createMockElement('div', registry) };
+        }
+        setMap(m) {
+            const prev = this._map;
+            this._map = m;
+            if (m && !prev && typeof this.onAdd === 'function') {
+                this.onAdd();
+                if (typeof this.draw === 'function') this.draw();
+            } else if (!m && prev && typeof this.onRemove === 'function') {
+                this.onRemove();
+            }
+        }
+        getMap() { return this._map; }
+        getPanes() { return this._defaultPanes; }
+        getProjection() {
+            const scale = getPxScale();
+            return {
+                fromLatLngToDivPixel: (ll) => {
+                    const lat = typeof ll.lat === 'function' ? ll.lat() : ll.lat;
+                    const lng = typeof ll.lng === 'function' ? ll.lng() : ll.lng;
+                    return { x: 100 + (lng - 0.5) * scale, y: 100 - (lat - 51.3) * scale };
+                }
+            };
+        }
+    };
+}
+
+function resetOverlayState() {
+    state.agentOverlays = new Map();
+    state.activeOverlayIds = new Set();
+    state.availableStudies = [];
+    state.activeStudy = '';
+    state.allSessionsData = [];
+    state.lapDataLookup = {};
+    state._builtinGazeAutoInitialized = false;
 }
 
 describe('agent_overlays.js', () => {
@@ -184,12 +215,7 @@ describe('agent_overlays.js', () => {
             getElementById: vi.fn((id) => elementRegistry.get(id) || null)
         });
 
-        trackLimitsDataLayer = {
-            addGeoJson: vi.fn(),
-            setMap: vi.fn(),
-            forEach: vi.fn(),
-            remove: vi.fn()
-        };
+        trackLimitsDataLayer = { addGeoJson: vi.fn(), setMap: vi.fn(), forEach: vi.fn(), remove: vi.fn() };
 
         class MockDataLayer {
             constructor(opts = {}) {
@@ -199,60 +225,19 @@ describe('agent_overlays.js', () => {
                 this.listeners = {};
                 createdDataLayers.push(this);
             }
-            addGeoJson(gj) {
-                this.geojsons.push(gj);
-            }
-            setStyle(fn) {
-                this.styleFn = fn;
-            }
-            setMap(m) {
-                this.map = m;
-            }
+            addGeoJson(gj) { this.geojsons.push(gj); }
+            setStyle(fn) { this.styleFn = fn; }
+            setMap(m) { this.map = m; }
             addListener(ev, fn) {
                 this.listeners[ev] = fn;
                 return { remove: vi.fn() };
             }
         }
 
-        class MockOverlayView {
-            constructor() {
-                this._map = null;
-                this._pane = createMockElement('div', elementRegistry);
-            }
-            setMap(m) {
-                const prev = this._map;
-                this._map = m;
-                if (m && !prev && typeof this.onAdd === 'function') {
-                    this.onAdd();
-                    if (typeof this.draw === 'function') this.draw();
-                } else if (!m && prev && typeof this.onRemove === 'function') {
-                    this.onRemove();
-                }
-            }
-            getMap() {
-                return this._map;
-            }
-            getPanes() {
-                return { overlayLayer: this._pane };
-            }
-            getProjection() {
-                return {
-                    fromLatLngToDivPixel: (ll) => {
-                        const lat = typeof ll.lat === 'function' ? ll.lat() : ll.lat;
-                        const lng = typeof ll.lng === 'function' ? ll.lng() : ll.lng;
-                        return {
-                            x: 100 + (lng - 0.5) * 10000,
-                            y: 100 - (lat - 51.3) * 10000
-                        };
-                    }
-                };
-            }
-        }
-
         vi.stubGlobal('google', {
             maps: {
                 Data: MockDataLayer,
-                OverlayView: MockOverlayView,
+                OverlayView: makeOverlayViewClass(elementRegistry),
                 LatLng: class {
                     constructor(lat, lng) { this._lat = lat; this._lng = lng; }
                     lat() { return this._lat; }
@@ -275,26 +260,30 @@ describe('agent_overlays.js', () => {
             getZoom: () => 18,
             addListener: vi.fn(() => ({ remove: vi.fn() }))
         };
-        state.agentOverlays = new Map();
-        state.activeOverlayIds = new Set();
-        state.availableStudies = [];
-        state.activeStudy = '';
+        resetOverlayState();
     });
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        resetOverlayState();
     });
 
-    it('builds 256-entry colormap LUTs and samples distinct hex endpoints', () => {
+    it('builds 256-entry colormap LUTs, reversed _r variants, and plasma endpoints', () => {
         for (const name of ['turbo', 'inferno', 'viridis', 'rdylgn', 'coolwarm']) {
-            const lut = buildColormapLut(name);
-            expect(lut).toHaveLength(256);
+            expect(buildColormapLut(name)).toHaveLength(256);
             const lowHex = sampleColormapHex(name, 0.0);
             const highHex = sampleColormapHex(name, 1.0);
             expect(lowHex).toMatch(/^#[0-9a-f]{6}$/);
             expect(highHex).toMatch(/^#[0-9a-f]{6}$/);
             expect(lowHex).not.toBe(highHex);
         }
+
+        const fwd = buildColormapLut('rdylgn');
+        const rev = buildColormapLut('rdylgn_r');
+        expect(rev).toHaveLength(256);
+        expect(rev[0]).toEqual(fwd[255]);
+        expect(rev[255]).toEqual(fwd[0]);
+        expect(sampleColormapHex('plasma', 0.0)).toBe('#0d0887');
     });
 
     it('isolates vector overlays on dedicated google.maps.Data layers without touching state.map.data', async () => {
@@ -310,35 +299,20 @@ describe('agent_overlays.js', () => {
                 unit: 'km/h'
             },
             features: [
-                {
-                    type: 'Feature',
-                    properties: { delta_kmh: -8, label: 'Late brake' },
-                    geometry: { type: 'Point', coordinates: [0.5, 51.3] }
-                },
-                {
-                    type: 'Feature',
-                    properties: { delta_kmh: 9, strokeColor: '#ffffff' },
-                    geometry: { type: 'LineString', coordinates: [[0.5, 51.3], [0.5005, 51.3005]] }
-                }
+                { type: 'Feature', properties: { delta_kmh: -8, label: 'Late brake' }, geometry: { type: 'Point', coordinates: [0.5, 51.3] } },
+                { type: 'Feature', properties: { delta_kmh: 9, strokeColor: '#ffffff' }, geometry: { type: 'LineString', coordinates: [[0.5, 51.3], [0.5005, 51.3005]] } }
             ]
         };
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => vectorGeoJson })));
 
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true,
-            json: async () => vectorGeoJson
-        })));
+        await syncAgentOverlaysManifest([{
+            id: 'braking_zones',
+            label: 'Turn 3 Braking Delta',
+            render: 'vector',
+            url: 'http://127.0.0.1:38472/files/study1/overlays/braking_zones.geojson',
+            mtime: 100.0
+        }], [{ id: 'study1', label: 'Study 1' }], 'study1');
 
-        await syncAgentOverlaysManifest([
-            {
-                id: 'braking_zones',
-                label: 'Turn 3 Braking Delta',
-                render: 'vector',
-                url: 'http://127.0.0.1:38472/files/study1/overlays/braking_zones.geojson',
-                mtime: 100.0
-            }
-        ], [{ id: 'study1', label: 'Study 1' }], 'study1');
-
-        // Not active until explicitly requested
         expect(createdDataLayers).toHaveLength(0);
         expect(trackLimitsDataLayer.addGeoJson).not.toHaveBeenCalled();
 
@@ -348,7 +322,6 @@ describe('agent_overlays.js', () => {
         expect(trackLimitsDataLayer.addGeoJson).not.toHaveBeenCalled();
         expect(trackLimitsDataLayer.setMap).not.toHaveBeenCalled();
 
-        // Check colormap styling vs explicit stroke override
         const lowStyle = createdDataLayers[0].styleFn({
             getProperty: (k) => (k === 'delta_kmh' ? -10 : (k === 'label' ? 'Apex' : undefined))
         });
@@ -360,12 +333,9 @@ describe('agent_overlays.js', () => {
         });
         expect(overrideStyle.strokeColor).toBe('#123456');
 
-        // Legend rendered inside #map-view
         const legend = elementRegistry.get('agent-overlay-legend');
-        expect(legend).toBeDefined();
-        expect(legend.style.display).toBe('flex');
+        expect(legend?.style.display).toBe('flex');
 
-        // Clearing active overlays detaches map layer while keeping descriptor in state.agentOverlays
         await setActiveAgentOverlays([]);
         expect(createdDataLayers[0].map).toBeNull();
         expect(state.agentOverlays.has('braking_zones')).toBe(true);
@@ -388,60 +358,43 @@ describe('agent_overlays.js', () => {
                     radius_px: 12,
                     unit: 'uV^2'
                 },
-                features: [
-                    {
-                        type: 'Feature',
-                        properties: { theta: currentWeight },
-                        geometry: { type: 'Point', coordinates: [0.5, 51.3] }
-                    }
-                ]
+                features: [{ type: 'Feature', properties: { theta: currentWeight }, geometry: { type: 'Point', coordinates: [0.5, 51.3] } }]
             })
         }));
         vi.stubGlobal('fetch', fetchMock);
 
         state.activeOverlayIds.add('theta_heat');
-        await syncAgentOverlaysManifest([
-            {
-                id: 'theta_heat',
-                label: 'EEG Theta Power',
-                render: 'heatmap',
-                url: 'http://127.0.0.1:38472/files/eeg/overlays/theta_heat.geojson',
-                mtime: 10.0
-            }
-        ]);
+        await syncAgentOverlaysManifest([{
+            id: 'theta_heat',
+            label: 'EEG Theta Power',
+            render: 'heatmap',
+            url: 'http://127.0.0.1:38472/files/eeg/overlays/theta_heat.geojson',
+            mtime: 10.0
+        }]);
 
         expect(fetchMock).toHaveBeenCalledTimes(1);
         const entry = state.agentOverlays.get('theta_heat');
-        expect(entry.heatmapOverlay).not.toBeNull();
-        expect(entry.heatmapOverlay._lastImageData).toBeDefined();
+        expect(entry.heatmapOverlay?._lastImageData).toBeDefined();
 
-        // Center pixel (80, 80) or nearby (100, 100) should have non-zero alpha
         const rgba = entry.heatmapOverlay._lastImageData.data;
         let nonZeroAlphaCount = 0;
-        for (let i = 3; i < rgba.length; i += 4) {
-            if (rgba[i] > 0) nonZeroAlphaCount++;
-        }
+        for (let i = 3; i < rgba.length; i += 4) if (rgba[i] > 0) nonZeroAlphaCount++;
         expect(nonZeroAlphaCount).toBeGreaterThan(20);
 
-        // Updating mtime triggers automatic re-fetch and re-render
         currentWeight = 19.5;
-        await syncAgentOverlaysManifest([
-            {
-                id: 'theta_heat',
-                label: 'EEG Theta Power',
-                render: 'heatmap',
-                url: 'http://127.0.0.1:38472/files/eeg/overlays/theta_heat.geojson',
-                mtime: 11.0
-            }
-        ]);
+        await syncAgentOverlaysManifest([{
+            id: 'theta_heat',
+            label: 'EEG Theta Power',
+            render: 'heatmap',
+            url: 'http://127.0.0.1:38472/files/eeg/overlays/theta_heat.geojson',
+            mtime: 11.0
+        }]);
         expect(fetchMock).toHaveBeenCalledTimes(2);
 
-        // Toggle off removes canvas cleanly
         await toggleAgentOverlay('theta_heat');
         expect(state.activeOverlayIds.has('theta_heat')).toBe(false);
         expect(entry.heatmapOverlay).toBeNull();
 
-        // Toggle back on and verify reattachAgentOverlaysOnMapInit
         await toggleAgentOverlay('theta_heat');
         expect(state.activeOverlayIds.has('theta_heat')).toBe(true);
         await reattachAgentOverlaysOnMapInit();
@@ -456,124 +409,71 @@ describe('agent_overlays.js', () => {
         let pxScale = 10000;
         const mapListeners = {};
 
-        class MultiPaneOverlayView {
-            constructor() {
-                this._map = null;
-            }
-            setMap(m) {
-                const prev = this._map;
-                this._map = m;
-                if (m && !prev && typeof this.onAdd === 'function') {
-                    this.onAdd();
-                    if (typeof this.draw === 'function') this.draw();
-                } else if (!m && prev && typeof this.onRemove === 'function') {
-                    this.onRemove();
-                }
-            }
-            getMap() {
-                return this._map;
-            }
-            getPanes() {
-                return {
-                    mapPane: createMockElement('div', elementRegistry),
-                    overlayLayer: overlayLayerPane,
-                    overlayMouseTarget: overlayMouseTargetPane,
-                    floatPane
-                };
-            }
-            getProjection() {
-                return {
-                    fromLatLngToDivPixel: (ll) => {
-                        const lat = typeof ll.lat === 'function' ? ll.lat() : ll.lat;
-                        const lng = typeof ll.lng === 'function' ? ll.lng() : ll.lng;
-                        return {
-                            x: 100 + (lng - 0.5) * pxScale,
-                            y: 100 - (lat - 51.3) * pxScale
-                        };
-                    }
-                };
-            }
-        }
-
-        google.maps.OverlayView = MultiPaneOverlayView;
+        google.maps.OverlayView = makeOverlayViewClass(elementRegistry, {
+            panes: {
+                mapPane: createMockElement('div', elementRegistry),
+                overlayLayer: overlayLayerPane,
+                overlayMouseTarget: overlayMouseTargetPane,
+                floatPane
+            },
+            getPxScale: () => pxScale
+        });
         state.map = {
             data: trackLimitsDataLayer,
             getDiv: () => ({ clientWidth: 400, clientHeight: 400 }),
             getCenter: () => ({ lat: () => 51.3005, lng: () => 0.5005 }),
             getZoom: () => currentZoom,
             addListener: vi.fn((ev, fn) => {
-                mapListeners[ev] = mapListeners[ev] || [];
-                mapListeners[ev].push(fn);
+                (mapListeners[ev] ||= []).push(fn);
                 return { remove: vi.fn() };
             })
         };
 
-        const heatmapGeoJson = {
-            type: 'FeatureCollection',
-            metadata: {
-                id: 'speed_heat',
-                label: 'Corner Speed Heatmap',
-                render: 'heatmap',
-                value_property: 'speed',
-                colormap: 'turbo',
-                domain: [40, 100],
-                radius_m: 8.0,
-                opacity: 0.75
-            },
-            features: [
-                {
-                    type: 'Feature',
-                    properties: { speed: 55 },
-                    geometry: { type: 'Point', coordinates: [0.5000, 51.3000] }
-                },
-                {
-                    type: 'Feature',
-                    properties: { speed: 85 },
-                    geometry: { type: 'Point', coordinates: [0.5008, 51.3006] }
-                }
-            ]
-        };
-
         vi.stubGlobal('fetch', vi.fn(async () => ({
             ok: true,
-            json: async () => heatmapGeoJson
+            json: async () => ({
+                type: 'FeatureCollection',
+                metadata: {
+                    id: 'speed_heat',
+                    label: 'Corner Speed Heatmap',
+                    render: 'heatmap',
+                    value_property: 'speed',
+                    colormap: 'turbo',
+                    domain: [40, 100],
+                    radius_m: 8.0,
+                    opacity: 0.75
+                },
+                features: [
+                    { type: 'Feature', properties: { speed: 55 }, geometry: { type: 'Point', coordinates: [0.5000, 51.3000] } },
+                    { type: 'Feature', properties: { speed: 85 }, geometry: { type: 'Point', coordinates: [0.5008, 51.3006] } }
+                ]
+            })
         })));
 
         state.activeOverlayIds.add('speed_heat');
-        await syncAgentOverlaysManifest([
-            {
-                id: 'speed_heat',
-                label: 'Corner Speed Heatmap',
-                render: 'heatmap',
-                url: 'http://127.0.0.1:38472/files/study1/overlays/speed_heat.geojson',
-                mtime: 42.0
-            }
-        ]);
+        await syncAgentOverlaysManifest([{
+            id: 'speed_heat',
+            label: 'Corner Speed Heatmap',
+            render: 'heatmap',
+            url: 'http://127.0.0.1:38472/files/study1/overlays/speed_heat.geojson',
+            mtime: 42.0
+        }]);
 
-        const entry = state.agentOverlays.get('speed_heat');
-        const overlay = entry.heatmapOverlay;
-        expect(overlay).not.toBeNull();
-        expect(overlay.canvas).not.toBeNull();
-
-        // Must mount strictly in overlayLayer, never overlayMouseTarget or floatPane
+        const overlay = state.agentOverlays.get('speed_heat').heatmapOverlay;
+        expect(overlay?.canvas).toBeTruthy();
         expect(overlayLayerPane.children).toContain(overlay.canvas);
         expect(overlayMouseTargetPane.children).toHaveLength(0);
         expect(floatPane.children).toHaveLength(0);
-
-        // Must never capture pointer or mouse-wheel events
         expect(overlay.canvas.style.pointerEvents).toBe('none');
         expect(overlay.canvas.style.userSelect).toBe('none');
         expect(mapListeners.bounds_changed).toBeUndefined();
         expect(mapListeners.zoom_changed).toHaveLength(1);
-
-        // Should have rasterized once with non-zero alpha pixels within padded geo bounds
         expect(overlay._rasterizeCount).toBe(1);
         expect(overlay.canvas._putImageDataCalls).toHaveLength(1);
+
         const rgba = overlay._lastImageData.data;
         let nonZeroAlphaCount = 0;
-        for (let i = 3; i < rgba.length; i += 4) {
-            if (rgba[i] > 0) nonZeroAlphaCount++;
-        }
+        for (let i = 3; i < rgba.length; i += 4) if (rgba[i] > 0) nonZeroAlphaCount++;
         expect(nonZeroAlphaCount).toBeGreaterThan(20);
 
         const initialWidth = parseFloat(overlay.canvas.style.width);
@@ -581,7 +481,6 @@ describe('agent_overlays.js', () => {
         expect(initialWidth).toBeGreaterThan(0);
         expect(initialHeight).toBeGreaterThan(0);
 
-        // Simulate zoom-in ticks: must reposition/scale CSS bounds without re-rasterizing
         currentZoom = 18;
         pxScale = 20000;
         mapListeners.zoom_changed.forEach((fn) => fn());
@@ -594,18 +493,6 @@ describe('agent_overlays.js', () => {
         expect(parseFloat(overlay.canvas.style.height)).toBeCloseTo(initialHeight * 2, 1);
     });
 
-    it('supports plasma/magma/hot/ylorrd colormaps and reversed _r LUT variants', () => {
-        const fwd = buildColormapLut('rdylgn');
-        const rev = buildColormapLut('rdylgn_r');
-        expect(fwd).toHaveLength(256);
-        expect(rev).toHaveLength(256);
-        expect(rev[0]).toEqual(fwd[255]);
-        expect(rev[255]).toEqual(fwd[0]);
-
-        const plasmaHex = sampleColormapHex('plasma', 0.0);
-        expect(plasmaHex).toBe('#0d0887');
-    });
-
     it('interpolates cursor samples with 360-deg and signed +-180-deg wrapping and strict null gap preservation', () => {
         const pts = [
             { dist: 0, lat: 51.3, lng: 0.5, hdg: 358, yawOff: 179, val: 10 },
@@ -614,48 +501,38 @@ describe('agent_overlays.js', () => {
         ];
 
         const mid = interpolateCursorSample(pts, 5, ['hdg', 'yawOff', 'val'], ['hdg'], ['yawOff']);
-        expect(mid).not.toBeNull();
         expect(mid.lat).toBeCloseTo(51.3005, 6);
         expect(mid.val).toBeCloseTo(15, 6);
         expect(mid.hdg).toBeCloseTo(0, 5);
         expect(Math.abs(mid.yawOff)).toBeCloseTo(180, 5);
 
-        const ptsSigned = [
+        const q1 = interpolateCursorSample([
             { dist: 0, lat: 51.3, lng: 0.5, yawOff: -170 },
             { dist: 10, lat: 51.301, lng: 0.502, yawOff: 170 }
-        ];
-        const q1 = interpolateCursorSample(ptsSigned, 2.5, ['yawOff'], [], ['yawOff']);
+        ], 2.5, ['yawOff'], [], ['yawOff']);
         expect(q1.yawOff).toBeCloseTo(-175, 5);
 
-        // Must never bridge across a null/blink bracket into zero
         const gap = interpolateCursorSample(pts, 15, ['hdg', 'yawOff', 'val'], ['hdg'], ['yawOff']);
-        expect(gap).not.toBeNull();
-        expect(gap.hdg).toBeNull();
-        expect(gap.yawOff).toBeNull();
-        expect(gap.val).toBeNull();
-
+        expect(gap).toMatchObject({ hdg: null, yawOff: null, val: null });
         expect(interpolateCursorSample(pts, 30, ['val'])).toBeNull();
     });
 
     it('auto-registers built-in fixed-length gaze_sightline overlay without trail and breaks custom trail jumps', async () => {
-        const prevWindow = globalThis.window;
         vi.stubGlobal('window', {
             location: { origin: 'http://127.0.0.1', search: '' },
             KART_CONFIG: { getTrackPointsUrl: 'http://127.0.0.1/api/telemetry?track=Willow&date=2026-11-15' }
         });
 
         const encodeDeltaChannel = (values, scale) => {
-            const count = values.length;
-            const buf = new ArrayBuffer(20 + count * 2);
+            const buf = new ArrayBuffer(20 + values.length * 2);
             const view = new DataView(buf);
             const firstFinite = values.find((v) => v !== null && v !== undefined);
             const offset = firstFinite !== undefined ? firstFinite : 0;
             view.setFloat64(0, offset, true);
             view.setFloat64(8, scale, true);
-            view.setUint32(16, count, true);
+            view.setUint32(16, values.length, true);
             let currentQuantized = 0;
-            for (let i = 0; i < count; i++) {
-                const v = values[i];
+            values.forEach((v, i) => {
                 if (v === null || v === undefined) {
                     view.setInt16(20 + i * 2, -32768, true);
                 } else {
@@ -663,7 +540,7 @@ describe('agent_overlays.js', () => {
                     view.setInt16(20 + i * 2, targetQuantized - currentQuantized, true);
                     currentQuantized = targetQuantized;
                 }
-            }
+            });
             return buf;
         };
 
@@ -672,11 +549,7 @@ describe('agent_overlays.js', () => {
             { dist: 25, lat: 51.3002, lng: 0.5001 },
             { dist: 50, lat: 51.3004, lng: 0.5002 }
         ];
-        const lap2Points = [
-            { dist: 0, lat: 51.3000, lng: 0.5000 },
-            { dist: 25, lat: 51.3002, lng: 0.5001 },
-            { dist: 50, lat: 51.3004, lng: 0.5002 }
-        ];
+        const lap2Points = lapPoints.map(p => ({ ...p }));
         state.allSessionsData = [{
             session_id: 's1',
             csv_file: 's1.csv',
@@ -691,18 +564,13 @@ describe('agent_overlays.js', () => {
         state.isGroupVisible = () => true;
         state.getGroupSelections = () => ({ A: new Set(['s1-1', 's1-2']) });
         state.currentTargetDist = 25;
-        state._builtinGazeAutoInitialized = false;
 
         vi.stubGlobal('fetch', vi.fn(async (url) => {
             const parsed = new URL(String(url));
             if (parsed.pathname === '/api/telemetry/channel') {
-                const channel = parsed.searchParams.get('channel');
-                if (channel === 'Gaze Heading') {
-                    return { ok: true, arrayBuffer: async () => encodeDeltaChannel([10.0, 12.0, 14.0], 0.01) };
-                }
-                if (channel === 'Gaze Yaw Offset') {
-                    return { ok: true, arrayBuffer: async () => encodeDeltaChannel([-2.0, 5.0, 8.0], 0.01) };
-                }
+                const ch = parsed.searchParams.get('channel');
+                if (ch === 'Gaze Heading') return { ok: true, arrayBuffer: async () => encodeDeltaChannel([10.0, 12.0, 14.0], 0.01) };
+                if (ch === 'Gaze Yaw Offset') return { ok: true, arrayBuffer: async () => encodeDeltaChannel([-2.0, 5.0, 8.0], 0.01) };
             }
             if (String(url).includes('/api/overlay?id=jump_trail')) {
                 return {
@@ -713,16 +581,7 @@ describe('agent_overlays.js', () => {
                         label: 'Jump Trail',
                         render: 'cursor',
                         angle_channels: ['Gaze Heading'],
-                        primitives: [
-                            {
-                                type: 'trail',
-                                heading_channel: 'Gaze Heading',
-                                length_m: 60,
-                                lookback_m: 50,
-                                step_m: 25,
-                                max_jump_m: 25
-                            }
-                        ]
+                        primitives: [{ type: 'trail', heading_channel: 'Gaze Heading', length_m: 60, lookback_m: 50, step_m: 25, max_jump_m: 25 }]
                     })
                 };
             }
@@ -733,38 +592,22 @@ describe('agent_overlays.js', () => {
         expect(state.agentOverlays.has('gaze_sightline')).toBe(true);
         expect(state.activeOverlayIds.has('gaze_sightline')).toBe(true);
 
-        // Sidecar manifest sync must not erase built-in gaze_sightline
         await syncAgentOverlaysManifest([], [], '');
         expect(state.agentOverlays.has('gaze_sightline')).toBe(true);
 
-        const entry = state.agentOverlays.get('gaze_sightline');
-        expect(entry.cursorOverlay).not.toBeNull();
+        const canvas = state.agentOverlays.get('gaze_sightline').cursorOverlay.canvas;
         expect(lapPoints[1][cursorChannelFieldKey('Gaze Heading')]).toBeCloseTo(12.0, 2);
-        const canvas = entry.cursorOverlay.canvas;
-        expect(canvas).not.toBeNull();
-
         expect(darkenCssColor('#fb923c')).toBe('rgb(70, 41, 17)');
-
-        // Rimless kart_marker (1 arc/fill per lap) + equal-width dark gap dashes & bright dashes (2 lineTo per lap)
         expect(canvas._drawOps.filter((op) => op[0] === 'fillText')).toHaveLength(0);
         expect(canvas._drawOps.filter((op) => op[0] === 'arc')).toHaveLength(2);
         expect(canvas._drawOps.filter((op) => op[0] === 'fill')).toHaveLength(2);
         expect(canvas._drawOps.filter((op) => op[0] === 'lineTo')).toHaveLength(4);
         expect(canvas._strokeAlphas).toEqual([0.95, 0.95, 0.95, 0.95]);
-        expect(canvas._strokes[0]).toMatchObject({
-            strokeStyle: 'rgb(70, 41, 17)', lineWidth: 2, dash: [4, 6], lineDashOffset: 4
-        });
-        expect(canvas._strokes[1]).toMatchObject({
-            strokeStyle: '#fb923c', lineWidth: 2, dash: [6, 4], lineDashOffset: 0
-        });
-        expect(canvas._strokes[2]).toMatchObject({
-            strokeStyle: 'rgb(70, 41, 17)', lineWidth: 2, dash: [4, 6], lineDashOffset: 4
-        });
-        expect(canvas._strokes[3]).toMatchObject({
-            strokeStyle: '#fb923c', lineWidth: 2, dash: [6, 4], lineDashOffset: 0
-        });
+        expect(canvas._strokes[0]).toMatchObject({ strokeStyle: 'rgb(70, 41, 17)', lineWidth: 2, dash: [4, 6], lineDashOffset: 4 });
+        expect(canvas._strokes[1]).toMatchObject({ strokeStyle: '#fb923c', lineWidth: 2, dash: [6, 4], lineDashOffset: 0 });
+        expect(canvas._strokes[2]).toMatchObject({ strokeStyle: 'rgb(70, 41, 17)', lineWidth: 2, dash: [4, 6], lineDashOffset: 4 });
+        expect(canvas._strokes[3]).toMatchObject({ strokeStyle: '#fb923c', lineWidth: 2, dash: [6, 4], lineDashOffset: 0 });
 
-        // Redraw at dist=50 across multiple laps and confirm identical alpha + minimal ray/marker geometry
         canvas._drawOps.length = 0;
         canvas._strokeAlphas.length = 0;
         canvas._strokes.length = 0;
@@ -775,37 +618,23 @@ describe('agent_overlays.js', () => {
         expect(canvas._drawOps.filter((op) => op[0] === 'lineTo')).toHaveLength(4);
         expect(canvas._strokeAlphas).toEqual([0.95, 0.95, 0.95, 0.95]);
 
-        // Verify custom trail max_jump_m breaks subpath on >25m discontinuous jumps
         lapPoints[0][cursorChannelFieldKey('Gaze Heading')] = 0.0;
         lapPoints[1][cursorChannelFieldKey('Gaze Heading')] = 180.0;
         lapPoints[2][cursorChannelFieldKey('Gaze Heading')] = 180.0;
-        await syncAgentOverlaysManifest(
-            [{
-                id: 'jump_trail',
-                label: 'Jump Trail',
-                render: 'cursor',
-                url: 'http://127.0.0.1:38472/api/overlay?id=jump_trail',
-                mtime: 1
-            }],
-            [],
-            'study'
-        );
+        await syncAgentOverlaysManifest([{
+            id: 'jump_trail',
+            label: 'Jump Trail',
+            render: 'cursor',
+            url: 'http://127.0.0.1:38472/api/overlay?id=jump_trail',
+            mtime: 1
+        }], [], 'study');
         await setActiveAgentOverlays(['jump_trail']);
-        const trailEntry = state.agentOverlays.get('jump_trail');
-        expect(trailEntry).toBeTruthy();
-        expect(trailEntry.cursorOverlay).not.toBeNull();
-        const trailCanvas = trailEntry.cursorOverlay.canvas;
+        const trailCanvas = state.agentOverlays.get('jump_trail').cursorOverlay.canvas;
         expect(trailCanvas._drawOps.filter((op) => op[0] === 'moveTo').length).toBeGreaterThanOrEqual(2);
 
-        // Switching to a non-gaze session removes built-in preset cleanly
         state.allSessionsData = [{ session_id: 's2', columns: ['Time', 'Speed'], laps: [] }];
         registerBuiltinSessionOverlays();
         expect(state.agentOverlays.has('gaze_sightline')).toBe(false);
         expect(state.activeOverlayIds.has('gaze_sightline')).toBe(false);
-
-        if (prevWindow !== undefined) {
-            vi.stubGlobal('window', prevWindow);
-        }
     });
 });
-
