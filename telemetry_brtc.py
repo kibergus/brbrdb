@@ -349,8 +349,13 @@ def read_brtc_manifest(path: str) -> dict[str, Any]:
         f.seek(manifest_offset)
         manifest_compressed = f.read(manifest_length)
 
-    manifest_raw = brotli.decompress(manifest_compressed)
-    manifest: dict[str, Any] = json.loads(manifest_raw.decode('utf-8'))
+    try:
+        manifest_raw = brotli.decompress(manifest_compressed)
+        manifest: dict[str, Any] = json.loads(manifest_raw.decode('utf-8'))
+    except (brotli.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'Corrupt .brtc manifest payload in {path}') from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f'Corrupt .brtc manifest structure in {path}')
 
     with _MANIFEST_CACHE_LOCK:
         if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX_ENTRIES:
@@ -358,6 +363,13 @@ def read_brtc_manifest(path: str) -> dict[str, Any]:
         _MANIFEST_CACHE[real] = (mtime_ns, file_size, manifest)
 
     return manifest
+
+
+def _validate_column_bounds(path: str, offset: int, length: int, file_size: int) -> None:
+    if length < 0 or offset < BRTC_HEADER_SIZE or offset + length > file_size - BRTC_FOOTER_SIZE:
+        raise ValueError(
+            f'Corrupt .brtc column bounds (offset={offset}, length={length}, file_size={file_size}) in {path}'
+        )
 
 
 def read_brtc_column(
@@ -374,11 +386,15 @@ def read_brtc_column(
     col_info = manifest['columns'][resolved]
     offset = int(col_info['offset'])
     length = int(col_info['length'])
-    if length == 0:
-        return np.zeros(0, dtype=np.float64)
     with open(path, 'rb') as f:
+        file_size = os.fstat(f.fileno()).st_size
+        _validate_column_bounds(path, offset, length, file_size)
+        if length == 0:
+            return np.zeros(0, dtype=np.float64)
         f.seek(offset)
         payload = f.read(length)
+    if len(payload) != length:
+        raise ValueError(f'Truncated .brtc column payload ({len(payload)} != {length}) in {path}')
     arr: np.ndarray = _telemetry_native.decode_channel_blocks(payload)
     return arr
 
@@ -406,15 +422,19 @@ def read_brtc_columns(
         return out
 
     with open(path, 'rb') as f:
+        file_size = os.fstat(f.fileno()).st_size
         for out_key, col_key in targets:
             col_info = cols_meta[col_key]
             offset = int(col_info['offset'])
             length = int(col_info['length'])
+            _validate_column_bounds(path, offset, length, file_size)
             if length == 0:
                 out[out_key] = np.zeros(0, dtype=np.float64)
             else:
                 f.seek(offset)
                 payload = f.read(length)
+                if len(payload) != length:
+                    raise ValueError(f'Truncated .brtc column payload ({len(payload)} != {length}) in {path}')
                 out[out_key] = _telemetry_native.decode_channel_blocks(payload)
     return out
 
@@ -435,6 +455,7 @@ def serve_brtc_column(
     col_info = manifest['columns'][resolved]
     offset = int(col_info['offset'])
     length = int(col_info['length'])
+    _validate_column_bounds(path, offset, length, os.path.getsize(path))
     payload: bytes = _telemetry_native.serve_brtc_channel(
         path, offset, length, bool(is_speed), bool(should_smooth)
     )

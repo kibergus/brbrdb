@@ -64,6 +64,7 @@ ACTIVE_DIR_SUFFIX = '.active'
 
 EPHEMERAL_ROOT = os.path.join(tempfile.gettempdir(), 'brbr_ephemeral')
 STREAM_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
+_ISO_TZ_SUFFIX_RE = re.compile(r'(?:[Zz]|[+-]\d{2}:?\d{2})$')
 
 SMOOTH_CHANNELS_LOWER = frozenset({
     'gforcelat', 'gforcelon', 'gforcevert',
@@ -113,24 +114,45 @@ def strip_telemetry_suffix(filename_or_stem: str) -> str:
     return s
 
 
+def _validate_driver_stem(driver_stem: str) -> str:
+    """Ensure driver_stem is a single safe filename stem (no separators, traversal, or NUL)."""
+    if (
+        not driver_stem
+        or driver_stem in ('.', '..')
+        or '/' in driver_stem
+        or '\\' in driver_stem
+        or '\x00' in driver_stem
+    ):
+        raise ValueError(f'Invalid driver_stem: {driver_stem!r}')
+    return driver_stem
+
+
 def primary_brtc_path(telemetry_dir: str, driver_stem: str) -> str:
-    return os.path.join(telemetry_dir, f'{driver_stem}{PRIMARY_BRTC_SUFFIX}')
+    clean_stem = _validate_driver_stem(driver_stem)
+    return os.path.join(telemetry_dir, f'{clean_stem}{PRIMARY_BRTC_SUFFIX}')
 
 
 def derived_brtc_path(telemetry_dir: str, driver_stem: str) -> str:
-    return os.path.join(telemetry_dir, f'{driver_stem}{DERIVED_BRTC_SUFFIX}')
+    clean_stem = _validate_driver_stem(driver_stem)
+    return os.path.join(telemetry_dir, f'{clean_stem}{DERIVED_BRTC_SUFFIX}')
 
 
 def aux_brtc_path(telemetry_dir: str, driver_stem: str, stream_name: str) -> str:
-    return os.path.join(telemetry_dir, f'{driver_stem}{AUX_BRTC_INFIX}{stream_name}.brtc')
+    clean_stem = _validate_driver_stem(driver_stem)
+    clean_stream = normalize_stream_name(stream_name)
+    if not clean_stream:
+        raise ValueError('Auxiliary stream_name must be non-empty')
+    return os.path.join(telemetry_dir, f'{clean_stem}{AUX_BRTC_INFIX}{clean_stream}.brtc')
 
 
 def active_dir_path(telemetry_dir: str, driver_stem: str) -> str:
-    return os.path.join(telemetry_dir, f'{driver_stem}{ACTIVE_DIR_SUFFIX}')
+    clean_stem = _validate_driver_stem(driver_stem)
+    return os.path.join(telemetry_dir, f'{clean_stem}{ACTIVE_DIR_SUFFIX}')
 
 
 def legacy_csv_path(telemetry_dir: str, driver_stem: str) -> str:
-    return os.path.join(telemetry_dir, f'{driver_stem}.csv')
+    clean_stem = _validate_driver_stem(driver_stem)
+    return os.path.join(telemetry_dir, f'{clean_stem}.csv')
 
 
 def list_aux_brtc_files(telemetry_dir: str, driver_stem: str) -> dict[str, str]:
@@ -213,8 +235,9 @@ def has_telemetry_in_dir(meeting_dir: str, session_id: str | None = None) -> boo
 @contextlib.contextmanager
 def compaction_lock(telemetry_dir: str, driver_stem: str) -> Iterator[None]:
     """Acquire an exclusive flock for compacting or mutating a driver_stem's files."""
+    clean_stem = _validate_driver_stem(driver_stem)
     os.makedirs(telemetry_dir, exist_ok=True)
-    lock_path = os.path.join(telemetry_dir, f'.{driver_stem}.compact.lock')
+    lock_path = os.path.join(telemetry_dir, f'.{clean_stem}.compact.lock')
     fd = -1
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -243,8 +266,10 @@ def pack_brt1_chunk(chunk_type: int, payload: bytes) -> bytes:
 
 def create_active_segment_path(telemetry_dir: str, driver_stem: str, stream_name: str = '') -> str:
     """Create and return a chronological .brt1 segment path inside {driver_stem}.active/."""
-    subdir = PRIMARY_SUBDIR if stream_name == '' else f'{AUX_SUBDIR_PREFIX}{stream_name}'
-    target_dir = os.path.join(active_dir_path(telemetry_dir, driver_stem), subdir)
+    clean_stem = _validate_driver_stem(driver_stem)
+    clean_stream = normalize_stream_name(stream_name)
+    subdir = PRIMARY_SUBDIR if clean_stream == '' else f'{AUX_SUBDIR_PREFIX}{clean_stream}'
+    target_dir = os.path.join(active_dir_path(telemetry_dir, clean_stem), subdir)
     os.makedirs(target_dir, exist_ok=True)
     ts_ns = time.time_ns()
     seg_name = f'{ts_ns:020d}_{uuid.uuid4().hex[:8]}.brt1'
@@ -312,6 +337,13 @@ class BRT1SegmentEncoder:
             else [default_brt1_scale_for_channel(c) for c in self.channel_names]
         )
         self._m = len(self.channel_names)
+        if len(self.scales) != self._m:
+            raise ValueError(
+                f'channel_scales length ({len(self.scales)}) must match channel_names length ({self._m})'
+            )
+        for ch_name, scale in zip(self.channel_names, self.scales):
+            if not math.isfinite(scale) or scale <= 0.0:
+                raise ValueError(f'Channel {ch_name!r} scale must be finite and > 0, got {scale!r}')
         self._prev_values: list[float] | None = None
         self._delta_buf = bytearray()
         os.makedirs(os.path.dirname(os.path.abspath(segment_path)), exist_ok=True)
@@ -340,6 +372,8 @@ class BRT1SegmentEncoder:
     def append_row(self, values: list[float]) -> None:
         """Append one sample row (length M), automatically emitting 0x03 keyframes when needed."""
         m = self._m
+        if len(values) != m:
+            raise ValueError(f'Row length ({len(values)}) must match channel count ({m})')
         if self._prev_values is None:
             self._file.write(pack_brt1_chunk(0x03, struct.pack(f'<{m}d', *values)))
             self._prev_values = list(values)
@@ -625,9 +659,7 @@ def _parse_iso_timestamp_to_midnight_sec(
         return math.nan, None
     if 'T' in s:
         date_part, time_part = s.split('T', 1)
-        time_clean = time_part.rstrip('Z')
-        if '+' in time_clean:
-            time_clean = time_clean.split('+', 1)[0]
+        time_clean = _ISO_TZ_SUFFIX_RE.sub('', time_part.strip())
         parts = time_clean.split(':')
         if len(parts) == 3:
             try:
@@ -1377,9 +1409,10 @@ def _write_derived_from_primary(
 
 
 def _ephemeral_dir_for(telemetry_dir: str, driver_stem: str) -> str:
+    clean_stem = _validate_driver_stem(driver_stem)
     real_dir = os.path.realpath(telemetry_dir)
-    h = hashlib.sha256(f'{real_dir}/{driver_stem}'.encode('utf-8')).hexdigest()[:16]
-    return os.path.join(EPHEMERAL_ROOT, f'{h}_{driver_stem}')
+    h = hashlib.sha256(f'{real_dir}/{clean_stem}'.encode('utf-8')).hexdigest()[:16]
+    return os.path.join(EPHEMERAL_ROOT, f'{h}_{clean_stem}')
 
 
 def _clear_ephemeral_cache(telemetry_dir: str, driver_stem: str) -> None:
@@ -1400,6 +1433,7 @@ def ensure_readable_brtc(
     - If session has live/uncompacted .active/ segments: builds or reuses an up-to-date ephemeral
       .brtc pair in /tmp/brbr_ephemeral/ with zero intermediate CSV.
     """
+    driver_stem = _validate_driver_stem(driver_stem)
     if not os.path.exists(telemetry_dir):
         return None
     try:
@@ -1460,8 +1494,9 @@ def ensure_readable_brtc(
     prim_seg_paths: list[str] = []
     aux_seg_paths: dict[str, list[str]] = {}
     stat_fingerprint: list[Any] = []
+    disk_aux_map = list_aux_brtc_files(telemetry_dir, driver_stem)
 
-    for check_p in [prim_on_disk, csv_on_disk, *sorted(list_aux_brtc_files(telemetry_dir, driver_stem).values())]:
+    for check_p in [prim_on_disk, csv_on_disk, *sorted(disk_aux_map.values())]:
         if os.path.exists(check_p):
             try:
                 st = os.stat(check_p)
@@ -1518,15 +1553,21 @@ def ensure_readable_brtc(
                     track_info if track_info is not None else _resolve_track_info_from_metadata(p_meta_cached)
                 )
                 eph_aux_map = list_aux_brtc_files(eph_dir, driver_stem)
+                cached_aux_map: dict[str, str] = {}
+                for s_name in set(disk_aux_map.keys()) | set(aux_seg_paths.keys()):
+                    if s_name in aux_seg_paths:
+                        if s_name in eph_aux_map:
+                            cached_aux_map[s_name] = eph_aux_map[s_name]
+                    elif s_name in disk_aux_map:
+                        cached_aux_map[s_name] = disk_aux_map[s_name]
                 if telemetry_calculators.is_derived_manifest_fresh(
-                    d_man, int(p_man.get('row_count', 0)), p_meta_cached, res_track, eph_aux_map
+                    d_man, int(p_man.get('row_count', 0)), p_meta_cached, res_track, cached_aux_map
                 ):
                     return eph_prim, eph_deriv
         except Exception:
             pass
 
     # Rebuild ephemeral .brtc files
-    disk_aux_map = list_aux_brtc_files(telemetry_dir, driver_stem)
     eph_aux_paths: dict[str, str] = {}
     all_aux_names = set(disk_aux_map.keys()) | set(aux_seg_paths.keys())
     for s_name in sorted(all_aux_names):
@@ -1568,11 +1609,17 @@ def ensure_readable_brtc(
     )
     _write_derived_from_primary(eph_prim, eph_deriv, p_manifest, res_track, eph_aux_paths)
 
+    tmp_state = f'{state_file}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}'
     try:
-        with open(state_file, 'w', encoding='utf-8') as f:
+        with open(tmp_state, 'w', encoding='utf-8') as f:
             json.dump({'fp_hash': fp_hash}, f)
+        os.replace(tmp_state, state_file)
     except OSError:
-        pass
+        if os.path.exists(tmp_state):
+            try:
+                os.remove(tmp_state)
+            except OSError:
+                pass
 
     return eph_prim, eph_deriv
 

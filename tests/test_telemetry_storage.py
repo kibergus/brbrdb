@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 import contextlib
 from dataclasses import dataclass
+import datetime as dt
 import io
 import json
 import math
@@ -312,11 +313,29 @@ def test_brtc_container_zero_copy_post_processing_and_validation(tmp_path: Path)
         ('bad_ver.brtc', b'BRTC\x02\x00\x00\x00' + b'\x00' * 16, 'Unsupported .brtc version'),
         ('bad_footer.brtc', telemetry_brtc.BRTC_HEADER + b'\x00' * 16, 'footer magic'),
         ('bad_bounds.brtc', telemetry_brtc.BRTC_HEADER + struct.pack('<QI4s', 9999, 10, b'BRTC'), 'Corrupt'),
+        (
+            'bad_brotli.brtc',
+            telemetry_brtc.BRTC_HEADER + b'not-brotli' + struct.pack('<QI4s', 8, 10, b'BRTC'),
+            'Corrupt',
+        ),
     ):
         bad_p = tmp_path / fname
         bad_p.write_bytes(raw_bytes)
         with pytest.raises(ValueError, match=err_match):
             telemetry_brtc.read_brtc_manifest(str(bad_p))
+
+    bad_col_specs: dict[str, dict[str, int]] = {
+        'BadOffset': {'offset': 0, 'length': 4},
+        'BadLen': {'offset': 8, 'length': 999999},
+    }
+    for col_spec in bad_col_specs.values():
+        bad_m: dict[str, Any] = {'columns': {'Speed': col_spec}, 'column_order': ['Speed']}
+        with pytest.raises(ValueError, match='Corrupt .brtc column bounds'):
+            telemetry_brtc.read_brtc_column(brtc_file, 'Speed', manifest=bad_m)
+        with pytest.raises(ValueError, match='Corrupt .brtc column bounds'):
+            telemetry_brtc.read_brtc_columns(brtc_file, ['Speed'], manifest=bad_m)
+        with pytest.raises(ValueError, match='Corrupt .brtc column bounds'):
+            telemetry_brtc.serve_brtc_column(brtc_file, 'Speed', manifest=bad_m)
 
     # Pure sample-rate and camera_projection helpers
     assert telemetry_brtc.estimate_sample_rate_hz(np.array([1.0])) is None
@@ -1252,6 +1271,19 @@ def test_read_brt1_segment_header_encoder_and_selective_decode(tmp_path: Path) -
     with pytest.raises(ValueError, match='Invalid BRT1 header'):
         telemetry_store.read_brt1_segment(str(bad_hdr))
 
+    uncreated_seg = tmp_path / 'should_not_exist.brt1'
+    for bad_scales, err_msg in (
+        ([0.001], 'channel_scales length'),
+        ([0.001, 0.0], 'finite and > 0'),
+        ([0.001, -0.5], 'finite and > 0'),
+        ([0.001, math.nan], 'finite and > 0'),
+    ):
+        with pytest.raises(ValueError, match=err_msg):
+            telemetry_store.BRT1SegmentEncoder(str(uncreated_seg), meta, ['Time', 'Speed'], bad_scales)
+    assert not uncreated_seg.exists()
+    with pytest.raises(ValueError, match='Row length'):
+        enc.append_row([0.04])
+
 
 def test_track_lap_indexing_v2_provenance_and_staleness() -> None:
     """Verify track_lap_indexing is bumped to v2 and marks v1 manifests stale."""
@@ -1341,6 +1373,60 @@ def test_telemetry_store_pure_helpers_and_gps_filtering(tmp_path: Path) -> None:
         {'origin': {'lat': 51.0, 'lon': 0.5}},
     )
     assert list(filtered['Time']) == [0.0]
+
+    # ISO-8601 timestamp parsing with Z / positive / negative numeric offsets and day rollover
+    base_mid = dt.datetime(2026, 5, 10, 0, 0, 0)
+    assert telemetry_store._parse_iso_timestamp_to_midnight_sec('2026-05-10T01:02:03.5Z', base_mid) == (
+        pytest.approx(3723.5), dt.date(2026, 5, 10),
+    )
+    assert telemetry_store._parse_iso_timestamp_to_midnight_sec('2026-05-10T01:02:03+02:00', base_mid) == (
+        pytest.approx(3723.0), dt.date(2026, 5, 10),
+    )
+    assert telemetry_store._parse_iso_timestamp_to_midnight_sec('2026-05-10T01:02:03-05:00', base_mid) == (
+        pytest.approx(3723.0), dt.date(2026, 5, 10),
+    )
+    assert telemetry_store._parse_iso_timestamp_to_midnight_sec('2026-05-11T00:00:05-0500', base_mid) == (
+        pytest.approx(86405.0), dt.date(2026, 5, 11),
+    )
+
+    # Stem & stream name path-traversal guards
+    for bad_stem in ('', '.', '..', '../escape', 'a/b', 'a\\b', 'bad\x00stem'):
+        with pytest.raises(ValueError, match='Invalid driver_stem'):
+            telemetry_store.primary_brtc_path(str(tel_dir), bad_stem)
+        with pytest.raises(ValueError, match='Invalid driver_stem'):
+            telemetry_store.aux_brtc_path(str(tel_dir), bad_stem, 'spikerbit')
+        with pytest.raises(ValueError, match='Invalid driver_stem'):
+            telemetry_store.create_active_segment_path(str(tel_dir), bad_stem, '')
+    with pytest.raises(ValueError, match='non-empty'):
+        telemetry_store.aux_brtc_path(str(tel_dir), '14_30_driver', '')
+    with pytest.raises(ValueError, match='Invalid stream name'):
+        telemetry_store.aux_brtc_path(str(tel_dir), '14_30_driver', '../bad')
+
+    # Ephemeral cache hit when compacted .aux.*.brtc coexists with active _primary segment
+    cache_tel_dir = tmp_path / 'eph_cache_hit' / 'telemetry'
+    cache_tel_dir.mkdir(parents=True)
+    stem = '14_30_driver_a'
+    aux_p = telemetry_store.aux_brtc_path(str(cache_tel_dir), stem, 'spikerbit')
+    telemetry_brtc.write_brtc(
+        aux_p,
+        columns={'Time': np.array([10.0, 10.1, 10.2]), 'EEG': np.array([1.0, 2.0, 3.0])},
+        metadata={'Driver name': 'Driver A'},
+    )
+    seg_p = telemetry_store.create_active_segment_path(str(cache_tel_dir), stem, '')
+    seg_enc = telemetry_store.BRT1SegmentEncoder(seg_p, {'Driver name': 'Driver A'}, ['Time', 'Speed'], [0.001, 0.01])
+    for r in ([10.0, 20.0], [10.1, 21.0], [10.2, 22.0]):
+        seg_enc.append_row(r)
+    seg_enc.close()
+
+    with patch(
+        'telemetry_store._write_derived_from_primary',
+        wraps=telemetry_store._write_derived_from_primary,
+    ) as spy_write:
+        p1 = telemetry_store.ensure_readable_brtc(str(cache_tel_dir), stem, track_info={})
+        p2 = telemetry_store.ensure_readable_brtc(str(cache_tel_dir), stem, track_info={})
+        assert p1 is not None and p2 == p1
+        assert spy_write.call_count == 1
+    telemetry_store._clear_ephemeral_cache(str(cache_tel_dir), stem)
 
 
 def test_telemetry_calculator_pure_helpers() -> None:
