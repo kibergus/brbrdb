@@ -77,16 +77,20 @@ def handle_jsonrpc_request(req_data: dict[str, Any]) -> dict[str, Any] | None:
     """Process an incoming MCP JSON-RPC 2.0 message and return JSON-RPC response."""
     req_id = req_data.get('id')
     method = req_data.get('method')
-    params = req_data.get('params') or {}
+    raw_params = req_data.get('params')
 
-    if not method:
-        return _make_jsonrpc_error(req_id, -32600, 'Invalid Request: missing method')
+    if not isinstance(method, str) or not method:
+        return _make_jsonrpc_error(req_id, -32600, 'Invalid Request: missing or invalid method')
 
     if method.startswith('notifications/') or method == 'cancelled' or 'id' not in req_data:
         return None
 
     if method == 'initialize':
-        client_version = params.get('protocolVersion', '2024-11-05') if isinstance(params, dict) else '2024-11-05'
+        client_version = (
+            raw_params.get('protocolVersion', '2024-11-05')
+            if isinstance(raw_params, dict)
+            else '2024-11-05'
+        )
         return {
             'jsonrpc': '2.0',
             'id': req_id,
@@ -124,10 +128,16 @@ def handle_jsonrpc_request(req_data: dict[str, Any]) -> dict[str, Any] | None:
             }
         }
     elif method == 'tools/call':
-        tool_name = params.get('name')
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return _make_jsonrpc_error(req_id, -32602, "Invalid params: 'params' must be an object")
+        call_params = raw_params or {}
+        tool_name = call_params.get('name')
         if not isinstance(tool_name, str):
             return _make_jsonrpc_error(req_id, -32602, "Invalid params: 'name' must be a string")
-        tool_args = params.get('arguments') or {}
+        raw_args = call_params.get('arguments')
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return _make_jsonrpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+        tool_args = raw_args or {}
         try:
             call_res = asyncio.run(server.mcp.call_tool(tool_name, tool_args))
 
@@ -213,7 +223,7 @@ def mcp_endpoint() -> Response:
             {'Content-Type': 'text/plain'},
         )
 
-    data = request.get_json(silent=True)
+    data = request.get_json(force=True, silent=True)
     if data is None or not isinstance(data, dict):
         return make_response(
             json.dumps(_make_jsonrpc_error(None, -32700, 'Parse error: Invalid JSON')),

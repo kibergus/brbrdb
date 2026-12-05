@@ -110,14 +110,23 @@ def _check_manage_permission() -> tuple[str, str]:
     return auth.get_current_author()
 
 
+def _is_report_admin(author_key: str) -> bool:
+    """Check whether author_key has administrative report-editing privileges."""
+    if author_key == 'localhost':
+        return True
+    key_entry = auth.load_keys().get(author_key)
+    if isinstance(key_entry, dict):
+        return key_entry.get('is_admin') is True or key_entry.get('comment') == 'Kibergus'
+    return False
+
+
 def _check_author_permission(clean_id: str, author_key: str) -> None:
     """Ensure that the caller is the author of the specified report."""
     authors = _load_authors()
     record = authors.get(clean_id)
     if record:
         owner_key = record.get('author_key')
-        is_admin = author_key in ('localhost', 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5')
-        if owner_key and owner_key != author_key and not is_admin:
+        if owner_key and owner_key != author_key and not _is_report_admin(author_key):
             raise PermissionError(
                 f"Permission denied: only the report author can edit report '{clean_id}'. "
                 "Guidance for agent: Only the original author can edit this report. Inform the user and "
@@ -180,6 +189,12 @@ def save_report_impl(content: str, report_id: str | None = None) -> dict[str, An
 
 def read_report_impl(report_id: str, start_line: int | None = None, end_line: int | None = None) -> str:
     """Read content from an existing report, optionally filtered by line range (1-indexed)."""
+    acl: dict[str, Any] | None = None
+    if has_request_context():
+        acl = auth.get_current_acl()
+        if not auth.can_see_telemetry(acl):
+            raise PermissionError('Access to telemetry report is restricted.')
+
     clean_input = report_id.strip()
     if '..' in clean_input or '/' in clean_input or '\\' in clean_input:
         raise ValueError(f"Invalid report_id '{report_id}': path traversal characters not permitted")
@@ -199,6 +214,23 @@ def read_report_impl(report_id: str, start_line: int | None = None, end_line: in
 
     with open(file_path, 'r', encoding='utf-8') as f:
         lines = f.readlines()
+
+    if acl is not None:
+        meta, _, _ = report_parser.parse_report_content(''.join(lines))
+        leagues_to_check: list[str] = []
+        meta_league = meta.get('league')
+        if isinstance(meta_league, str) and meta_league:
+            leagues_to_check.append(meta_league)
+        sessions_meta = meta.get('sessions')
+        if isinstance(sessions_meta, list):
+            for sess in sessions_meta:
+                if isinstance(sess, dict):
+                    s_lg = sess.get('league')
+                    if isinstance(s_lg, str) and s_lg:
+                        leagues_to_check.append(s_lg)
+        for lg in leagues_to_check:
+            if not auth.can_see_telemetry(acl, league=lg):
+                raise PermissionError('Access to telemetry report is restricted.')
 
     total_lines = len(lines)
     s = 1 if start_line is None else max(1, start_line)
@@ -222,6 +254,8 @@ def edit_report_impl(
 
     Requires manage_reports permission and author ownership.
     """
+    if not target_content:
+        raise ValueError('target_content cannot be empty')
     author_key, author_name = _check_manage_permission()
     clean_id = validate_uuid(report_id)
     _check_author_permission(clean_id, author_key)

@@ -20,10 +20,13 @@ import csv
 import io
 import math
 import os
+import re
 from typing import Any
+from flask import has_request_context
 import matplotlib
 import numpy as np
 
+import auth
 from database import db
 from mcp_server import lap_tools
 import location_handlers
@@ -36,9 +39,9 @@ import matplotlib.ticker as ticker  # noqa: E402
 
 
 def _parse_time_seconds(time_str: str) -> float:
-    """Parse time string HH:MM:SS.sss or float string into total seconds."""
+    """Parse time string HH:MM:SS.sss (with optional ISO date/timezone) or float string into seconds."""
     if 'T' in time_str:
-        t_part = time_str.split('T')[1].replace('Z', '')
+        t_part = re.sub(r'(?:Z|[+-]\d{2}:?\d{2})$', '', time_str.split('T', 1)[1].strip())
         h, m, s = t_part.split(':')
         return int(h) * 3600 + int(m) * 60 + float(s)
     return float(time_str)
@@ -70,48 +73,71 @@ def find_telemetry_csv(
     session_id: str,
     track: str,
     date: str,
-    driver_name: str | None = None
+    driver_name: str | None = None,
+    enforce_request_acl: bool = True,
 ) -> str:
     """Locate the virtual/real telemetry path matching session_id, track, date, and optional driver_name."""
+    acl = auth.get_current_acl() if (enforce_request_acl and has_request_context()) else None
+    denied_by_acl = False
     raw_sessions = db.find_sessions(date=date, track=track, session_id=session_id)
-    candidates: list[str] = []
+    candidates: list[tuple[str, str | None]] = []
     seen: set[str] = set()
+    clean_sid = (session_id[:-4] if session_id.endswith('.csv') else session_id) if session_id else ''
 
     for s in raw_sessions:
+        if acl is not None and not auth.can_see_telemetry(acl, league=s.league):
+            denied_by_acl = True
+            continue
         tel_dir = os.path.join(s.meeting_dir, 'telemetry') if s.meeting_dir else ''
         if tel_dir and os.path.exists(tel_dir):
             stems = telemetry_store.list_driver_stems(tel_dir)
-            matched = (
-                [st for st in stems if session_id in st or session_id in f'{st}.csv']
-                if session_id
-                else stems
-            )
-            if not matched:
-                matched = stems
+            if clean_sid:
+                matched = [
+                    st for st in stems
+                    if st == clean_sid or st.startswith(f'{clean_sid}_') or st.startswith(f'{clean_sid}.')
+                ]
+            else:
+                matched = list(stems)
             for st in matched:
                 p = os.path.join(tel_dir, f'{st}.csv')
                 if p not in seen:
                     seen.add(p)
-                    candidates.append(p)
+                    candidates.append((p, s.league))
 
     if not candidates:
+        if denied_by_acl:
+            raise PermissionError('Access to the telemetry data is restricted.')
         raise ValueError(
             f"Telemetry file not found for session_id={session_id!r}, track={track!r}, date={date!r}"
         )
 
     if not driver_name:
-        return candidates[0]
+        if acl is None:
+            return candidates[0][0]
+        for csv_path, cand_league in candidates:
+            csv_driver = _read_csv_driver(csv_path)
+            if auth.can_see_telemetry(acl, league=cand_league, driver=csv_driver or '__unknown__'):
+                return csv_path
+            denied_by_acl = True
+        raise PermissionError('Access to the telemetry data is restricted.')
 
     target_driver = driver_name.strip().lower()
     available_drivers: list[str] = []
-    for csv_path in candidates:
+    for csv_path, cand_league in candidates:
         csv_driver = _read_csv_driver(csv_path)
+        if acl is not None and not auth.can_see_telemetry(
+            acl, league=cand_league, driver=csv_driver or '__unknown__'
+        ):
+            denied_by_acl = True
+            continue
         if csv_driver:
             if csv_driver not in available_drivers:
                 available_drivers.append(csv_driver)
             if csv_driver.strip().lower() == target_driver:
                 return csv_path
 
+    if denied_by_acl:
+        raise PermissionError('Access to the telemetry data is restricted.')
     if available_drivers:
         raise ValueError(
             f"Telemetry file not found for driver_name={driver_name!r} in session_id={session_id!r}, "
@@ -653,6 +679,42 @@ def _render_track_boundaries(ax: plt.Axes, track_name: str) -> bool:
     return rendered_any
 
 
+def _resolve_raw_lap_target(
+    tel_dir: str,
+    stem: str,
+    csv_path: str,
+    lap_num: int,
+    is_brtc: bool,
+) -> int:
+    """Resolve a normalized/official lap number to the underlying telemetry raw_lap_num."""
+    parsed_laps: list[dict[str, Any]] = []
+    csv_driver: str | None = None
+    try:
+        if is_brtc:
+            _, csv_driver = telemetry_store.read_session_header(tel_dir, stem)
+            parsed_laps, _, parsed_drv = telemetry_store.load_session_laps_and_columns(tel_dir, stem)
+            csv_driver = parsed_drv or csv_driver
+        else:
+            parsed_laps, _, csv_driver = location_handlers.parse_telemetry_csv(csv_path)
+    except Exception:
+        return lap_num
+
+    if parsed_laps and tel_dir:
+        meeting_dir = os.path.dirname(tel_dir)
+        sessions = [s for s in db.find_sessions() if s.meeting_dir == meeting_dir]
+        if sessions:
+            matching_sid = location_handlers._match_session(stem, sessions)
+            if matching_sid:
+                s0 = next((s for s in sessions if s.session_id == matching_sid), sessions[0])
+                df_official = db.load(leagues=s0.league, classes=s0.class_name, date=s0.date, track=s0.track_name)
+                location_handlers._override_with_official_laps(parsed_laps, df_official, matching_sid, csv_driver)
+
+    for plap in parsed_laps:
+        if int(plap['lap_num']) == lap_num:
+            return int(plap.get('raw_lap_num', lap_num))
+    return lap_num
+
+
 def render_trajectory_plot(
     laps: list[tuple[str, str, str, int] | tuple[str, str, str, int, str] | dict[str, Any]],
     start_m: float | None = None,
@@ -686,7 +748,9 @@ def render_trajectory_plot(
         stem = telemetry_store.strip_telemetry_suffix(os.path.basename(csv_path))
 
         lap_pts: list[dict[str, float]] = []
-        if tel_dir and telemetry_store.ensure_readable_brtc(tel_dir, stem) is not None:
+        is_brtc = bool(tel_dir and telemetry_store.ensure_readable_brtc(tel_dir, stem) is not None)
+        raw_target_lap = _resolve_raw_lap_target(tel_dir, stem, csv_path, lap_num, is_brtc=is_brtc)
+        if is_brtc:
             req_cols = [
                 'Lap', 'Lap Distance', 'Lap Distance (m)', 'LapDistance',
                 'Longitude', 'Latitude', 'x', 'y', 'z',
@@ -748,7 +812,7 @@ def render_trajectory_plot(
 
                 if not has_boundaries and idx_l == 0:
                     full_track_pts.append((x_val, y_val))
-                if l_val == lap_num:
+                if l_val == raw_target_lap:
                     lap_pts.append({
                         'x': x_val,
                         'y': y_val,
@@ -830,7 +894,7 @@ def render_trajectory_plot(
                     if not has_boundaries and idx_l == 0:
                         full_track_pts.append((x_val, y_val))
 
-                    if l_val == lap_num:
+                    if l_val == raw_target_lap:
                         lap_pts.append({
                             'x': x_val,
                             'y': y_val,

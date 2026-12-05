@@ -16,11 +16,14 @@
 """FastMCP server entry point for Telemetry Analysis."""
 from __future__ import annotations
 import base64
+from collections.abc import Callable
 import json
 import os
 from typing import Any
 
+from flask import has_request_context
 from mcp.server.fastmcp import FastMCP, Image
+import auth
 from database import db
 import telemetry_store
 from mcp_server import image_tools, lap_tools, report_tools, session_tools, track_tools
@@ -59,6 +62,10 @@ def list_sessions(
     (e.g. "spikerbit") to `{"channels": [...], "sample_rate_hz": ..., "row_count": ...}` so you
     can pass `raw_aux_stream` to `get_telemetry_data` for native-rate samples.
     """
+    acl = auth.get_current_acl() if has_request_context() else None
+    if acl is not None and not auth.can_see_telemetry(acl):
+        return '[]'
+
     raw_sessions = db.find_sessions(
         leagues=league,
         classes=class_name,
@@ -68,25 +75,44 @@ def list_sessions(
 
     results = []
     for s in raw_sessions:
+        driver_predicate: Callable[[str | None], bool] | None = None
+        if acl is not None:
+            if not auth.can_see_telemetry(acl, league=s.league):
+                continue
+
+            def _driver_allowed(
+                drv: str | None,
+                _lg: str = s.league,
+                _acl: dict[str, Any] = acl,
+            ) -> bool:
+                return auth.can_see_telemetry(_acl, league=_lg, driver=drv if drv else '__unknown__')
+
+            driver_predicate = _driver_allowed
+
         drivers = db.get_session_drivers(s.session_id, s.meeting_folder)
+        orig_drivers = list(drivers)
         tel_dir = os.path.join(s.meeting_dir, 'telemetry') if s.meeting_dir else ''
         telemetry_channels, drivers = session_tools.collect_session_telemetry_channels_and_drivers(
             tel_dir=tel_dir,
             session_id=s.session_id,
             drivers=drivers,
             driver_filter=driver_name,
+            driver_predicate=driver_predicate,
         )
+        if driver_predicate is not None and not drivers and (orig_drivers or not driver_predicate(None)):
+            continue
 
         if driver_name and not any(d.strip().lower() == driver_name.strip().lower() for d in drivers):
             continue
 
         cam_proj = session_tools.resolve_session_camera_projection(
-            s, tel_dir, driver_filter=driver_name
+            s, tel_dir, driver_filter=driver_name, driver_predicate=driver_predicate
         )
         aux_streams = session_tools.collect_session_aux_streams(
             tel_dir=tel_dir,
             session_id=s.session_id,
             driver_filter=driver_name,
+            driver_predicate=driver_predicate,
         )
         entry: dict[str, Any] = {
             'session_id': s.session_id,

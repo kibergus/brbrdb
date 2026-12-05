@@ -180,13 +180,14 @@ def test_mcp_content_negotiation_and_session_id_validation(mcp_auth: str) -> Non
         resp = _post_mcp(client, ping, key=mcp_auth, headers={'Accept': bad_accept})
         assert resp.status_code == 406, bad_accept
 
-    rpc_ctype_resp = _post_mcp(
-        client,
-        key=mcp_auth,
-        headers={'Content-Type': 'application/json; charset=utf-8'},
-        raw_data=json.dumps(ping),
-    )
-    assert rpc_ctype_resp.status_code == 200
+    for ctype in ('application/json; charset=utf-8', 'application/json-rpc'):
+        rpc_ctype_resp = _post_mcp(
+            client,
+            key=mcp_auth,
+            headers={'Content-Type': ctype},
+            raw_data=json.dumps(ping),
+        )
+        assert rpc_ctype_resp.status_code == 200, ctype
 
     bad_ctype_resp = _post_mcp(
         client,
@@ -231,6 +232,10 @@ def test_mcp_jsonrpc_dispatch_and_errors(mcp_auth: str, monkeypatch: pytest.Monk
     missing_method = _post_mcp(client, {'jsonrpc': '2.0', 'id': 1}, key=mcp_auth)
     assert missing_method.status_code == 200
     assert missing_method.get_json()['error']['code'] == -32600
+
+    bad_method_type = _post_mcp(client, {'jsonrpc': '2.0', 'id': 11, 'method': 123}, key=mcp_auth)
+    assert bad_method_type.status_code == 200
+    assert bad_method_type.get_json()['error']['code'] == -32600
 
     unknown_method = _post_mcp(client, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/nope'}, key=mcp_auth)
     assert unknown_method.status_code == 200
@@ -279,6 +284,15 @@ def test_mcp_jsonrpc_dispatch_and_errors(mcp_auth: str, monkeypatch: pytest.Monk
         key=mcp_auth,
     )
     assert bad_name_resp.get_json()['error']['code'] == -32602
+
+    for bad_call_params in ([1, 2], {'name': 'get_track_info', 'arguments': ['not-a-dict']}):
+        bad_params_resp = _post_mcp(
+            client,
+            {'jsonrpc': '2.0', 'id': 61, 'method': 'tools/call', 'params': bad_call_params},
+            key=mcp_auth,
+        )
+        assert bad_params_resp.status_code == 200
+        assert bad_params_resp.get_json()['error']['code'] == -32602
 
     exec_err_resp = _post_mcp(
         client,

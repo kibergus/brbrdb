@@ -18,8 +18,10 @@ from __future__ import annotations
 import math
 import os
 from typing import Any
+from flask import has_request_context
 import numpy as np
 
+import auth
 from database import db
 import location_handlers
 from race_tools import sanitize
@@ -48,7 +50,19 @@ def _load_all_telemetry_laps(
     all_laps_data: list[dict[str, Any]] = []
     seen_csv_paths: set[str] = set()
 
+    acl = auth.get_current_acl() if has_request_context() else None
+    denied_by_acl = False
+    clean_req_sid = (
+        (session_id[:-4] if session_id.endswith('.csv') else session_id)
+        if session_id
+        else None
+    )
+
     for s in raw_sessions:
+        if acl is not None and not auth.can_see_telemetry(acl, league=s.league):
+            denied_by_acl = True
+            continue
+
         tel_dir = os.path.join(s.meeting_dir, 'telemetry') if s.meeting_dir else ''
         if not tel_dir or not os.path.exists(tel_dir):
             continue
@@ -67,7 +81,11 @@ def _load_all_telemetry_laps(
 
         for stem in all_dir_stems:
             csv_file = f'{stem}.csv'
-            if session_id and (session_id != csv_file and session_id != stem and not csv_file.startswith(session_id)):
+            if clean_req_sid and not (
+                stem == clean_req_sid
+                or stem.startswith(f'{clean_req_sid}_')
+                or stem.startswith(f'{clean_req_sid}.')
+            ):
                 continue
 
             # Ensure each telemetry file is processed under its own matching session_id
@@ -90,6 +108,10 @@ def _load_all_telemetry_laps(
 
             driver_label = csv_driver or (session_drivers[0] if session_drivers else 'Unknown')
             if driver_name and driver_name.strip().lower() != driver_label.strip().lower():
+                continue
+
+            if acl is not None and not auth.can_see_telemetry(acl, league=s.league, driver=driver_label):
+                denied_by_acl = True
                 continue
 
             if is_multi_driver_session:
@@ -186,6 +208,9 @@ def _load_all_telemetry_laps(
                     'turns_def': turns_def
                 })
 
+    if not all_laps_data and denied_by_acl:
+        raise PermissionError('Access to the telemetry data is restricted.')
+
     return all_laps_data
 
 
@@ -242,33 +267,30 @@ def _sanitize_json_value(obj: Any) -> Any:
     return obj
 
 
-def get_stats_impl(
-    track: str,
-    date: str | None = None,
-    session_id: str | None = None,
-    driver_name: str | None = None,
+def _compute_stats_from_laps(
+    laps_data: list[dict[str, Any]],
     turn_index: int | None = None,
     percentile_center: float | None = None,
     percentile_half_width: float = 5.0
 ) -> list[dict[str, Any]]:
-    """Returns combined lap or per-turn statistics."""
-    laps_data = _load_all_telemetry_laps(track, date, session_id, driver_name)
+    """Compute whole-lap or per-turn stats from already-loaded telemetry laps."""
     if not laps_data:
         return []
 
+    selected = list(laps_data)
     if percentile_center is not None:
-        laps_data.sort(key=lambda lap_item: lap_item['time_s'])
-        n = len(laps_data)
+        selected.sort(key=lambda lap_item: lap_item['time_s'])
+        n = len(selected)
         low_pct = max(0.0, percentile_center - percentile_half_width)
         high_pct = min(100.0, percentile_center + percentile_half_width)
         low_idx = int(np.floor(n * (low_pct / 100.0)))
         high_idx = int(np.ceil(n * (high_pct / 100.0)))
         high_idx = max(low_idx + 1, min(n, high_idx))
-        laps_data = laps_data[low_idx:high_idx]
+        selected = selected[low_idx:high_idx]
 
     results: list[dict[str, Any]] = []
 
-    for lap_item in laps_data:
+    for lap_item in selected:
         pts = lap_item['points']
         dists = np.array([p['dist'] for p in pts])
         speeds = np.array([p['speed'] if p['speed'] is not None else np.nan for p in pts])
@@ -349,6 +371,25 @@ def get_stats_impl(
     return _sanitize_json_value(results)
 
 
+def get_stats_impl(
+    track: str,
+    date: str | None = None,
+    session_id: str | None = None,
+    driver_name: str | None = None,
+    turn_index: int | None = None,
+    percentile_center: float | None = None,
+    percentile_half_width: float = 5.0
+) -> list[dict[str, Any]]:
+    """Returns combined lap or per-turn statistics."""
+    laps_data = _load_all_telemetry_laps(track, date, session_id, driver_name)
+    return _compute_stats_from_laps(
+        laps_data,
+        turn_index=turn_index,
+        percentile_center=percentile_center,
+        percentile_half_width=percentile_half_width,
+    )
+
+
 def get_aggregates_impl(
     track: str,
     date: str | None = None,
@@ -407,7 +448,7 @@ def get_aggregates_impl(
         if not t_times:
             continue
 
-        turn_stats = get_stats_impl(track, date, session_id, driver_name, turn_index=idx_t)
+        turn_stats = _compute_stats_from_laps(laps_data, turn_index=idx_t)
         min_speeds = [
             float(ap['min_speed_kmh'])
             for ts in turn_stats
@@ -452,8 +493,10 @@ def _extract_turn_speed_metrics(lap_item: dict[str, Any], idx_t: int) -> tuple[f
     t_start_m = float(t_def.get('start', prev_t_def.get('end', 0.0)))
     t_end_m = float(t_def.get('end', t_start_m + 50.0))
 
-    entry_sp = float(np.interp(t_start_m, dists, speeds))
-    exit_sp = float(np.interp(t_end_m, dists, speeds))
+    entry_sp_opt = _interp_finite(t_start_m, dists, speeds)
+    exit_sp_opt = _interp_finite(t_end_m, dists, speeds)
+    entry_sp = entry_sp_opt if entry_sp_opt is not None else 0.0
+    exit_sp = exit_sp_opt if exit_sp_opt is not None else 0.0
 
     if t_start_m <= t_end_m:
         mask = (dists >= t_start_m) & (dists <= t_end_m)
@@ -686,8 +729,8 @@ def get_pace_summary_impl(
             for d in sorted_drivers[1:]
         }
 
-    return {
+    return _sanitize_json_value({
         "fastest_driver": fastest_driver,
         "drivers": {d: driver_summaries[d] for d in sorted_drivers},
         "comparisons": comparisons,
-    }
+    })

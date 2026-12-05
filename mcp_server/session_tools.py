@@ -16,12 +16,14 @@
 from __future__ import annotations
 import base64
 import binascii
+from collections.abc import Callable
 import datetime
 import hashlib
 import hmac
 import io
 import json
 import os
+import re
 import time
 from typing import Any, cast
 from flask import has_request_context, request
@@ -36,6 +38,7 @@ import telemetry_store
 NPZ_SCHEMA = 'brbr.telemetry_npz.v1'
 DEFAULT_NPZ_TTL_S = 1800
 FLOAT64_CHANNELS = {'time', 'latitude', 'longitude', 'lat', 'lon'}
+_VALID_HOST_RE = re.compile(r'^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$')
 PYTHON_LOAD_EXAMPLE = (
     "import urllib.request, numpy as np\n"
     "req = urllib.request.Request(npz_url, headers={'User-Agent': 'brbrtelemetry/1.0'})\n"
@@ -52,24 +55,35 @@ def read_telemetry_header(csv_path: str) -> tuple[list[str], str | None]:
     return telemetry_store.read_session_header(tel_dir, stem)
 
 
+def _stem_matches_session(stem: str, session_id: str) -> bool:
+    """Return True when telemetry driver stem belongs to session_id without substring collisions."""
+    clean_sid = session_id[:-4] if session_id.endswith('.csv') else session_id
+    return bool(clean_sid) and (
+        stem == clean_sid or stem.startswith(f'{clean_sid}_') or stem.startswith(f'{clean_sid}.')
+    )
+
+
 def collect_session_telemetry_channels_and_drivers(
     tel_dir: str,
     session_id: str,
     drivers: list[str],
     driver_filter: str | None = None,
+    driver_predicate: Callable[[str | None], bool] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Collect union of active telemetry channels and discovered driver names for a session."""
     telemetry_channels: list[str] = []
     seen_channels: set[str] = set()
     # Record and Time are reserved: get_telemetry_data always returns Time and never Record.
     skip = {'record', 'time'}
-    updated_drivers = list(drivers)
+    updated_drivers = [d for d in drivers if driver_predicate(d)] if driver_predicate else list(drivers)
     target_drv = driver_filter.strip().lower() if driver_filter else None
 
     if tel_dir and os.path.exists(tel_dir):
         for stem in telemetry_store.list_driver_stems(tel_dir):
-            if stem.startswith(session_id) or session_id in stem:
+            if _stem_matches_session(stem, session_id):
                 cols, tel_driver = telemetry_store.read_session_header(tel_dir, stem)
+                if driver_predicate and not driver_predicate(tel_driver):
+                    continue
                 if tel_driver and tel_driver not in updated_drivers:
                     updated_drivers.append(tel_driver)
 
@@ -103,6 +117,7 @@ def collect_session_aux_streams(
     tel_dir: str,
     session_id: str,
     driver_filter: str | None = None,
+    driver_predicate: Callable[[str | None], bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Collect auxiliary stream descriptors (channels, sample_rate_hz, row_count) for a session."""
     aux_streams: dict[str, dict[str, Any]] = {}
@@ -113,11 +128,13 @@ def collect_session_aux_streams(
     skip_cols = {'record', 'time', 'lap', 'lap distance', 'lap distance (m)', 'lapdistance'}
 
     for stem in telemetry_store.list_driver_stems(tel_dir):
-        if not (stem.startswith(session_id) or session_id in stem):
+        if not _stem_matches_session(stem, session_id):
             continue
-        if target_drv:
+        if target_drv or driver_predicate:
             tel_driver = telemetry_store.extract_driver_name(tel_dir, stem)
-            if tel_driver and tel_driver.strip().lower() != target_drv:
+            if driver_predicate and not driver_predicate(tel_driver):
+                continue
+            if target_drv and tel_driver and tel_driver.strip().lower() != target_drv:
                 continue
 
         avail_aux_map = dict(telemetry_store.list_aux_brtc_files(tel_dir, stem))
@@ -179,6 +196,7 @@ def resolve_session_camera_projection(
     s: Any,
     tel_dir: str,
     driver_filter: str | None = None,
+    driver_predicate: Callable[[str | None], bool] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve camera_projection metadata from DB record or telemetry session files."""
     cam_proj = telemetry_brtc.normalize_camera_projection(getattr(s, 'camera_projection', None))
@@ -188,10 +206,12 @@ def resolve_session_camera_projection(
     target_drv = driver_filter.strip().lower() if driver_filter else None
     if tel_dir and os.path.exists(tel_dir) and session_id:
         for stem in telemetry_store.list_driver_stems(tel_dir):
-            if stem.startswith(session_id) or session_id in stem:
-                if target_drv:
+            if _stem_matches_session(stem, session_id):
+                if target_drv or driver_predicate:
                     tel_driver = telemetry_store.extract_driver_name(tel_dir, stem)
-                    if tel_driver and tel_driver.strip().lower() != target_drv:
+                    if driver_predicate and not driver_predicate(tel_driver):
+                        continue
+                    if target_drv and tel_driver and tel_driver.strip().lower() != target_drv:
                         continue
                 proj = telemetry_store.extract_camera_projection(tel_dir, stem)
                 if proj is not None:
@@ -218,6 +238,10 @@ def list_sessions_impl(
 
     Returns array of session descriptors.
     """
+    acl = auth.get_current_acl() if has_request_context() else None
+    if acl is not None and not auth.can_see_telemetry(acl):
+        return []
+
     raw_sessions = db.find_sessions(
         leagues=league,
         classes=class_name,
@@ -228,19 +252,40 @@ def list_sessions_impl(
 
     results = []
     for s in raw_sessions:
+        driver_predicate: Callable[[str | None], bool] | None = None
+        if acl is not None:
+            if not auth.can_see_telemetry(acl, league=s.league):
+                continue
+
+            def _driver_allowed(
+                drv: str | None,
+                _lg: str = s.league,
+                _acl: dict[str, Any] = acl,
+            ) -> bool:
+                return auth.can_see_telemetry(_acl, league=_lg, driver=drv if drv else '__unknown__')
+
+            driver_predicate = _driver_allowed
+
         drivers = db.get_session_drivers(s.session_id, s.meeting_folder)
+        orig_drivers = list(drivers)
         tel_dir = os.path.join(s.meeting_dir, 'telemetry') if s.meeting_dir else ''
         telemetry_channels, drivers = collect_session_telemetry_channels_and_drivers(
             tel_dir=tel_dir,
             session_id=s.session_id,
             drivers=drivers,
             driver_filter=driver_name,
+            driver_predicate=driver_predicate,
         )
-        cam_proj = resolve_session_camera_projection(s, tel_dir, driver_filter=driver_name)
+        if driver_predicate is not None and not drivers and (orig_drivers or not driver_predicate(None)):
+            continue
+        cam_proj = resolve_session_camera_projection(
+            s, tel_dir, driver_filter=driver_name, driver_predicate=driver_predicate
+        )
         aux_streams = collect_session_aux_streams(
             tel_dir=tel_dir,
             session_id=s.session_id,
             driver_filter=driver_name,
+            driver_predicate=driver_predicate,
         )
 
         entry: dict[str, Any] = {
@@ -387,15 +432,16 @@ def verify_npz_token(token: str, now: float | None = None) -> tuple[dict[str, An
     payload_b64, sig_b64 = token.split('.', 1)
     if not payload_b64 or not sig_b64:
         raise PermissionError('Invalid token format.')
+
+    expected_sig = hmac.new(_get_hmac_secret(), payload_b64.encode('ascii'), hashlib.sha256).digest()
+    expected_sig_b64 = _b64url_encode(expected_sig)
+    if not hmac.compare_digest(expected_sig_b64, sig_b64):
+        raise PermissionError('Invalid token signature.')
+
     try:
-        given_sig = _b64url_decode(sig_b64)
         payload_raw = _b64url_decode(payload_b64)
     except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
         raise PermissionError('Invalid token encoding.') from exc
-
-    expected_sig = hmac.new(_get_hmac_secret(), payload_b64.encode('ascii'), hashlib.sha256).digest()
-    if not hmac.compare_digest(expected_sig, given_sig):
-        raise PermissionError('Invalid token signature.')
 
     try:
         payload = json.loads(payload_raw.decode('utf-8'))
@@ -420,17 +466,22 @@ def verify_npz_token(token: str, now: float | None = None) -> tuple[dict[str, An
 
 
 def resolve_public_base_url() -> str:
-    """Resolve external origin for npz_url from env var or forwarded request headers."""
+    """Resolve external origin for npz_url from env var or validated request headers."""
     env_base = os.environ.get('BRBRDB_PUBLIC_BASE_URL')
     if env_base and env_base.strip():
         return env_base.strip().rstrip('/')
     if has_request_context():
-        fwd_proto = (request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip()
-        fwd_host = (request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip()
-        host = fwd_host or (request.headers.get('Host') or request.host or '').strip()
-        proto = fwd_proto or request.scheme or 'http'
-        if host:
-            return f'{proto}://{host}'.rstrip('/')
+        raw_fwd_proto = (request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+        req_scheme = (request.scheme or 'https').lower()
+        proto = raw_fwd_proto if raw_fwd_proto in ('http', 'https') else (
+            req_scheme if req_scheme in ('http', 'https') else 'https'
+        )
+        raw_fwd_host = (request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip()
+        raw_req_host = (request.headers.get('Host') or request.host or '').strip()
+        if raw_fwd_host and _VALID_HOST_RE.fullmatch(raw_fwd_host):
+            return f'{proto}://{raw_fwd_host}'.rstrip('/')
+        if raw_req_host and _VALID_HOST_RE.fullmatch(raw_req_host):
+            return f'{proto}://{raw_req_host}'.rstrip('/')
     return 'https://brbrdb.brbrkitten.com'
 
 
@@ -507,6 +558,7 @@ def _prepare_telemetry_slice(
         track=track,
         date=date,
         driver_name=driver_name,
+        enforce_request_acl=enforce_request_acl,
     )
     tel_dir = os.path.dirname(csv_path)
     stem = telemetry_store.strip_telemetry_suffix(os.path.basename(csv_path))

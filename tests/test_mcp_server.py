@@ -216,6 +216,7 @@ def test_session_discovery_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     s_other = _FakeSession(
         meeting_dir=str(other_dir), session_id='11_00_race', date='2026-09-01', track_name='Lydd',
+        league='club100_south',
     )
     _patch_race_db(
         monkeypatch,
@@ -229,6 +230,16 @@ def test_session_discovery_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert [e['session_id'] for e in exact] == ['10_00_practice']
     assert exact[0]['camera_projection'] == {'vfov_deg': 60.0, 'resolution_px': [1280, 720]}
     assert json.loads(server.list_sessions(driver_name='Alice')) == []
+
+    # Request-context ACL filters unauthorized leagues and drivers
+    monkeypatch.setattr('auth.get_current_acl', lambda: {
+        'see_telemetry': {'leagues': ['kartsim'], 'drivers': ['Alice Smith']},
+    })
+    with app.test_request_context('/api/mcp', environ_base={'REMOTE_ADDR': '192.168.1.100'}):
+        acl_filtered = json.loads(server.list_sessions())
+        assert [e['session_id'] for e in acl_filtered] == ['10_00_practice']
+        assert acl_filtered[0]['driver_names'] == ['Alice Smith']
+        assert 'Throttle' not in acl_filtered[0]['telemetry_channels']
 
     # Fallback camera_projection resolution from telemetry file metadata when session record lacks it
     s_no_cam = _FakeSession(
@@ -412,7 +423,9 @@ def test_image_helpers_and_trajectory_color_modes(tmp_path: Path, monkeypatch: p
     assert np.allclose(interp[1]['Delta Time'], 0.0)
     assert interp[2]['Delta Time'][-1] == pytest.approx(1.0)
 
-    # Pure color & Mercator projection helpers
+    # Pure time-offset, color & Mercator projection helpers
+    assert image_tools._parse_time_seconds('2026-09-12T01:02:03.500+02:00') == pytest.approx(3723.5)
+    assert image_tools._parse_time_seconds('2026-09-12T00:01:00.000-05:00') == pytest.approx(60.0)
     assert image_tools._interpolate_delta_t_color(0.0)[:3] == pytest.approx((1.0, 1.0, 0.0))
     assert image_tools._interpolate_delta_t_color(-1.0)[:3] == pytest.approx((0.0, 1.0, 0.0))
     assert image_tools._interpolate_delta_t_color(1.0)[:3] == pytest.approx((1.0, 0.0, 0.0))
@@ -450,6 +463,23 @@ def test_image_helpers_and_trajectory_color_modes(tmp_path: Path, monkeypatch: p
             color_mode=mode,
         )
         assert base64.b64decode(b64).startswith(PNG_MAGIC)
+
+    # Outlap CSV normalization in render_trajectory_plot (flying lap 1 -> raw lap 2)
+    (tel_dir / 's_outlap_alexey.csv').write_text(
+        'Format,RaceTools CSV\nDriver name,Alexey\n\n'
+        'Time,Latitude,Longitude,Lap,Lap Distance (m),Speed\n'
+        '0.0,51.000,0.500,1,0.0,10.0\n'
+        '1.0,51.000,0.501,1,15.0,12.0\n'
+        '2.0,51.000,0.500,2,0.0,16.0\n'
+        '4.0,51.001,0.501,2,50.0,18.0\n'
+        '6.0,51.002,0.502,2,100.0,20.0\n'
+    )
+    sess_outlap = _FakeSession(
+        meeting_dir=str(tmp_path), session_id='s_outlap', date='2026-09-12', track_name='SynthTrack'
+    )
+    _patch_race_db(monkeypatch, [sess, sess_outlap], {'lap_length': 100.0, 'geojson': {'features': []}})
+    outlap_b64 = image_tools.render_trajectory_plot([('2026-09-12', 'SynthTrack', 's_outlap', 1)])
+    assert base64.b64decode(outlap_b64).startswith(PNG_MAGIC)
 
     # render_session_consistency_image with rolling avg (>=3 laps) and empty error
     monkeypatch.setattr(lap_tools, '_load_all_telemetry_laps', lambda *a, **kw: [
@@ -496,6 +526,18 @@ def test_multi_driver_lap_selection_and_plots(tmp_path: Path, monkeypatch: pytes
 
     with pytest.raises(ValueError, match="Available drivers: \\['KartSim Coach RS', 'Katia Guseinova'\\]"):
         image_tools.find_telemetry_csv('18_43_practice', 'Whilton Mill', '2026-11-05', driver_name='Coach')
+    with pytest.raises(ValueError, match='Telemetry file not found'):
+        image_tools.find_telemetry_csv('18', 'Whilton Mill', '2026-11-05')
+
+    monkeypatch.setattr('auth.get_current_acl', lambda: {
+        'see_telemetry': {'leagues': ['kartsim'], 'drivers': ['Katia Guseinova']},
+    })
+    with app.test_request_context('/api/mcp', environ_base={'REMOTE_ADDR': '192.168.1.100'}):
+        assert image_tools.find_telemetry_csv('18_43_practice', 'Whilton Mill', '2026-11-05') == str(student_csv)
+        with pytest.raises(PermissionError, match='restricted'):
+            image_tools.find_telemetry_csv(
+                '18_43_practice', 'Whilton Mill', '2026-11-05', driver_name='KartSim Coach RS'
+            )
 
     captured_labels: dict[int | str, str] = {}
     orig_render = image_tools.render_stacked_telemetry_plot
@@ -789,11 +831,17 @@ def test_npz_token_security_base_url_and_acl(monkeypatch: pytest.MonkeyPatch) ->
                 session_id='18_54_practice', track='Lydd', date='2026-07-12'
             )
 
-    # Token verification: tamper non-padding sig byte (sig_b64[0]), tamper payload, expire, wrong version
+    # Token verification: tamper non-padding sig byte (sig_b64[0]), trailing padding bits, payload, exp, version
     token_str = res_env['npz_url'].split('token=', 1)[1]
     payload_b64, sig_b64 = token_str.split('.', 1)
     tampered_sig = f"{payload_b64}.{('A' if sig_b64[0] != 'A' else 'B') + sig_b64[1:]}"
     tampered_payload = f"{('A' if payload_b64[0] != 'A' else 'B') + payload_b64[1:]}.{sig_b64}"
+
+    # Flip bit 0 of the 43rd base64url char (trailing unused padding bits): decodes identically but is non-canonical
+    b64u = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    non_canonical_last = b64u[b64u.index(sig_b64[-1]) ^ 1]
+    non_canonical_sig = f'{payload_b64}.{sig_b64[:-1]}{non_canonical_last}'
+    assert session_tools._b64url_decode(sig_b64) == session_tools._b64url_decode(sig_b64[:-1] + non_canonical_last)
 
     expired_token, _ = session_tools.create_npz_token(
         {'v': 1, 'sid': '18_54_practice', 'trk': 'Lydd', 'dt': '2026-07-12'},
@@ -802,12 +850,23 @@ def test_npz_token_security_base_url_and_acl(monkeypatch: pytest.MonkeyPatch) ->
     )
     bad_ver_token, _ = session_tools.create_npz_token({'v': 2, 'sid': '18_54_practice', 'trk': 'Lydd'})
 
-    for bad_token in (tampered_sig, tampered_payload, expired_token, bad_ver_token):
+    for bad_token in (tampered_sig, non_canonical_sig, tampered_payload, expired_token, bad_ver_token):
         resp = client.get(
             f'/api/telemetry/npz?token={bad_token}',
             environ_base={'REMOTE_ADDR': '192.168.1.100'},
         )
         assert resp.status_code == 403
+
+    # Untrusted X-Forwarded-Proto / X-Forwarded-Host values are rejected by resolve_public_base_url
+    with app.test_request_context(
+        '/api/mcp',
+        headers={
+            'Host': 'safe.example.org',
+            'X-Forwarded-Proto': 'javascript',
+            'X-Forwarded-Host': 'evil.com/phish@attacker',
+        },
+    ):
+        assert session_tools.resolve_public_base_url() == 'http://safe.example.org'
 
     for malformed in ('', 'nodot', 'abc.', '.def', '@@@.@@@'):
         with pytest.raises(PermissionError):
@@ -834,6 +893,8 @@ def test_save_and_read_report_lifecycle(reports_dir: Path) -> None:
         server.save_report(content='<div>No metadata</div>')
     with pytest.raises(ValueError, match='missing required field'):
         server.save_report(content='<!-- {"title": "Only Title"} -->\n<div>Body</div>')
+    with pytest.raises(ValueError, match='cannot be empty'):
+        server.edit_report(report_id=report_id, target_content='', replacement_content='x')
     with pytest.raises(ValueError, match='must be a valid UUID'):
         server.save_report(content=f'{VALID_REPORT_HEADER}<div>Test</div>', report_id='my_cool_report')
 
@@ -868,6 +929,8 @@ def test_edit_report_surgical_and_errors(reports_dir: Path) -> None:
     assert '2 replacements' in msg_multi
     assert server.read_report(report_id).count('Scoped') == 2
 
+    with pytest.raises(ValueError, match='cannot be empty'):
+        server.edit_report(report_id=report_id, target_content='', replacement_content='x')
     with pytest.raises(ValueError, match='must be a valid UUID'):
         server.edit_report(report_id='bad_name', target_content='a', replacement_content='b')
     with pytest.raises(FileNotFoundError, match='not found'):
@@ -890,12 +953,21 @@ def test_report_permissions_and_authorship(reports_dir: Path, monkeypatch: pytes
     with pytest.raises(PermissionError, match='only the report author can edit'):
         server.save_report(content=f'{VALID_REPORT_HEADER}<div>Overwritten</div>', report_id=report_id)
 
+    monkeypatch.setattr('auth.load_keys', lambda: {
+        'admin-key': {'is_admin': True, 'manage_reports': True},
+    })
+    monkeypatch.setattr('auth.get_current_author', lambda: ('admin-key', 'Admin'))
+    server.edit_report(report_id=report_id, target_content='Author A (v2)', replacement_content='Admin Key Edit')
+    assert 'Admin Key Edit' in server.read_report(report_id)
+
     monkeypatch.setattr('auth.get_current_author', lambda: ('localhost', 'Localhost'))
-    server.edit_report(report_id=report_id, target_content='Author A (v2)', replacement_content='Admin Edit')
+    server.edit_report(report_id=report_id, target_content='Admin Key Edit', replacement_content='Admin Edit')
     assert 'Admin Edit' in server.read_report(report_id)
 
     monkeypatch.setattr('mcp_server.report_tools.has_request_context', lambda: True)
-    monkeypatch.setattr('auth.get_current_acl', lambda: {'permissions': []})
+    monkeypatch.setattr('auth.get_current_acl', lambda: {'permissions': [], 'see_telemetry': {'leagues': ['other']}})
+    with pytest.raises(PermissionError, match='restricted'):
+        server.read_report(report_id)
     with pytest.raises(PermissionError, match='does not have permission to manage reports') as exc_info:
         server.save_report(content=f'{VALID_REPORT_HEADER}<div>Denied Report</div>')
     assert 'Guidance for agent:' in str(exc_info.value) and 'Antigravity UI' in str(exc_info.value)
@@ -983,25 +1055,43 @@ def test_stats_aggregates_and_pace_unit_behaviors(monkeypatch: pytest.MonkeyPatc
     assert [t['turn_index'] for t in pace_drv['turns']] == [0, 1, 2, 3]
     assert [t['name'] for t in pace_drv['turns']] == ['Turn 1', 'Priory', '1', 'Turn 4']
 
-    # Percentile band & exclude_outlier_pct trimming over 5 laps (times: 10, 20, 30, 40, 100)
+    # _extract_turn_speed_metrics ignores NaN boundary samples rather than poisoning deltas
+    vmin, entry_sp, exit_sp = lap_tools._extract_turn_speed_metrics(laps_fixture[0], 0)
+    assert vmin == 35.0 and entry_sp == pytest.approx(50.0) and exit_sp == pytest.approx(37.333, abs=0.01)
+
+    # Percentile band & single-load exclude_outlier_pct trimming over 5 laps (outliers have distinct speeds)
     five_laps = [
         {
             'session_id': 's1', 'date': '2026-11-21', 'driver_name': 'Driver A', 'lap': i + 1,
-            'time_s': t, 'points': [{'dist': 0.0, 'time': 0.0, 'speed': 50.0, 'steering': 0.0}],
+            'time_s': t, 'points': [
+                {'dist': 0.0, 'time': 0.0, 'speed': sp, 'steering': 0.0},
+                {'dist': 25.0, 'time': t / 2, 'speed': sp, 'steering': 0.0},
+                {'dist': 50.0, 'time': t, 'speed': sp, 'steering': 0.0},
+            ],
             'sector_times': [t], 'turn_times': [t], 'turns_def': turns_def[:1],
         }
-        for i, t in enumerate([100.0, 20.0, 10.0, 40.0, 30.0])
+        for i, (t, sp) in enumerate([(100.0, 111.0), (20.0, 50.0), (10.0, 999.0), (40.0, 50.0), (30.0, 50.0)])
     ]
-    monkeypatch.setattr(lap_tools, '_load_all_telemetry_laps', lambda *a, **kw: list(five_laps))
+    load_calls = 0
+
+    def _counting_loader(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal load_calls
+        load_calls += 1
+        return list(five_laps)
+
+    monkeypatch.setattr(lap_tools, '_load_all_telemetry_laps', _counting_loader)
     med_stats = json.loads(
         server.get_stats(track='Silverstone', percentile_center=50.0, percentile_half_width=10.0)
     )
     assert [s['time_s'] for s in med_stats] == [30.0]
 
+    load_calls = 0
     trimmed_agg = server.get_aggregates(track='Silverstone', exclude_outlier_pct=20.0)
+    assert load_calls == 1
     assert trimmed_agg['lap_count'] == 3
     assert trimmed_agg['overall']['lap_time_min_s'] == 20.0
     assert trimmed_agg['overall']['lap_time_max_s'] == 40.0
+    assert trimmed_agg['Turn 1']['min_speed_avg_kmh'] == 50.0
 
     with pytest.raises(ValueError, match='reference_lap=99 not found'):
         server.get_pace_summary(track='Silverstone', date='2026-11-21', reference_driver_name='Driver A', reference_lap=99)  # noqa: E501
@@ -1229,3 +1319,8 @@ def test_long_pit_wait_lap_and_canonical_session_id(tmp_path: Path, monkeypatch:
     assert len(per_turn) == 2
     assert per_turn[0]['session_id'] == '18_43_practice'
     assert per_turn[0]['turn_index'] == 0 and per_turn[0]['turn_name'] == 'Christmas'
+
+    monkeypatch.setattr('auth.get_current_acl', lambda: {'see_telemetry': {'leagues': ['other']}})
+    with app.test_request_context('/api/mcp', environ_base={'REMOTE_ADDR': '192.168.1.100'}):
+        with pytest.raises(PermissionError, match='restricted'):
+            server.get_stats(track='Whilton Mill', date='2026-11-05', session_id='18_43_practice')
