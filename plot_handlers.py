@@ -14,7 +14,9 @@
 # ==============================================================================
 
 import hashlib
+import os
 import pickle
+import re
 import time
 from typing import TypedDict, Any, Sequence, Iterable, Hashable, Set
 import pandas as pd
@@ -68,6 +70,8 @@ class PlotCache:
         return None
 
     def set(self, key: Hashable, val: Any, session_ids: Iterable[str] | None = None) -> None:
+        if self.maxsize <= 0:
+            return
         key_hash = hashlib.sha256(pickle.dumps(key)).hexdigest()
         val_blob = pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
         s_ids = {str(s).strip() for s in session_ids if s and str(s).strip()} if session_ids else set()
@@ -165,6 +169,21 @@ def invalidate_plot_cache(session_ids: str | Sequence[str] | set[str] | None = N
     plot_cache.invalidate(session_ids)
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True when an If-None-Match header matches *etag*."""
+    if not if_none_match:
+        return False
+    for raw_tag in if_none_match.split(','):
+        tag = raw_tag.strip()
+        if tag == '*':
+            return True
+        if tag.startswith('W/'):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
 def make_plot_response(png_bytes: bytes, filename: str | None = None) -> Response:
     """Build a Flask Response with ETag and Cache-Control headers for plot images."""
     etag = f'"{hashlib.md5(png_bytes).hexdigest()}"'
@@ -173,10 +192,11 @@ def make_plot_response(png_bytes: bytes, filename: str | None = None) -> Respons
         'ETag': etag,
     }
     if filename:
-        headers['Content-Disposition'] = f'inline; filename={filename}'
+        safe_name = re.sub(r'[\r\n"/\\]+', '', os.path.basename(filename)).strip()
+        if safe_name:
+            headers['Content-Disposition'] = f'inline; filename="{safe_name}"'
 
-    if_none_match = request.headers.get('If-None-Match')
-    if if_none_match and if_none_match == etag:
+    if _etag_matches(request.headers.get('If-None-Match'), etag):
         return Response(status=304, headers=headers)
 
     return Response(png_bytes, mimetype='image/png', headers=headers)
@@ -190,18 +210,19 @@ def get_hero_names() -> list[str]:
 
 def _generate_plot_filename(dfs: list[pd.DataFrame], default_prefix: str) -> str:
     """Generate a descriptive filename for a plot based on the session data."""
-    if not dfs:
+    non_empty = [df for df in dfs if df is not None and not df.empty]
+    if not non_empty:
         return f'{default_prefix}.png'
 
-    if len(dfs) == 1:
-        sample = dfs[0].iloc[0]
+    if len(non_empty) == 1:
+        sample = non_empty[0].iloc[0]
         date = sample.get('Date', 'date')
         track = sample.get('TrackName', 'track')
         session = sample.get('SessionID', 'session')
         name = f'{date}_{track}_{session}'
     else:
-        meetings = set((df.iloc[0]['Date'], df.iloc[0]['TrackName']) for df in dfs)
-        name = dfs[0].iloc[0].get('TrackName', 'meeting') if len(meetings) == 1 else default_prefix
+        meetings = set((df.iloc[0].get('Date', 'date'), df.iloc[0].get('TrackName', 'track')) for df in non_empty)
+        name = non_empty[0].iloc[0].get('TrackName', 'meeting') if len(meetings) == 1 else default_prefix
 
     return f'{name}.png'.replace(' ', '_').replace(':', '_')
 
@@ -641,9 +662,13 @@ def training_data_api(league: str, class_name: str | None = None) -> Response | 
     classes_param = None if (not class_name or class_name.lower() == 'all') else class_name
     df = db.load(leagues=league, classes=classes_param, year=selected_year, driver_names=hero_names)
     if df.empty:
-        return jsonify({'daily': [], 'weekly': []})
+        return jsonify({'daily': [], 'weekly': [], 'hero_names': list(hero_names)})
 
-    df['Date'] = pd.to_datetime(df['Date'])
+    work_df = df.copy()
+    work_df['Date'] = pd.to_datetime(work_df['Date'], errors='coerce')
+    work_df = work_df.dropna(subset=['Date'])
+    if work_df.empty:
+        return jsonify({'daily': [], 'weekly': [], 'hero_names': list(hero_names)})
 
     def get_aggregated_data_by_driver(dataframe: pd.DataFrame, group_col: str) -> list[dict[str, object]]:
         agg = dataframe.groupby([group_col, 'Name'])['LapTimeSeconds'].sum().reset_index()
@@ -670,13 +695,13 @@ def training_data_api(league: str, class_name: str | None = None) -> Response | 
             })
         return period_data
 
-    daily_data = get_aggregated_data_by_driver(df, 'Date')
+    daily_data = get_aggregated_data_by_driver(work_df, 'Date')
 
-    df['Week'] = df['Date'].dt.to_period('W').dt.start_time
-    weekly_data = get_aggregated_data_by_driver(df, 'Week')
+    work_df['Week'] = work_df['Date'].dt.to_period('W').dt.start_time
+    weekly_data = get_aggregated_data_by_driver(work_df, 'Week')
 
     return jsonify({
         'daily': daily_data,
         'weekly': weekly_data,
-        'hero_names': hero_names
+        'hero_names': list(hero_names)
     })

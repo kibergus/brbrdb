@@ -20,9 +20,10 @@ import itertools
 from unittest.mock import patch
 
 from flask import Flask
+import pandas as pd
 import pytest
 
-from plot_handlers import PlotCache, make_plot_response
+from plot_handlers import PlotCache, _generate_plot_filename, make_plot_response
 
 
 @pytest.fixture
@@ -106,6 +107,11 @@ def test_plot_cache_lru_eviction() -> None:
         assert cache.get('item2') is None
         assert cache.get('item3') == b'val3'
         assert cache.get('item4') == b'val4'
+
+        zero_cache = PlotCache(maxsize=0)
+        zero_cache.set('zero_key', b'val')
+        assert zero_cache.get('zero_key') is None
+        zero_cache.close()
     finally:
         cache.invalidate(None)
         cache.close()
@@ -119,13 +125,19 @@ def test_make_plot_response_headers_and_etag() -> None:
         resp = make_plot_response(png_bytes, filename='plot.png')
         assert resp.status_code == 200
         assert resp.headers.get('Cache-Control') == 'no-cache, must-revalidate'
-        assert resp.headers.get('Content-Disposition') == 'inline; filename=plot.png'
+        assert resp.headers.get('Content-Disposition') == 'inline; filename="plot.png"'
         etag = resp.headers.get('ETag')
         assert etag is not None and etag.startswith('"') and etag.endswith('"')
 
-    with test_app.test_request_context('/plots/test.png', headers={'If-None-Match': etag}):
-        resp_304 = make_plot_response(png_bytes)
-        assert resp_304.status_code == 304
-        assert resp_304.headers.get('Cache-Control') == 'no-cache, must-revalidate'
-        assert resp_304.headers.get('ETag') == etag
-        assert len(resp_304.get_data()) == 0
+        resp_sanitized = make_plot_response(png_bytes, filename='bad"\r\nplot.png')
+        assert resp_sanitized.headers.get('Content-Disposition') == 'inline; filename="badplot.png"'
+
+    for hdr in (etag, f'W/{etag}', f'"other", {etag}', '*'):
+        with test_app.test_request_context('/plots/test.png', headers={'If-None-Match': hdr}):
+            resp_304 = make_plot_response(png_bytes)
+            assert resp_304.status_code == 304
+            assert resp_304.headers.get('Cache-Control') == 'no-cache, must-revalidate'
+            assert resp_304.headers.get('ETag') == etag
+            assert len(resp_304.get_data()) == 0
+
+    assert _generate_plot_filename([pd.DataFrame()], 'fallback') == 'fallback.png'

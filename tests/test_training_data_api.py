@@ -50,7 +50,7 @@ def test_training_data_api_acl_and_empty_states(training_client: FlaskClient) ->
     ):
         resp_empty = training_client.get('/api/training_data/kartsim/cadet')
         assert resp_empty.status_code == 200
-        assert resp_empty.get_json() == {'daily': [], 'weekly': []}
+        assert resp_empty.get_json() == {'daily': [], 'weekly': [], 'hero_names': ['Hero A']}
 
 
 def test_training_data_api_success(training_client: FlaskClient) -> None:
@@ -58,6 +58,7 @@ def test_training_data_api_success(training_client: FlaskClient) -> None:
         {'Date': '2026-06-18', 'Name': 'Hero A', 'LapTimeSeconds': 1200.0},
         {'Date': '2026-06-18', 'Name': 'Hero B', 'LapTimeSeconds': 2400.0},
         {'Date': '2026-06-19', 'Name': 'Hero A', 'LapTimeSeconds': 1500.0},
+        {'Date': 'invalid-date', 'Name': 'Hero A', 'LapTimeSeconds': 100.0},
     ])
 
     with (
@@ -68,6 +69,9 @@ def test_training_data_api_success(training_client: FlaskClient) -> None:
         assert response.status_code == 200
         data: Any = response.get_json()
 
+        assert df['Date'].iloc[0] == '2026-06-18'
+        assert 'Week' not in df.columns
+        assert data['hero_names'] == ['Hero A', 'Hero B']
         assert data['daily'] == [
             {'date': '2026-06-18', 'total': 3600.0, 'drivers': {'Hero A': 1200.0, 'Hero B': 2400.0}},
             {'date': '2026-06-19', 'total': 1500.0, 'drivers': {'Hero A': 1500.0}},
