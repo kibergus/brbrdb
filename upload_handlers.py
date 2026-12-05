@@ -68,6 +68,32 @@ SUMMARY_REQUIRED_CHANNELS: frozenset[str] = frozenset({
 _SAFE_SESSION_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 
 
+def _validate_path_segment(value: str, label: str) -> None:
+    if not value or value in ('.', '..') or '/' in value or '\\' in value or '\x00' in value:
+        raise BadRequest(f'Invalid {label}: {value!r}')
+
+
+def _ensure_within_dir(base_dir: str, *paths: str) -> None:
+    base_real = os.path.realpath(base_dir)
+    for p in paths:
+        real_p = os.path.realpath(p)
+        try:
+            if os.path.commonpath([base_real, real_p]) != base_real or real_p == base_real:
+                raise BadRequest('Invalid path traversal detected.')
+        except ValueError as e:
+            raise BadRequest('Invalid path traversal detected.') from e
+
+
+def _parse_finite_float(val: Any, label: str) -> float:
+    try:
+        parsed = float(val)
+    except (ValueError, TypeError) as e:
+        raise BadRequest(f'Invalid {label}: {val!r}') from e
+    if not math.isfinite(parsed):
+        raise BadRequest(f'Invalid {label}: {val!r}')
+    return parsed
+
+
 @dataclass
 class CSVSessionMetadata:
     driver_name: str
@@ -230,11 +256,11 @@ def parse_csv_metadata_rows(metadata_rows: Iterable[Iterable[str]]) -> CSVSessio
         elif key == 'track configuration':
             track_configuration = val
         elif key == 'track origin latitude':
-            origin_lat = float(val)
+            origin_lat = _parse_finite_float(val, 'Track Origin Latitude')
         elif key == 'track origin longitude':
-            origin_lon = float(val)
+            origin_lon = _parse_finite_float(val, 'Track Origin Longitude')
         elif key == 'track origin heading':
-            origin_heading = float(val)
+            origin_heading = _parse_finite_float(val, 'Track Origin Heading')
         elif key == 'camera_projection':
             camera_projection_raw = val
         elif key in ('camera_vfov_deg', 'camera vfov deg'):
@@ -433,7 +459,7 @@ def is_lap_valid(lap_dists: np.ndarray, turns: list[dict], lap_length: float) ->
         # A large dist_covered is sufficient even if crossed_end failed due to
         # the modulo-wrap issue in interpolate_lap_distances (points right before
         # the S/F line can be mapped to ~0m instead of ~lap_length by the % op).
-        return dist_covered >= lap_length * 0.9
+        return bool(dist_covered >= lap_length * 0.9)
 
 
 def interpolate_lap_distances(
@@ -1543,15 +1569,18 @@ class StreamingByteReader:
     def __init__(self, stream: Any, content_encoding: str | None = None) -> None:
         self.stream = stream
         raw_encoding = (content_encoding or '').strip().lower()
+        self._zlib_wbits = 0
         if raw_encoding in ('', 'identity'):
             self.encoding = None
             self.decompressor: Any = None
         elif raw_encoding in ('gzip', 'x-gzip'):
             self.encoding = 'gzip'
-            self.decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            self._zlib_wbits = 16 + zlib.MAX_WBITS
+            self.decompressor = zlib.decompressobj(self._zlib_wbits)
         elif raw_encoding in ('deflate', 'zlib'):
             self.encoding = 'deflate'
-            self.decompressor = zlib.decompressobj(32 + zlib.MAX_WBITS)
+            self._zlib_wbits = 32 + zlib.MAX_WBITS
+            self.decompressor = zlib.decompressobj(self._zlib_wbits)
         elif raw_encoding in ('br', 'brotli'):
             self.encoding = 'br'
             self.decompressor = brotli.Decompressor()
@@ -1564,6 +1593,12 @@ class StreamingByteReader:
         self.pos = 0
         self.eof = False
 
+    def _record_decompressed(self, part: bytes) -> None:
+        self.decompressed_bytes_read += len(part)
+        if self.decompressed_bytes_read > MAX_METADATA_SIZE:
+            raise BadRequest(f'File exceeds maximum size limit of {MAX_METADATA_SIZE} bytes.')
+        self.buffer.extend(part)
+
     def _fill_buffer(self, min_bytes: int = 1) -> None:
         while len(self.buffer) - self.pos < min_bytes and not self.eof:
             chunk = self.stream.read(self.CHUNK_SIZE)
@@ -1575,42 +1610,49 @@ class StreamingByteReader:
                 if self.decompressor is not None:
                     try:
                         if self.encoding in ('gzip', 'deflate'):
-                            decompressed = self.decompressor.decompress(chunk)
-                            while self.decompressor.unused_data:
-                                unused = self.decompressor.unused_data
-                                self.decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                                decompressed += self.decompressor.decompress(unused)
+                            data_in = chunk
+                            while data_in:
+                                remaining = MAX_METADATA_SIZE - self.decompressed_bytes_read
+                                part = self.decompressor.decompress(data_in, max(1, remaining + 1))
+                                self._record_decompressed(part)
+                                if self.decompressor.unconsumed_tail:
+                                    data_in = self.decompressor.unconsumed_tail
+                                elif self.decompressor.unused_data:
+                                    data_in = self.decompressor.unused_data
+                                    self.decompressor = zlib.decompressobj(self._zlib_wbits)
+                                else:
+                                    break
                         elif self.encoding == 'br':
-                            decompressed = self.decompressor.process(chunk)
+                            remaining = MAX_METADATA_SIZE - self.decompressed_bytes_read
+                            part = self.decompressor.process(chunk, output_buffer_limit=max(1, remaining + 1))
+                            self._record_decompressed(part)
+                            while not self.decompressor.can_accept_more_data():
+                                remaining = MAX_METADATA_SIZE - self.decompressed_bytes_read
+                                part = self.decompressor.process(b'', output_buffer_limit=max(1, remaining + 1))
+                                self._record_decompressed(part)
                         else:
-                            decompressed = chunk
+                            self._record_decompressed(chunk)
+                    except BadRequest:
+                        raise
                     except Exception as e:
                         raise BadRequest(f'Decompression error: {e}')
                 else:
-                    decompressed = chunk
-
-                self.decompressed_bytes_read += len(decompressed)
-                if self.decompressed_bytes_read > MAX_METADATA_SIZE:
-                    raise BadRequest(f'File exceeds maximum size limit of {MAX_METADATA_SIZE} bytes.')
-
-                self.buffer.extend(decompressed)
+                    self._record_decompressed(chunk)
             else:
                 self.eof = True
                 if self.decompressor is not None:
                     try:
                         if self.encoding in ('gzip', 'deflate'):
-                            decompressed = self.decompressor.flush()
+                            remaining = MAX_METADATA_SIZE - self.decompressed_bytes_read
+                            decompressed = self.decompressor.flush(max(1, remaining + 1))
                             if decompressed:
-                                self.decompressed_bytes_read += len(decompressed)
-                                if self.decompressed_bytes_read > MAX_METADATA_SIZE:
-                                    raise BadRequest(f'File exceeds maximum size limit of {MAX_METADATA_SIZE} bytes.')
-                                self.buffer.extend(decompressed)
+                                self._record_decompressed(decompressed)
                         elif self.encoding == 'br':
                             if not self.decompressor.is_finished() and self.raw_bytes_read > 0:
                                 raise BadRequest('Decompression error: truncated compressed data.')
+                    except BadRequest:
+                        raise
                     except Exception as e:
-                        if isinstance(e, BadRequest):
-                            raise
                         raise BadRequest(f'Decompression error: {e}')
 
     def _compact_buffer(self) -> None:
@@ -2402,6 +2444,8 @@ def _resolve_upload_session_context(
 
     metadata.class_name = aliases.resolve_car_name(metadata.class_name)
     _, metadata.track_name = resolve_track(metadata.track_name, metadata.track_configuration)
+    _validate_path_segment(metadata.league, 'league')
+    _validate_path_segment(metadata.class_name, 'class')
 
     time_str = metadata.session_start_datetime.strftime('%H_%M')
     start_date = metadata.session_start_datetime.strftime('%Y_%m_%d')
@@ -2409,7 +2453,7 @@ def _resolve_upload_session_context(
     meeting_folder = f'{start_date}_{track_sanitized}'
     meeting_dir = os.path.join(DATA_DIR, metadata.league, metadata.class_name, meeting_folder)
     telemetry_dir = os.path.join(meeting_dir, 'telemetry')
-    os.makedirs(telemetry_dir, exist_ok=True)
+    _ensure_within_dir(DATA_DIR, meeting_dir, telemetry_dir)
 
     driver_san = sanitize.sanitize_filename(metadata.driver_name)
     if metadata.session_id:
@@ -2436,11 +2480,7 @@ def _resolve_upload_session_context(
     meta_path = os.path.join(meeting_dir, f'{session_filename}_metadata.json')
     summary_path = os.path.join(meeting_dir, f'{session_filename}.csv')
     active_probe = telemetry_store.active_dir_path(telemetry_dir, driver_stem)
-
-    meeting_real = os.path.realpath(meeting_dir)
-    for p in (meta_path, summary_path, active_probe):
-        if not os.path.realpath(p).startswith(meeting_real + os.sep):
-            raise BadRequest('Invalid path traversal detected.')
+    _ensure_within_dir(meeting_dir, meta_path, summary_path, active_probe)
 
     has_alphatiming = False
     if not aliases.is_sim_league(metadata.league):
@@ -2469,6 +2509,7 @@ def _resolve_upload_session_context(
                             'in the existing session.'
                         )
 
+    os.makedirs(telemetry_dir, exist_ok=True)
     if metadata.stream == '':
         _inherit_existing_driver_metadata(metadata, telemetry_dir, driver_stem)
 
@@ -3036,7 +3077,12 @@ def files_upload() -> Any:
 
     # Load and parse metadata
     metadata_bytes = metadata_file.read()
-    meta = json.loads(metadata_bytes.decode('utf-8'))
+    try:
+        meta = json.loads(metadata_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise BadRequest(f'Invalid metadata JSON: {e}') from e
+    if not isinstance(meta, dict):
+        raise BadRequest('Metadata JSON must be an object.')
     if 'camera_projection' in meta:
         norm_proj = telemetry_brtc.normalize_camera_projection(meta.get('camera_projection'))
         if norm_proj is not None:
@@ -3078,13 +3124,21 @@ def files_upload() -> Any:
     meta['track_name'] = track_name
 
     # ACL Check for league
+    if not isinstance(league, str):
+        raise BadRequest('Invalid league.')
     if not auth.can_upload_session_for_league(acl, league):
         raise Forbidden(f'Forbidden: Upload for league {league!r} is not permitted.')
+    _validate_path_segment(league, 'league')
+    _validate_path_segment(str(primary_class), 'class_name')
 
     # ACL check for driver permissions
     # Parse CSV to identify driver names in results
     results_bytes = results_file.read()
-    reader = csv.DictReader(results_bytes.decode('utf-8').splitlines())
+    try:
+        results_text = results_bytes.decode('utf-8')
+    except UnicodeDecodeError as e:
+        raise BadRequest(f'Invalid UTF-8 encoding in results CSV: {e}') from e
+    reader = csv.DictReader(results_text.splitlines())
     drivers = [row['Name'] for row in reader if row.get('Name')]
 
     for driver in drivers:
@@ -3103,13 +3157,14 @@ def files_upload() -> Any:
     time_str = dt.strftime('%H_%M')
     meeting_folder = f'{date_str}_{sanitize.sanitize_filename(track_name)}'
     meeting_dir = os.path.join(DATA_DIR, league, primary_class, meeting_folder)
-    os.makedirs(meeting_dir, exist_ok=True)
+    _ensure_within_dir(DATA_DIR, meeting_dir)
 
     session_filename = f'{time_str}_{sanitize.sanitize_filename(session_name)}'
 
     meta_path = os.path.join(meeting_dir, f'{session_filename}_metadata.json')
     results_path = os.path.join(meeting_dir, f'{session_filename}.csv')
     penalties_path = os.path.join(meeting_dir, f'{session_filename}_penalties.csv')
+    _ensure_within_dir(meeting_dir, meta_path, results_path, penalties_path)
 
     # Check if session already exists and check permissions for its drivers
     df = db.load(
@@ -3167,6 +3222,7 @@ def files_upload() -> Any:
         meta['session_start_datetime'] = resolved_dt.strftime('%Y-%m-%d %H:%M')
 
     # Save files (Files are primary!)
+    os.makedirs(meeting_dir, exist_ok=True)
     with open(meta_path, 'w', encoding='utf-8') as f:
         json.dump(meta, f, indent=4)
 
@@ -3203,6 +3259,7 @@ def files_upload() -> Any:
             old_filename = old_id[len(prefix):] if old_id.startswith(prefix) else old_id
             for ext in ('.csv', '_metadata.json', '_penalties.csv'):
                 p = os.path.join(meeting_dir, f'{old_filename}{ext}')
+                _ensure_within_dir(meeting_dir, p)
                 if os.path.exists(p):
                     os.remove(p)
 

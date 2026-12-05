@@ -318,9 +318,13 @@ def test_streaming_byte_reader_text_and_compression() -> None:
     assert _read_lines(StreamingByteReader(_SmallChunkStream(gz, 7), content_encoding='gzip')) == expected
     assert _read_lines(StreamingByteReader(_SmallChunkStream(br, 7), content_encoding='br')) == expected
 
-    # Multi-member gzip concatenation
+    # Multi-member gzip and deflate concatenation
     multi_gz = gzip.compress(b'Line1\n') + gzip.compress(b'Line2\n')
     assert _read_lines(StreamingByteReader(io.BytesIO(multi_gz), content_encoding='gzip')) == ['Line1\n', 'Line2\n']
+    multi_deflate = zlib.compress(b'Line1\n') + zlib.compress(b'Line2\n')
+    assert _read_lines(StreamingByteReader(io.BytesIO(multi_deflate), content_encoding='deflate')) == [
+        'Line1\n', 'Line2\n'
+    ]
 
     with pytest.raises(BadRequest, match='Unsupported Content-Encoding'):
         StreamingByteReader(io.BytesIO(b'abc'), content_encoding='zstd')
@@ -331,11 +335,19 @@ def test_streaming_byte_reader_text_and_compression() -> None:
     with pytest.raises(BadRequest, match='Decompression error'):
         _read_lines(StreamingByteReader(io.BytesIO(br[:len(br) // 2]), content_encoding='br'))
 
-    with patch('upload_handlers.MAX_METADATA_SIZE', 10):
+    with patch('upload_handlers.MAX_METADATA_SIZE', 1000):
         with pytest.raises(BadRequest, match='exceeds maximum size limit'):
-            StreamingByteReader(io.BytesIO(b'01234567890')).readline()
+            StreamingByteReader(io.BytesIO(b'A' * 1001)).readline()
+
+        gz_bomb_reader = StreamingByteReader(io.BytesIO(gzip.compress(b'A' * 100_000)), content_encoding='gzip')
         with pytest.raises(BadRequest, match='exceeds maximum size limit'):
-            StreamingByteReader(io.BytesIO(gz), content_encoding='gzip').readline()
+            gz_bomb_reader.readline()
+        assert gz_bomb_reader.decompressed_bytes_read == 1001
+
+        br_bomb_reader = StreamingByteReader(io.BytesIO(brotli.compress(b'A' * 100_000)), content_encoding='br')
+        with pytest.raises(BadRequest, match='exceeds maximum size limit'):
+            br_bomb_reader.readline()
+        assert 1001 <= br_bomb_reader.decompressed_bytes_read <= 40_000
 
     bad_utf8_gz = gzip.compress(b'\xff\xfe\xfd\n')
     with pytest.raises(BadRequest, match='Invalid UTF-8 encoding'):
@@ -558,6 +570,12 @@ def test_parse_metadata_rows_and_json() -> None:
 
     with pytest.raises(BadRequest, match='Invalid Session ID'):
         parse_csv_metadata_rows(base_rows + [['Session ID', '../evil']])
+    with pytest.raises(BadRequest, match='Invalid Track Origin Latitude'):
+        parse_csv_metadata_rows(base_rows + [['Track Origin Latitude', 'bad']])
+    with pytest.raises(BadRequest, match='Invalid Track Origin Longitude'):
+        parse_csv_metadata_rows(base_rows + [['Track Origin Longitude', 'nan']])
+    with pytest.raises(BadRequest, match='Invalid Track Origin Heading'):
+        parse_csv_metadata_rows(base_rows + [['Track Origin Heading', 'inf']])
     with pytest.raises(BadRequest, match='Invalid stream name'):
         parse_csv_metadata_rows(base_rows + [['stream', 'primary']])
 
@@ -676,9 +694,9 @@ def test_is_lap_valid_unit() -> None:
     assert upload_handlers.is_lap_valid(np.array([10.0, 990.0]), wrap_turns, 1000.0) is True
 
     # Without turns
-    assert bool(upload_handlers.is_lap_valid(np.linspace(5.0, 920.0, 100), [], 1000.0)) is True
-    assert bool(upload_handlers.is_lap_valid(np.linspace(5.0, 800.0, 100), [], 1000.0)) is False
-    assert bool(upload_handlers.is_lap_valid(np.linspace(50.0, 995.0, 100), [], 1000.0)) is False
+    assert upload_handlers.is_lap_valid(np.linspace(5.0, 920.0, 100), [], 1000.0) is True
+    assert upload_handlers.is_lap_valid(np.linspace(5.0, 800.0, 100), [], 1000.0) is False
+    assert upload_handlers.is_lap_valid(np.linspace(50.0, 995.0, 100), [], 1000.0) is False
 
 
 def test_is_lap_valid_llandow_session() -> None:
@@ -1539,6 +1557,38 @@ def test_files_upload_endpoint(tmp_path: Path) -> None:
         assert resp_bad_dt.status_code == 400
         assert resp_bad_dt.get_json()['error'] == session_time.INVALID_FORMAT_MESSAGE
 
+        resp_bad_json = _post_files(
+            client,
+            {
+                'metadata': (io.BytesIO(b'{not json'), 'metadata.json'),
+                'results': (io.BytesIO(b'Name\nDriver A\n'), 'results.csv'),
+            },
+        )
+        assert resp_bad_json.status_code == 400 and 'Invalid metadata JSON' in resp_bad_json.get_json()['error']
+
+        resp_non_obj = _post_files(
+            client,
+            {
+                'metadata': (io.BytesIO(b'[1, 2, 3]'), 'metadata.json'),
+                'results': (io.BytesIO(b'Name\nDriver A\n'), 'results.csv'),
+            },
+        )
+        assert resp_non_obj.status_code == 400 and 'must be an object' in resp_non_obj.get_json()['error']
+
+        resp_bad_utf8 = _post_files(
+            client,
+            {
+                'metadata': _make_files_payload()['metadata'],
+                'results': (io.BytesIO(b'\xff\xfe'), 'results.csv'),
+            },
+        )
+        assert resp_bad_utf8.status_code == 400 and 'Invalid UTF-8' in resp_bad_utf8.get_json()['error']
+
+        for bad_meta in ({'league': '../../escape'}, {'class_name': '../../escape'}):
+            resp_trav = _post_files(client, _make_files_payload(bad_meta))
+            assert resp_trav.status_code == 400
+        assert not (tmp_path.parent / 'escape').exists()
+
         # 2. Successful upload with penalties.csv, list class_name alias resolution, and legacy camera_projection
         resp_ok = _post_files(
             client,
@@ -1678,6 +1728,11 @@ def test_stream_upload_csv_flow_and_metadata_preservation(tmp_path: Path) -> Non
             / 'telemetry' / '14_30_practice_driver_a.active'
         )
         assert not empty_active.exists()
+
+        # Path traversal via League or Class -> 400 without creating directories
+        assert _post_stream(client, _make_csv(league='../../escape')).status_code == 400
+        assert _post_stream(client, _make_csv(class_name='../../escape')).status_code == 400
+        assert not (tmp_path.parent / 'escape').exists()
 
 
 def test_stream_upload_pruning_and_merging(tmp_path: Path) -> None:
