@@ -109,9 +109,14 @@ def _normalize_pos(v: str | int | float) -> int | str:
     try:
         # Try converting to float then int (handles "1.0")
         return int(float(v))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         # Helpfully preserve original string for DNS, DNF, etc.
         return str(v) if not pd.isna(v) else 999
+
+
+def _escape_like(value: str) -> str:
+    """Escape SQL LIKE wildcards using '\\' as the ESCAPE character."""
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
 
 TraversalInput: TypeAlias = Union[str, None, Iterable['TraversalInput']]
@@ -122,7 +127,7 @@ def check_for_dir_traversal(items: TraversalInput) -> None:
     if items is None:
         return
     if isinstance(items, str):
-        if '..' in items or items.startswith('/') or items.startswith('\\'):
+        if '..' in items or '\x00' in items or items.startswith('/') or items.startswith('\\'):
             raise ValueError(f'Security error: Invalid input {items!r} contains directory traversal characters.')
         return
     if isinstance(items, Iterable):
@@ -315,8 +320,8 @@ class RaceDB:
             params.append(drivers_list)
 
         if year:
-            where_clauses.append('m.date::text LIKE %s')
-            params.append(year + '%')
+            where_clauses.append(r"m.date::text LIKE %s ESCAPE '\'")
+            params.append(_escape_like(year) + '%')
         if class_name:
             where_clauses.append('s.class_name && %s')
             params.append([class_name])
@@ -338,7 +343,11 @@ class RaceDB:
     def get_championship(self, league: str, class_name: str, year: str) -> dict | None:
         """Loads championship_{year}.json from the league/class directory if it exists."""
         check_for_dir_traversal([league, class_name, year])
+        if any('/' in part or '\\' in part for part in (league, class_name, year)):
+            return None
         path = os.path.join(self.base_dir, league, class_name, f'championship_{year}.json')
+        if not self._check_path_is_safe(path):
+            return None
         if os.path.exists(path):
             try:
                 with open(path, 'r', encoding='utf-8') as f:
@@ -468,8 +477,8 @@ class RaceDB:
             params.append(track)
 
         if year:
-            where_clauses.append('m.date::text LIKE %s')
-            params.append(year + '%')
+            where_clauses.append(r"m.date::text LIKE %s ESCAPE '\'")
+            params.append(_escape_like(year) + '%')
 
         if track_conditions_filter:
             where_clauses.append('s.track_conditions = ANY(%s)')
@@ -491,13 +500,13 @@ class RaceDB:
             params.append(classes_filter)
 
         if session_id_filter:
-            session_patterns = []
-            for sid in session_id_filter:
-                session_patterns.append(sid)
-                if not sid.startswith('%'):
-                    session_patterns.append(f'%_{sid}')
-            where_clauses.append('s.session_id LIKE ANY(%s)')
-            params.append(session_patterns)
+            suffix_patterns = [f'%\\_{_escape_like(sid)}' for sid in session_id_filter]
+            where_clauses.append(
+                "(s.session_id = ANY(%s) OR EXISTS ("
+                r"SELECT 1 FROM unnest(%s::text[]) AS pat WHERE s.session_id LIKE pat ESCAPE '\'"
+                "))"
+            )
+            params.extend([session_id_filter, suffix_patterns])
 
         if where_clauses:
             query += ' WHERE ' + ' AND '.join(where_clauses)
@@ -625,16 +634,16 @@ class RaceDB:
             params.append(leagues_list)
 
         if date:
-            where_clauses.append('m.date::text LIKE %s')
-            params.append(date.replace('_', '-') + '%')
+            where_clauses.append(r"m.date::text LIKE %s ESCAPE '\'")
+            params.append(_escape_like(date.replace('_', '-')) + '%')
 
         if track:
             where_clauses.append('m.track_name = %s')
             params.append(track)
 
         if year:
-            where_clauses.append('m.date::text LIKE %s')
-            params.append(year + '%')
+            where_clauses.append(r"m.date::text LIKE %s ESCAPE '\'")
+            params.append(_escape_like(year) + '%')
 
         if track_conditions:
             cond_list = _to_list(track_conditions)
@@ -671,9 +680,9 @@ class RaceDB:
 
             meta_classes = [c.strip() for c in (db_class_arr or []) if c.strip()]
 
-            meeting_folder = os.path.basename(meeting_dir)
+            meeting_folder = os.path.basename(meeting_dir) if meeting_dir else ''
             session_filename = session_id
-            if session_id.startswith(meeting_folder + '_'):
+            if meeting_folder and session_id.startswith(meeting_folder + '_'):
                 session_filename = session_id[len(meeting_folder) + 1:]
 
             matched_class = None
@@ -828,16 +837,16 @@ class RaceDB:
             params.append(leagues_list)
 
         if date:
-            where_clauses.append('m.date::text LIKE %s')
-            params.append(date.replace('_', '-') + '%')
+            where_clauses.append(r"m.date::text LIKE %s ESCAPE '\'")
+            params.append(_escape_like(date.replace('_', '-')) + '%')
 
         if track:
             where_clauses.append('m.track_name = %s')
             params.append(track)
 
         if year:
-            where_clauses.append('m.date::text LIKE %s')
-            params.append(year + '%')
+            where_clauses.append(r"m.date::text LIKE %s ESCAPE '\'")
+            params.append(_escape_like(year) + '%')
 
         if track_conditions:
             cond_list = _to_list(track_conditions)
@@ -873,9 +882,9 @@ class RaceDB:
 
             meta_classes = [c.strip() for c in (db_class_arr or []) if c.strip()]
 
-            meeting_folder = os.path.basename(meeting_dir)
+            meeting_folder = os.path.basename(meeting_dir) if meeting_dir else ''
             session_filename = session_id
-            if session_id.startswith(meeting_folder + '_'):
+            if meeting_folder and session_id.startswith(meeting_folder + '_'):
                 session_filename = session_id[len(meeting_folder) + 1:]
 
             for c in meta_classes:
@@ -934,18 +943,23 @@ class RaceDB:
 
                 # Read track_name and aliases from the JSON file
                 filepath = os.path.join(tracks_dir, filename)
-                with open(filepath, 'r', encoding='utf-8') as f:
-                    track_data = json.load(f)
+                try:
+                    with open(filepath, 'r', encoding='utf-8') as f:
+                        track_data = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(track_data, dict):
+                    continue
 
-                    t_name = track_data.get('track_name')
-                    if t_name:
-                        mappings[t_name.lower().strip()] = base_name
+                t_name = track_data.get('track_name')
+                if t_name:
+                    mappings[t_name.lower().strip()] = base_name
 
-                    aliases_list = track_data.get('aliases', [])
-                    if isinstance(aliases_list, list):
-                        for alias in aliases_list:
-                            if isinstance(alias, str):
-                                mappings[alias.lower().strip()] = base_name
+                aliases_list = track_data.get('aliases', [])
+                if isinstance(aliases_list, list):
+                    for alias in aliases_list:
+                        if isinstance(alias, str):
+                            mappings[alias.lower().strip()] = base_name
 
         self._track_mappings = mappings
         return mappings
@@ -991,10 +1005,20 @@ class RaceDB:
     def check_media_file_permissions(self, filename: str, meeting_dir: str) -> None:
         """
         Validate that a media file is safe to serve.
-        Checks for directory traversal.
+        Checks for directory traversal and symlink escapes out of meeting_dir / base_dir.
         Raises ValueError if validation fails.
         """
         check_for_dir_traversal(filename)
+        try:
+            real_meeting = os.path.realpath(meeting_dir)
+            real_target = os.path.realpath(os.path.join(real_meeting, filename))
+            if (
+                not self._check_path_is_safe(real_target)
+                or os.path.commonpath([real_meeting, real_target]) != real_meeting
+            ):
+                raise ValueError(f'Security error: Media file {filename!r} resolves outside allowed directory.')
+        except (ValueError, OSError) as exc:
+            raise ValueError(f'Security error: Invalid media path {filename!r}.') from exc
 
     def has_telemetry(self, meeting_dir: str, session_id: str | None = None) -> bool:
         """
@@ -1063,6 +1087,8 @@ class RaceDB:
 
     def get_overlapping_videos(self, session_meta: RaceMetadata, session_data: pd.DataFrame) -> list[dict]:
         """Calculates overlapping videos and lap markers for a given session."""
+        if session_data.empty or 'Name' not in session_data.columns:
+            return []
         vdata = self.get_video_data(session_meta.meeting_dir)
         if not vdata:
             return []
@@ -1074,13 +1100,18 @@ class RaceDB:
         ).replace(tzinfo=bst_offset)
 
         # Load time corrections from time_correction.json
-        time_correction_map = {}
+        time_correction_map: dict[str, Any] = {}
         tc_file = os.path.join(session_meta.meeting_dir, 'time_correction.json')
         if os.path.exists(tc_file):
-            with open(tc_file, 'r') as f:
-                time_correction_map = json.load(f)
+            try:
+                with open(tc_file, 'r') as f:
+                    loaded_tc = json.load(f)
+                if isinstance(loaded_tc, dict):
+                    time_correction_map = loaded_tc
+            except (OSError, json.JSONDecodeError):
+                pass
 
-        time_correction = time_correction_map.get(session_meta.session_id, 0.0)
+        time_correction = float(time_correction_map.get(session_meta.session_id, 0.0) or 0.0)
         session_start += datetime.timedelta(seconds=time_correction)
 
         max_duration = 0.0
@@ -1096,6 +1127,10 @@ class RaceDB:
                 continue
             v_start = datetime.datetime.fromisoformat(vinfo['start'])
             v_end = datetime.datetime.fromisoformat(vinfo['end'])
+            if v_start.tzinfo is None:
+                v_start = v_start.replace(tzinfo=bst_offset)
+            if v_end.tzinfo is None:
+                v_end = v_end.replace(tzinfo=bst_offset)
 
             if v_start <= session_end and v_end >= session_start:
                 markers = []

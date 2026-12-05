@@ -16,6 +16,7 @@
 """Path-traversal and input-validation security tests for race_db.py."""
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -27,12 +28,14 @@ TESTDATA_DIR = os.path.join(os.path.dirname(__file__), '..', 'testdata', 'race_d
 def test_check_for_dir_traversal() -> None:
     check_for_dir_traversal(['valid_league', ['league1', 'league2'], ('a', 'b'), None])
 
-    for bad_input in (['../hidden'], ['/etc/passwd'], [['valid', '../invalid']], ['val1', 'val2', '../val3']):
+    for bad_input in (
+        ['../hidden'], ['/etc/passwd'], [['valid', '../invalid']], ['val1', 'val2', '../val3'], ['bad\x00name'],
+    ):
         with pytest.raises(ValueError, match='Security error'):
             check_for_dir_traversal(bad_input)
 
 
-def test_race_db_path_safety_and_query_traversal() -> None:
+def test_race_db_path_safety_and_query_traversal(tmp_path: Path) -> None:
     # Base dir containing '..' is canonicalized via realpath
     db = RaceDB(base_dir=os.path.join(TESTDATA_DIR, '..', 'race_db'), db_config={})
     assert '..' not in db.base_dir
@@ -55,3 +58,19 @@ def test_race_db_path_safety_and_query_traversal() -> None:
     db.check_media_file_permissions('safe_video.mp4', db.base_dir)
     with pytest.raises(ValueError, match='Security error'):
         db.check_media_file_permissions('../escape.mp4', db.base_dir)
+
+    outside = tmp_path / 'secret.json'
+    outside.write_text('{"secret": 1}', encoding='utf-8')
+    sym_root = tmp_path / 'db_root'
+    champ_dir = sym_root / 'fat_pro' / 'cadet'
+    champ_dir.mkdir(parents=True)
+    (champ_dir / 'championship_2026.json').symlink_to(outside)
+    sym_media = sym_root / 'meeting' / 'escape.mp4'
+    sym_media.parent.mkdir(parents=True)
+    sym_media.symlink_to(outside)
+
+    sym_db = RaceDB(base_dir=str(sym_root), db_config={})
+    assert sym_db.get_championship('fat_pro/nested', 'cadet', '2026') is None
+    assert sym_db.get_championship('fat_pro', 'cadet', '2026') is None
+    with pytest.raises(ValueError, match='Security error'):
+        sym_db.check_media_file_permissions('escape.mp4', str(sym_media.parent))

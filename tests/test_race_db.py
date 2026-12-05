@@ -70,6 +70,7 @@ def test_pure_helpers_and_metadata_properties() -> None:
     assert race_db._normalize_pos('1.0') == 1
     assert race_db._normalize_pos('DNS') == 'DNS'
     assert race_db._normalize_pos(float('nan')) == 999
+    assert race_db._normalize_pos(float('inf')) == 'inf'
 
     assert race_db._match_class('cadet_lw', ['cadet_lw'], []) is True
     assert race_db._match_class('cadet_lw', ['junior'], []) is False
@@ -113,6 +114,7 @@ def test_testdata_queries_and_metadata() -> None:
     assert {'2026-05-10', '2026-05-24'}.issubset(dates)
     assert len(db.list_meetings('piston_cup', year='2026')) > 0
     assert len(db.list_meetings('piston_cup', year='1980')) == 0
+    assert db.list_meetings('piston_cup', year='%') == []
     assert '2026' in db.list_years('piston_cup')
 
     cls = all_meetings[0][0]
@@ -164,6 +166,7 @@ def test_testdata_queries_and_metadata() -> None:
     res_driver = db.load(driver_names=drivers[0])
     assert not res_driver.empty and (res_driver['Name'] == drivers[0]).all()
     assert db.load(driver_names='Nonexistent Driver').empty
+    assert db.load(date='%').empty
 
 
 def test_racedb_init_guards_and_telemetry_skip(tmp_path: Path) -> None:
@@ -259,6 +262,16 @@ def test_overlapping_videos_markers_and_time_correction(tmp_path: Path) -> None:
     ]
     cross_markers = sorted(by_name['video_crossing.mp4']['markers'], key=lambda m: m['lap'])
     assert [(m['lap'], m['video_time']) for m in cross_markers] == [(1, 0.0), (2, 20.0)]
+    assert db.get_overlapping_videos(sessions[0], pd.DataFrame()) == []
+
+    # Naive video timestamps + corrupt time_correction.json must not crash
+    (tmp_path / 'meeting' / 'time_correction.json').write_text('{bad', encoding='utf-8')
+    (tmp_path / 'meeting' / 'video.json').write_text(
+        json.dumps({'naive.mp4': {'start': '2026-05-03T10:00:10', 'end': '2026-05-03T10:00:20'}}),
+        encoding='utf-8',
+    )
+    naive_videos = db.get_overlapping_videos(sessions[0], df)
+    assert len(naive_videos) == 1 and naive_videos[0]['filename'] == 'naive.mp4'
 
 
 def test_multi_class_and_condition_filtering(tmp_path: Path) -> None:
@@ -307,6 +320,7 @@ def test_race_db_track_mappings_and_championship(tmp_path: Path) -> None:
     )
     geojson_data = {'type': 'FeatureCollection', 'features': []}
     (tracks_dir / 'buckmore_park_2026.geojson').write_text(json.dumps(geojson_data), encoding='utf-8')
+    (tracks_dir / 'corrupt.json').write_text('{bad json', encoding='utf-8')
 
     champ_dir = tmp_path / 'fat_pro' / 'cadet'
     champ_dir.mkdir(parents=True)
