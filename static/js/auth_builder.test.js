@@ -1,40 +1,62 @@
-import { describe, it, expect } from 'vitest';
+/*
+ * Copyright 2026 Alexey Guseynov (kibergus). All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ * ==============================================================================
+ */
+
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { formatRedirectPath } from './auth_builder.js';
 
 describe('formatRedirectPath', () => {
-    it('strips https://brbrdb.brbrkitten.com prefix from full URLs', () => {
-        expect(formatRedirectPath('https://brbrdb.brbrkitten.com/gallery?league=rotax')).toBe('/gallery?league=rotax');
-        expect(formatRedirectPath('https://brbrdb.brbrkitten.com/about')).toBe('/about');
-        expect(formatRedirectPath('https://brbrdb.brbrkitten.com/')).toBe('/');
-        expect(formatRedirectPath('https://brbrdb.brbrkitten.com')).toBe('/');
+    afterEach(() => {
+        vi.unstubAllGlobals();
     });
 
-    it('strips http://brbrdb.brbrkitten.com prefix from full URLs', () => {
-        expect(formatRedirectPath('http://brbrdb.brbrkitten.com/gallery')).toBe('/gallery');
-        expect(formatRedirectPath('http://brbrdb.brbrkitten.com/')).toBe('/');
-        expect(formatRedirectPath('http://brbrdb.brbrkitten.com')).toBe('/');
+    it('strips production and configured origin prefixes across HTTPS/HTTP URLs', () => {
+        const cases = [
+            ['https://brbrdb.brbrkitten.com/gallery?league=rotax', undefined, '/gallery?league=rotax'],
+            ['https://brbrdb.brbrkitten.com/about', undefined, '/about'],
+            ['https://brbrdb.brbrkitten.com/', undefined, '/'],
+            ['https://brbrdb.brbrkitten.com', undefined, '/'],
+            ['http://brbrdb.brbrkitten.com/gallery', undefined, '/gallery'],
+            ['http://brbrdb.brbrkitten.com/', undefined, '/'],
+            ['http://brbrdb.brbrkitten.com', undefined, '/'],
+            ['http://localhost:5000/drivers', 'http://localhost:5000', '/drivers'],
+            ['http://localhost:5000/', 'http://localhost:5000/', '/'],
+            ['http://localhost:5000', 'http://localhost:5000', '/'],
+        ];
+        for (const [raw, origin, expected] of cases) {
+            expect(formatRedirectPath(raw, origin)).toBe(expected);
+        }
+
+        vi.stubGlobal('window', { location: { origin: 'http://localhost:5000/' } });
+        expect(formatRedirectPath('http://localhost:5000/drivers')).toBe('/drivers');
     });
 
-    it('strips current origin prefix if provided', () => {
-        expect(formatRedirectPath('http://localhost:5000/drivers', 'http://localhost:5000')).toBe('/drivers');
-        expect(formatRedirectPath('http://localhost:5000/', 'http://localhost:5000')).toBe('/');
-        expect(formatRedirectPath('http://localhost:5000', 'http://localhost:5000')).toBe('/');
-    });
-
-    it('handles relative paths and plain names', () => {
-        expect(formatRedirectPath('/gallery')).toBe('/gallery');
-        expect(formatRedirectPath('gallery')).toBe('/gallery');
-        expect(formatRedirectPath('/league?league=piston_cup')).toBe('/league?league=piston_cup');
-    });
-
-    it('handles empty or whitespace inputs', () => {
-        expect(formatRedirectPath('')).toBe('/');
-        expect(formatRedirectPath('   ')).toBe('/');
-        expect(formatRedirectPath(null)).toBe('/');
-        expect(formatRedirectPath(undefined)).toBe('/');
-    });
-
-    it('preserves external absolute URLs', () => {
-        expect(formatRedirectPath('https://example.com/external')).toBe('https://example.com/external');
+    it('handles relative paths, plain names, empty values, and external URLs', () => {
+        const cases = [
+            ['/gallery', '/gallery'],
+            ['gallery', '/gallery'],
+            ['/league?league=piston_cup', '/league?league=piston_cup'],
+            ['', '/'],
+            ['   ', '/'],
+            [null, '/'],
+            [undefined, '/'],
+            ['https://example.com/external', 'https://example.com/external'],
+        ];
+        for (const [raw, expected] of cases) {
+            expect(formatRedirectPath(raw)).toBe(expected);
+        }
     });
 });

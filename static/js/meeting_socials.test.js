@@ -15,10 +15,10 @@
  * ==============================================================================
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { reloadSocialPlot } from './meeting_socials.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { reloadSocialPlot, downloadAllPlots } from './meeting_socials.js';
 
-describe('meeting_socials.js reloadSocialPlot', () => {
+describe('meeting_socials.js', () => {
     let mockImg;
     let mockLoading;
     let mockGapInput;
@@ -28,28 +28,20 @@ describe('meeting_socials.js reloadSocialPlot', () => {
         mockImg = {
             id: 'social-img-1',
             src: 'https://example.com/plots/combined_plot.png?session=s1&aspect=4%3A5',
-            style: { display: 'block' }
+            style: { display: 'block' },
+            getAttribute: vi.fn(() => 'Heat 1 Plot')
         };
-        mockLoading = {
-            id: 'social-loading-1',
-            style: { display: 'none' }
-        };
-        mockGapInput = {
-            value: ''
-        };
-        mockViolinInput = {
-            value: ''
-        };
+        mockLoading = { id: 'social-loading-1', style: { display: 'none' } };
+        mockGapInput = { value: '' };
+        mockViolinInput = { value: '' };
 
         vi.stubGlobal('window', {
-            location: {
-                origin: 'https://example.com'
-            }
+            location: { origin: 'https://example.com' },
+            URL: { createObjectURL: vi.fn(() => 'blob:mock-url'), revokeObjectURL: vi.fn() }
         });
-
         vi.stubGlobal('document', {
             addEventListener: vi.fn(),
-            querySelectorAll: vi.fn().mockReturnValue([]),
+            querySelectorAll: vi.fn(() => []),
             getElementById: vi.fn((id) => {
                 if (id === 'social-img-1') return mockImg;
                 if (id === 'social-loading-1') return mockLoading;
@@ -63,16 +55,58 @@ describe('meeting_socials.js reloadSocialPlot', () => {
         });
     });
 
-    it('reloads plot with gap and violin override parameters when values are present', () => {
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+    });
+
+    it('reloads plot with override parameters and clears empty overrides', () => {
         mockGapInput.value = '10.5';
         mockViolinInput.value = '4.0';
 
         reloadSocialPlot(1);
-
         expect(mockImg.style.display).toBe('none');
         expect(mockLoading.style.display).toBe('flex');
         expect(mockImg.src).toContain('maxy=10.5');
         expect(mockImg.src).toContain('maxy_violin=4.0');
         expect(mockImg.src).toContain('aspect=4%3A5');
+
+        mockGapInput.value = '';
+        mockViolinInput.value = '';
+        reloadSocialPlot(1);
+        expect(mockImg.src).not.toContain('maxy=');
+        expect(mockImg.src).not.toContain('maxy_violin=');
+        expect(mockImg.src).toContain('session=s1');
+
+        expect(() => reloadSocialPlot(999)).not.toThrow();
+    });
+
+    it('downloads all plots while toggling button disabled state and cleaning up links', async () => {
+        vi.useFakeTimers();
+        const mockBtn = { disabled: false, style: { opacity: '1' }, textContent: 'Download All' };
+        const mockLink = { href: '', download: '', click: vi.fn() };
+        const body = { appendChild: vi.fn(), removeChild: vi.fn() };
+
+        vi.stubGlobal('document', {
+            ...document,
+            querySelectorAll: vi.fn(() => [mockImg]),
+            getElementById: vi.fn((id) => (id === 'download-all-btn' ? mockBtn : null)),
+            createElement: vi.fn(() => mockLink),
+            body
+        });
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ blob: async () => new Blob(['png']) }));
+
+        const promise = downloadAllPlots();
+        await vi.advanceTimersByTimeAsync(400);
+        await promise;
+
+        expect(mockLink.download).toBe('heat-1-plot.png');
+        expect(mockLink.click).toHaveBeenCalledTimes(1);
+        expect(body.appendChild).toHaveBeenCalledWith(mockLink);
+        expect(body.removeChild).toHaveBeenCalledWith(mockLink);
+        expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
+        expect(mockBtn.disabled).toBe(false);
+        expect(mockBtn.style.opacity).toBe('1');
+        expect(mockBtn.textContent).toBe('Download All');
     });
 });

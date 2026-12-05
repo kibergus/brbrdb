@@ -15,7 +15,7 @@
  * ==============================================================================
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TelemetryPlot } from './telemetry_plot.js';
 
 function createMockElement(tagName = 'div') {
@@ -29,38 +29,48 @@ function createMockElement(tagName = 'div') {
   };
 }
 
+function makeDeltaBlock(offset, scale, deltas) {
+  const buf = new ArrayBuffer(20 + deltas.length * 2);
+  const view = new DataView(buf);
+  view.setFloat64(0, offset, true);
+  view.setFloat64(8, scale, true);
+  view.setUint32(16, deltas.length, true);
+  const arr = new Int16Array(buf, 20, deltas.length);
+  deltas.forEach((v, idx) => { arr[idx] = v; });
+  return buf;
+}
+
+function concatBuffers(...buffers) {
+  const totalBytes = buffers.reduce((sum, b) => sum + b.byteLength, 0);
+  const out = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const buf of buffers) {
+    out.set(new Uint8Array(buf), pos);
+    pos += buf.byteLength;
+  }
+  return out.buffer;
+}
+
 describe('telemetry_plot.js', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    global.document = {
+    vi.stubGlobal('document', {
       createElement: (tag) => createMockElement(tag),
       querySelector: vi.fn().mockReturnValue(createMockElement()),
       head: { appendChild: vi.fn() }
-    };
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   describe('parseBinaryFloat64', () => {
-    it('correctly decodes single and multi-block delta-quantized binary buffer', () => {
-      // Block 1: 20-byte header + 3 Int16 values; Block 2: 20-byte header + 2 Int16 values
-      const b1Len = 20 + 6;
-      const b2Len = 20 + 4;
-      const buffer = new ArrayBuffer(b1Len + b2Len);
-      const view = new DataView(buffer);
-
-      view.setFloat64(0, 50.0, true);
-      view.setFloat64(8, 0.5, true);
-      view.setUint32(16, 3, true);
-      const deltas1 = new Int16Array(buffer, 20, 3);
-      deltas1[0] = 2;   // 50 + 2*0.5 = 51.0
-      deltas1[1] = 4;   // 50 + (2+4)*0.5 = 53.0
-      deltas1[2] = -32768; // sentinel for null
-
-      view.setFloat64(b1Len, 200.0, true);
-      view.setFloat64(b1Len + 8, 0.25, true);
-      view.setUint32(b1Len + 16, 2, true);
-      const deltas2 = new Int16Array(buffer, b1Len + 20, 2);
-      deltas2[0] = 0;   // 200.0
-      deltas2[1] = 8;   // 200.0 + 8*0.25 = 202.0
+    it('decodes single and multi-block delta buffers including null sentinels', () => {
+      const buffer = concatBuffers(
+        makeDeltaBlock(50.0, 0.5, [2, 4, -32768]),
+        makeDeltaBlock(200.0, 0.25, [0, 8])
+      );
 
       const decoded = TelemetryPlot.parseBinaryFloat64(buffer);
       expect(decoded.length).toBe(5);
@@ -70,14 +80,29 @@ describe('telemetry_plot.js', () => {
       expect(decoded[3]).toBeCloseTo(200.0);
       expect(decoded[4]).toBeCloseTo(202.0);
     });
+
+    it('returns empty array for null or short buffers', () => {
+      expect(TelemetryPlot.parseBinaryFloat64(null)).toEqual([]);
+      expect(TelemetryPlot.parseBinaryFloat64(new ArrayBuffer(12))).toEqual([]);
+    });
+  });
+
+  describe('fetchChannel', () => {
+    it('marks HTTP 401 and 403 errors with isAuthError', async () => {
+      for (const status of [401, 403]) {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status }));
+        await expect(
+          TelemetryPlot.fetchChannel({ track: 'Clay Pigeon', date: '2026-08-21' }, 's1.csv', 'Speed')
+        ).rejects.toMatchObject({ status, isAuthError: true });
+      }
+    });
   });
 
   describe('render configuration', () => {
     it('sets 2x height, dragmode pan, fixedrange on y-axes, and scrollZoom', async () => {
       const container = createMockElement('div');
-      global.Plotly = {
-        newPlot: vi.fn().mockResolvedValue({})
-      };
+      const newPlot = vi.fn().mockResolvedValue({});
+      vi.stubGlobal('Plotly', { newPlot });
 
       const mockSessionMeta = [{
         session_id: '18_09_practice',
@@ -88,33 +113,13 @@ describe('telemetry_plot.js', () => {
         ]
       }];
 
-      // Mock fetch responses: first for telemetry metadata, then binary channels
-      global.fetch = vi.fn().mockImplementation((url) => {
+      const channelBuf = makeDeltaBlock(0.0, 1.0, [400, 50, 50, 50, 50]);
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((url) => {
         if (url.includes('/api/telemetry?')) {
-          return Promise.resolve({
-            ok: true,
-            status: 200,
-            json: async () => mockSessionMeta
-          });
+          return Promise.resolve({ ok: true, status: 200, json: async () => mockSessionMeta });
         }
-        // Channel binary data (20-byte block header + 5 Int16 values)
-        const buf = new ArrayBuffer(20 + 10);
-        const view = new DataView(buf);
-        view.setFloat64(0, 0.0, true);
-        view.setFloat64(8, 1.0, true);
-        view.setUint32(16, 5, true);
-        const int16s = new Int16Array(buf, 20, 5);
-        int16s[0] = 400;
-        int16s[1] = 50;
-        int16s[2] = 50;
-        int16s[3] = 50;
-        int16s[4] = 50;
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          arrayBuffer: async () => buf
-        });
-      });
+        return Promise.resolve({ ok: true, status: 200, arrayBuffer: async () => channelBuf });
+      }));
 
       await TelemetryPlot.render(container, {
         league: 'kartsim',
@@ -128,31 +133,20 @@ describe('telemetry_plot.js', () => {
         channels: ['Speed', 'Throttle', 'Brake', 'Steering Angle', 'Delta Time']
       });
 
-      expect(global.Plotly.newPlot).toHaveBeenCalled();
-      const [elem, traces, layout, config] = global.Plotly.newPlot.mock.calls[0];
+      expect(newPlot).toHaveBeenCalled();
+      const [, , layout, config] = newPlot.mock.calls[0];
 
-      // 1. Verify height is at least 1000px (2x higher for 5 channels)
       expect(layout.height).toBeGreaterThanOrEqual(1000);
-
-      // 2. Verify dragmode is 'pan' for horizontal dragging
       expect(layout.dragmode).toBe('pan');
-
-      // 3. Verify X-axis has fixedrange false (allows horizontal panning & zooming)
       expect(layout.xaxis.fixedrange).toBe(false);
+      for (const axisKey of ['yaxis', 'yaxis2', 'yaxis3', 'yaxis4', 'yaxis5']) {
+        expect(layout[axisKey].fixedrange).toBe(true);
+      }
 
-      // 4. Verify all Y-axes have fixedrange true (locks Y-axis so drag and wheel only operate on X)
-      expect(layout.yaxis.fixedrange).toBe(true);
-      expect(layout.yaxis2.fixedrange).toBe(true);
-      expect(layout.yaxis3.fixedrange).toBe(true);
-      expect(layout.yaxis4.fixedrange).toBe(true);
-      expect(layout.yaxis5.fixedrange).toBe(true);
-
-      // 5. Verify scrollZoom is enabled in config for mouse wheel x-zoom
       expect(config.scrollZoom).toBe(true);
       expect(config.displayModeBar).toBe(false);
       expect(config.responsive).toBe(true);
 
-      // 6. Verify yaxis labels include units of measurement and Brake/Throttle are scaled 0-100%
       expect(layout.yaxis.title.text).toBe('Speed (km/h)');
       expect(layout.yaxis2.title.text).toBe('Throttle (%)');
       expect(layout.yaxis2.range).toEqual([0, 100]);

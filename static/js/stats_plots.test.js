@@ -15,8 +15,15 @@
  * ==============================================================================
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { StatsPlot, TrackMinimap, generateMinimapSvg } from './stats_plots.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import {
+  getRedThreshold,
+  getTurnDiffColor,
+  computeGroupBTurnDiffs,
+  StatsPlot,
+  TrackMinimap,
+  generateMinimapSvg
+} from './stats_plots.js';
 
 function createMockElement(tagName = 'div') {
   return {
@@ -29,21 +36,59 @@ function createMockElement(tagName = 'div') {
   };
 }
 
-describe('stats_plots.js building bricks', () => {
+function stubFetch(trackData, sessions = []) {
+  vi.stubGlobal('fetch', vi.fn().mockImplementation((url) => {
+    if (url.includes('/api/track_data')) return Promise.resolve({ ok: true, json: async () => trackData });
+    if (url.includes('/api/telemetry')) return Promise.resolve({ ok: true, json: async () => sessions });
+    return Promise.reject(new Error(`Unknown URL ${url}`));
+  }));
+}
+
+describe('stats_plots.js', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    global.document = {
+    vi.stubGlobal('document', {
       createElement: (tag) => createMockElement(tag),
       querySelector: vi.fn().mockReturnValue(createMockElement()),
       head: { appendChild: vi.fn() }
-    };
+    });
   });
 
-  describe('TrackMinimap.render', () => {
-    it('renders SVG minimap with highlighted turn and centerline paths', async () => {
-      const container = createMockElement('div');
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
-      const mockTrackData = {
+  describe('color scale and turn diff utilities', () => {
+    it('computes power-of-two red thresholds and green-yellow-red diff colors', () => {
+      expect(getRedThreshold(0)).toBe(0.5);
+      expect(getRedThreshold(0.5)).toBe(0.5);
+      expect(getRedThreshold(0.6)).toBe(1);
+      expect(getRedThreshold(1.5)).toBe(2);
+
+      expect(getTurnDiffColor(0, 1.0)).toBe('#22c55e');
+      expect(getTurnDiffColor(-1, 1.0)).toBe('#22c55e');
+      expect(getTurnDiffColor(0.5, 1.0)).toBe('#eab308');
+      expect(getTurnDiffColor(2.0, 1.0)).toBe('#ef4444');
+    });
+
+    it('computes mean minus min turn diffs for valid Group B laps while filtering >2s outliers', () => {
+      const laps = [
+        { group: 'A', is_valid: true, turn_times: [9.0, 14.0] },
+        { group: 'B', is_valid: false, turn_times: [5.0, 5.0] },
+        { group: 'B', is_valid: true, turn_times: [10.0, 14.0] },
+        { group: 'B', is_valid: true, turn_times: [10.4, 17.5] }
+      ];
+      const diffs = computeGroupBTurnDiffs(laps, 2);
+      expect(diffs[0]).toBeCloseTo(0.2);
+      expect(diffs[1]).toBe(0);
+      expect(computeGroupBTurnDiffs([], 2)).toEqual([0, 0]);
+    });
+  });
+
+  describe('TrackMinimap and generateMinimapSvg', () => {
+    it('renders SVG minimap with highlighted turn and handles missing geometry', async () => {
+      const container = createMockElement('div');
+      stubFetch({
         lap_length: 893.0,
         center_line: [
           { lat: 51.442, lon: -3.484, dist: 0 },
@@ -55,11 +100,6 @@ describe('stats_plots.js building bricks', () => {
           { name: '1', start: 50, end: 120, apex: [85] },
           { name: 'The Dell', start: 553, end: 645, apex: [577, 602, 629] }
         ]
-      };
-
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => mockTrackData
       });
 
       await TrackMinimap.render(container, {
@@ -73,21 +113,15 @@ describe('stats_plots.js building bricks', () => {
       expect(container.innerHTML).toContain('minimap-centerlines');
       expect(container.innerHTML).toContain('minimap-underlines');
       expect(container.innerHTML).toContain('stroke="#10b981"');
+
+      const emptyContainer = createMockElement('div');
+      stubFetch({ center_line: [], turns: [] });
+      await TrackMinimap.render(emptyContainer, { track: 'UnknownTrack' });
+      expect(emptyContainer.innerHTML).toContain('No track geometry available');
     });
 
-    it('handles missing track geometry gracefully', async () => {
-      const container = createMockElement('div');
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ center_line: [], turns: [] })
-      });
-
-      await TrackMinimap.render(container, { track: 'UnknownTrack' });
-      expect(container.innerHTML).toContain('No track geometry available');
-    });
-
-    it('uses normalized viewBox and font size independent of track aspect ratio', () => {
-      const compactTrack = {
+    it('uses normalized viewBox/stroke and highlights turns by 0-indexed turn_index', () => {
+      const compactSvg = generateMinimapSvg({
         lap_length: 1000,
         turns: [{ name: 'T1', start: 100, end: 200, apex: [150] }],
         center_line: [
@@ -95,29 +129,23 @@ describe('stats_plots.js building bricks', () => {
           { lat: 51.002, lon: 0.003, dist: 500 },
           { lat: 51.0, lon: 0.0, dist: 1000 }
         ]
-      };
-      const elongatedTrack = {
+      });
+      const elongatedSvg = generateMinimapSvg({
         lap_length: 1000,
         turns: [{ name: 'T1', start: 100, end: 200, apex: [150] }],
         center_line: [
           { lat: 51.0, lon: 0.0, dist: 0 },
-          { lat: 51.010, lon: 0.001, dist: 500 },
+          { lat: 51.01, lon: 0.001, dist: 500 },
           { lat: 51.0, lon: 0.0, dist: 1000 }
         ]
-      };
+      });
 
-      const compactSvg = generateMinimapSvg(compactTrack);
-      const elongatedSvg = generateMinimapSvg(elongatedTrack);
+      for (const svg of [compactSvg, elongatedSvg]) {
+        expect(svg).toContain('viewBox="0 0 320 320"');
+        expect(svg).toContain('font-size="14"');
+        expect(svg).toContain('stroke-width="4.5"');
+      }
 
-      expect(compactSvg).toContain('viewBox="0 0 320 320"');
-      expect(elongatedSvg).toContain('viewBox="0 0 320 320"');
-      expect(compactSvg).toContain('font-size="14"');
-      expect(elongatedSvg).toContain('font-size="14"');
-      expect(compactSvg).toContain('stroke-width="4.5"');
-      expect(elongatedSvg).toContain('stroke-width="4.5"');
-    });
-
-    it('highlights turns using 0-indexed numeric highlight_turn', () => {
       const trackData = {
         lap_length: 1000,
         turns: [
@@ -130,7 +158,6 @@ describe('stats_plots.js building bricks', () => {
           { lat: 51.0, lon: 0.0, dist: 1000 }
         ]
       };
-
       const svgTurn0 = generateMinimapSvg(trackData, { highlight_turn: 0, highlight_color: '#10b981' });
       expect(svgTurn0).toMatch(/fill="#10b981"[^>]*>Turn A</);
       expect(svgTurn0).toMatch(/fill="#e2e8f0"[^>]*>Turn B</);
@@ -142,17 +169,18 @@ describe('stats_plots.js building bricks', () => {
   });
 
   describe('StatsPlot.renderTurnViolin', () => {
-    it('fetches real telemetry sessions, extracts valid turn times, and calls Plotly.newPlot', async () => {
+    it('extracts valid turn times, separates >2.0s outliers, and supports numeric turn_index', async () => {
       const container = createMockElement('div');
-
-      const mockTrackData = {
+      const twoTurnTrack = {
         turns: [
           { name: 'The Hook', start: 46, end: 167 },
           { name: 'The Dell', start: 553, end: 645 }
         ]
       };
+      const newPlot = vi.fn().mockResolvedValue({});
+      vi.stubGlobal('Plotly', { newPlot });
 
-      const mockSessions = [
+      stubFetch(twoTurnTrack, [
         {
           session_id: 'qualifying_sess',
           session_name: 'Qualifying',
@@ -165,25 +193,9 @@ describe('stats_plots.js building bricks', () => {
         {
           session_id: 'practice_sess',
           session_name: 'Practice',
-          laps: [
-            { lap_num: 5, is_valid: true, turn_times: [10.9, 14.471] }
-          ]
+          laps: [{ lap_num: 5, is_valid: true, turn_times: [10.9, 14.471] }]
         }
-      ];
-
-      global.fetch = vi.fn().mockImplementation((url) => {
-        if (url.includes('/api/track_data')) {
-          return Promise.resolve({ ok: true, json: async () => mockTrackData });
-        }
-        if (url.includes('/api/telemetry')) {
-          return Promise.resolve({ ok: true, json: async () => mockSessions });
-        }
-        return Promise.reject(new Error('Unknown URL ' + url));
-      });
-
-      global.Plotly = {
-        newPlot: vi.fn().mockResolvedValue({})
-      };
+      ]);
 
       await StatsPlot.renderTurnViolin(container, {
         track: 'Llandow',
@@ -191,93 +203,43 @@ describe('stats_plots.js building bricks', () => {
         league: 'club100_south',
         class_name: 'cadet_lw',
         turn_name: 'The Dell',
-        highlight_laps: [
-          { session_id: 'qualifying_sess', lap: 11, label: 'Benchmark', color: '#10b981' }
-        ]
+        highlight_laps: [{ session_id: 'qualifying_sess', lap: 11, label: 'Benchmark', color: '#10b981' }]
       });
 
-      expect(global.Plotly.newPlot).toHaveBeenCalled();
-      const args = global.Plotly.newPlot.mock.calls[0];
-      const traces = args[1];
-      const layout = args[2];
-      expect(traces).toHaveLength(1);
-      expect(traces[0].type).toBe('violin');
-      // Should contain 3 valid laps (14.075, 14.232, 14.471), excluding lap 1
-      expect(traces[0].y).toHaveLength(3);
-      expect(traces[0].y).toContain(14.075);
-      expect(traces[0].y).toContain(14.232);
-      expect(traces[0].y).toContain(14.471);
-      // yaxis should be bounded to 2 seconds from min
-      expect(layout.yaxis.range[1]).toBeCloseTo(14.075 + 2.12, 1);
-    });
+      const [, violinTraces, violinLayout] = newPlot.mock.calls[0];
+      expect(violinTraces).toHaveLength(1);
+      expect(violinTraces[0].type).toBe('violin');
+      expect(violinTraces[0].y).toEqual([14.075, 14.232, 14.471]);
+      expect(violinLayout.yaxis.range[1]).toBeCloseTo(14.075 + 2.12, 1);
 
-    it('separates outliers (> 2.0s gap) into a scatter dot trace above the 2s line', async () => {
-      const container = createMockElement('div');
-      const mockTrackData = { turns: [{ name: 'The Dell', start: 500, end: 600 }] };
-      const mockSessions = [{
+      stubFetch({ turns: [{ name: 'The Dell', start: 500, end: 600 }] }, [{
         session_id: 's1',
         laps: [
           { lap_num: 1, is_valid: true, turn_times: [14.0] },
           { lap_num: 2, is_valid: true, turn_times: [15.5] },
-          { lap_num: 3, is_valid: true, turn_times: [18.2] } // outlier (+4.2s)
+          { lap_num: 3, is_valid: true, turn_times: [18.2] }
         ]
-      }];
+      }]);
+      await StatsPlot.renderTurnViolin(container, { track: 'Llandow', date: '2026-08-02', turn_name: 'The Dell' });
+      const [, outlierTraces] = newPlot.mock.calls[1];
+      expect(outlierTraces).toHaveLength(2);
+      expect(outlierTraces[0]).toMatchObject({ type: 'violin', y: [14.0, 15.5] });
+      expect(outlierTraces[1].type).toBe('scatter');
+      expect(outlierTraces[1].y[0]).toBeCloseTo(16.06, 2);
+      expect(outlierTraces[1].text[0]).toContain('Outlier: +4.200s');
 
-      global.fetch = vi.fn().mockImplementation((url) => {
-        if (url.includes('/api/track_data')) return Promise.resolve({ ok: true, json: async () => mockTrackData });
-        if (url.includes('/api/telemetry')) return Promise.resolve({ ok: true, json: async () => mockSessions });
-        return Promise.reject(new Error('Unknown URL'));
-      });
-
-      global.Plotly = { newPlot: vi.fn().mockResolvedValue({}) };
-
-      await StatsPlot.renderTurnViolin(container, {
-        track: 'Llandow',
-        date: '2026-08-02',
-        turn_name: 'The Dell'
-      });
-
-      expect(global.Plotly.newPlot).toHaveBeenCalled();
-      const args = global.Plotly.newPlot.mock.calls[0];
-      const traces = args[1];
-      expect(traces).toHaveLength(2);
-      // Main violin has in-range (14.0 and 15.5)
-      expect(traces[0].type).toBe('violin');
-      expect(traces[0].y).toEqual([14.0, 15.5]);
-      // Outlier trace has 18.2 plotted at y = 14.0 + 2.06
-      expect(traces[1].type).toBe('scatter');
-      expect(traces[1].y[0]).toBeCloseTo(16.06, 2);
-      expect(traces[1].text[0]).toContain('Outlier: +4.200s');
-    });
-
-    it('selects turns using 0-indexed numeric turn_index (0 and 1)', async () => {
-      const container = createMockElement('div');
-      const mockTrackData = {
-        turns: [
-          { name: 'The Hook', start: 46, end: 167 },
-          { name: 'The Dell', start: 553, end: 645 }
-        ]
-      };
-      const mockSessions = [{
+      stubFetch(twoTurnTrack, [{
         session_id: 's1',
         laps: [
           { lap_num: 1, is_valid: true, turn_times: [10.4, 14.1] },
           { lap_num: 2, is_valid: true, turn_times: [10.6, 14.3] }
         ]
-      }];
-
-      global.fetch = vi.fn().mockImplementation((url) => {
-        if (url.includes('/api/track_data')) return Promise.resolve({ ok: true, json: async () => mockTrackData });
-        if (url.includes('/api/telemetry')) return Promise.resolve({ ok: true, json: async () => mockSessions });
-        return Promise.reject(new Error('Unknown URL'));
-      });
-      global.Plotly = { newPlot: vi.fn().mockResolvedValue({}) };
-
+      }]);
       await StatsPlot.renderTurnViolin(container, { track: 'Llandow', date: '2026-08-02', turn_index: 0 });
-      expect(global.Plotly.newPlot.mock.calls[0][1][0].y).toEqual([10.4, 10.6]);
+      expect(newPlot.mock.calls[2][1][0].y).toEqual([10.4, 10.6]);
 
       await StatsPlot.renderTurnViolin(container, { track: 'Llandow', date: '2026-08-02', turn_index: 1 });
-      expect(global.Plotly.newPlot.mock.calls[1][1][0].y).toEqual([14.1, 14.3]);
+      expect(newPlot.mock.calls[3][1][0].y).toEqual([14.1, 14.3]);
     });
   });
 });
