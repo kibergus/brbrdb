@@ -19,8 +19,8 @@ Report Format Specification:
 ============================
 Telemetry reports are saved as HTML files (e.g. in ``data/reports/<report_name>.html``
 or ``reports/<report_name>.html``). Each report file consists of two main parts:
-1. A structured metadata/state header block (formatted as a leading HTML comment
-   ``<!-- { ... } -->`` or frontmatter ``--- { ... } ---``).
+1. A leading HTML comment JSON header block at the top of the file:
+   ``<!-- { ... } -->``.
 2. The HTML body content rendered inside the dedicated "Report" tab in the right panel.
 
 Header Fields:
@@ -144,7 +144,8 @@ from typing import Any, Tuple
 from database import config
 
 # Primary and fallback reports directories
-REPORTS_DIR = os.path.join(config.get('data_dir', ''), 'reports')
+_DATA_DIR = (config.get('data_dir') or '').strip()
+REPORTS_DIR = os.path.join(_DATA_DIR, 'reports') if _DATA_DIR else ''
 WORKSPACE_REPORTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reports')
 
 
@@ -153,6 +154,9 @@ def resolve_report_path(report_name: str, reports_dir: str | None = None) -> str
 
     Prevents directory traversal attacks.
     """
+    if not report_name or '\x00' in report_name:
+        return None
+
     search_dirs = []
     if reports_dir:
         search_dirs.append(reports_dir)
@@ -169,10 +173,12 @@ def resolve_report_path(report_name: str, reports_dir: str | None = None) -> str
     for base_dir in search_dirs:
         real_base = os.path.realpath(base_dir)
         for cand in candidates:
-            target_path = os.path.realpath(os.path.join(base_dir, cand))
-            if target_path == real_base or target_path.startswith(real_base + os.sep):
-                if os.path.isfile(target_path):
+            try:
+                target_path = os.path.realpath(os.path.join(base_dir, cand))
+                if os.path.commonpath([real_base, target_path]) == real_base and os.path.isfile(target_path):
                     return target_path
+            except ValueError:
+                continue
 
     return None
 
@@ -180,69 +186,22 @@ def resolve_report_path(report_name: str, reports_dir: str | None = None) -> str
 def parse_report_content(raw_content: str) -> Tuple[dict[str, Any], dict[str, Any], str]:
     """Parse raw report file text into (metadata, state, body_html).
 
-    Supports:
-    1. Leading HTML comment with JSON: <!-- { ... } -->
-    2. Leading frontmatter: --- { ... } ---
-    3. <script type="application/json" id="telemetry-report-data"> tag
-    4. Plain HTML body fallback
+    Expects a leading HTML comment containing a JSON object (``<!-- { ... } -->``)
+    at the top of the file; otherwise returns empty metadata/state and the raw HTML body.
     """
     metadata: dict[str, Any] = {}
     body_html = raw_content
 
-    # 1. Check for leading HTML comment <!-- { ... } -->
-    comment_match = re.match(r'^\s*<!--\s*(?:telemetry_report\s*)?(\{.*?\})\s*-->', raw_content, re.DOTALL)
+    comment_match = re.match(r'^\s*<!--\s*(\{.*?\})\s*-->', raw_content, re.DOTALL)
     if comment_match:
         try:
             parsed = json.loads(comment_match.group(1))
             if isinstance(parsed, dict):
                 metadata = parsed
                 body_html = raw_content[comment_match.end():].strip()
-        except Exception:
+        except ValueError:
             pass
 
-    # 2. Check for frontmatter --- ... --- if not already parsed
-    if not metadata:
-        fm_match = re.match(r'^\s*---\s*\n(.*?)\n---\s*\n', raw_content, re.DOTALL)
-        if fm_match:
-            try:
-                parsed = json.loads(fm_match.group(1).strip())
-                if isinstance(parsed, dict):
-                    metadata = parsed
-                    body_html = raw_content[fm_match.end():].strip()
-            except Exception:
-                pass
-
-    # 4. Check for embedded script tag
-    if not metadata:
-        script_match = re.search(
-            r'<script\s+type=["\']application/json["\']\s+id=["\']telemetry-report-data["\']\s*>(.*?)</script>',
-            raw_content,
-            re.DOTALL
-        )
-        if script_match:
-            try:
-                parsed = json.loads(script_match.group(1).strip())
-                if isinstance(parsed, dict):
-                    metadata = parsed
-            except Exception:
-                pass
-
-    # 5. Check for any HTML comment with JSON (e.g. inside <head> or preceded by <!DOCTYPE html>)
-    if not metadata:
-        comment_search = re.search(r'<!--\s*(?:telemetry_report\s*)?(\{.*?\})\s*-->', raw_content, re.DOTALL)
-        if comment_search:
-            try:
-                parsed = json.loads(comment_search.group(1))
-                if isinstance(parsed, dict):
-                    metadata = parsed
-                    body_html = (
-                        raw_content[:comment_search.start()] +
-                        raw_content[comment_search.end():]
-                    ).strip()
-            except Exception:
-                pass
-
-    # Normalize state dict
     state_val = metadata.get('state')
     state = state_val if isinstance(state_val, dict) else {}
 
@@ -284,6 +243,14 @@ def validate_report_content(content: str) -> dict[str, Any]:
         )
 
     sessions_val = meta.get('sessions')
+    if sessions_val is not None:
+        if not isinstance(sessions_val, list):
+            raise ValueError("Report metadata 'sessions' must be a list.")
+        if len(sessions_val) > 0 and not all(
+            (isinstance(item, str) and bool(item.strip())) or (isinstance(item, dict) and len(item) > 0)
+            for item in sessions_val
+        ):
+            raise ValueError("Report metadata 'sessions' entries must be non-empty strings or dicts.")
     has_sessions = isinstance(sessions_val, list) and len(sessions_val) > 0
     league = meta.get('league')
     class_name = meta.get('class_name') or meta.get('class')

@@ -179,12 +179,18 @@ def parse_session_start_datetime(
 
     # 1. Naive minute resolution: YYYY-MM-DD HH:MM
     if _NAIVE_MINUTE_RE.match(s):
-        dt = datetime.datetime.fromisoformat(s)
+        try:
+            dt = datetime.datetime.fromisoformat(s)
+        except ValueError:
+            raise ValueError(INVALID_FORMAT_MESSAGE) from None
         return dt.replace(microsecond=0), False
 
     # 2. Naive seconds: YYYY-MM-DD HH:MM:SS[.fff]
     if _NAIVE_SECONDS_RE.match(s):
-        dt = datetime.datetime.fromisoformat(s)
+        try:
+            dt = datetime.datetime.fromisoformat(s)
+        except ValueError:
+            raise ValueError(INVALID_FORMAT_MESSAGE) from None
         return dt.replace(microsecond=0), True
 
     # 3. Aware ISO 8601: YYYY-MM-DDTHH:MM[:SS[.fff]](Z|offset)

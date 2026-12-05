@@ -94,9 +94,13 @@ def test_track_timezone_and_tolerant_parser(caplog: pytest.LogCaptureFixture) ->
 
 
 def test_invalid_input_error() -> None:
-    for bad_input in ('garbage', '2026/05/10 14:30', '2026-05-10', '14:30:00', '', '2026-05-10T14:30', 12345):
+    bad_inputs: tuple[Any, ...] = (
+        'garbage', '2026/05/10 14:30', '2026-05-10', '14:30:00', '',
+        '2026-05-10T14:30', '2026-02-30 14:30', '2026-13-01 10:00:00', 12345,
+    )
+    for bad_input in bad_inputs:
         with pytest.raises(ValueError, match='Invalid session_start_datetime format'):
-            session_time.parse_session_start_datetime(bad_input)  # type: ignore[arg-type]
+            session_time.parse_session_start_datetime(bad_input)
 
 
 def test_overwrite_rule() -> None:
