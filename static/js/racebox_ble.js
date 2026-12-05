@@ -115,6 +115,8 @@ export class RaceBoxStreamParser {
         let uint8;
         if (chunk instanceof Uint8Array) {
             uint8 = chunk;
+        } else if (chunk instanceof ArrayBuffer) {
+            uint8 = new Uint8Array(chunk);
         } else if (chunk && chunk.buffer instanceof ArrayBuffer) {
             uint8 = new Uint8Array(chunk.buffer, chunk.byteOffset || 0, chunk.byteLength);
         } else if (Array.isArray(chunk)) {
@@ -234,9 +236,10 @@ export function decodeRecord(payload) {
     let dt = null;
     let timestampMs = iTow;
     if (year >= 2020 && year <= 2040 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        const ms = Math.floor(Math.max(0, nano) / 1000000);
-        dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
-        timestampMs = dt.getTime();
+        const baseMs = Date.UTC(year, month - 1, day, hour, minute, second);
+        const dtMs = baseMs + Math.round(nano / 1000000);
+        dt = new Date(dtMs);
+        timestampMs = dtMs;
     }
 
     return {
@@ -490,6 +493,7 @@ export function findMatchingSessionIndex(sessions, targetDateStr, targetTimeStr)
         const [h, m] = timeClean.split(':').map(Number);
         const [year, month, day] = targetDateStr.split('-').map(Number);
         targetMs = Date.UTC(year, month - 1, day, h || 0, m || 0);
+        if (!Number.isFinite(targetMs)) return 0;
     } catch {
         return 0;
     }

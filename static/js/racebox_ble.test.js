@@ -129,6 +129,11 @@ describe('racebox_ble.js', () => {
             const pkt2 = encodeMessage(0xFF, 0x03, new Uint8Array([2, 3]));
             const batched = parser.feed(new Uint8Array([...pkt1, ...pkt2]));
             expect(batched.map(p => p.msgId)).toEqual([0x02, 0x03]);
+
+            const rawArrayBuf = encodeMessage(0xFF, 0x02, new Uint8Array([7])).buffer;
+            const fromAb = parser.feed(rawArrayBuf);
+            expect(fromAb).toHaveLength(1);
+            expect(Array.from(fromAb[0].payload)).toEqual([7]);
         });
 
         it('skips garbage/corrupted packets and clears partial state on reset()', () => {
@@ -170,6 +175,9 @@ describe('racebox_ble.js', () => {
             expect(pt.batteryVolts).toBeCloseTo(4.1, 1);
             expect(pt.numSvs).toBe(16);
             expect(pt.dateTime.toISOString()).toBe('2026-09-12T11:02:15.500Z');
+
+            const ptNegNano = decodeRecord(createSampleRecordPayload({ nano: -5000000 }));
+            expect(ptNegNano.dateTime.toISOString()).toBe('2026-09-12T11:02:14.995Z');
 
             expect(decodeRecord(new Uint8Array(79))).toBeNull();
         });
@@ -258,6 +266,7 @@ describe('racebox_ble.js', () => {
             { id: 3, startTime: new Date(Date.UTC(2026, 8, 12, 14, 0, 0)) }
         ];
         expect(findMatchingSessionIndex(sessions, '2026-09-12', '11:02')).toBe(1);
+        expect(findMatchingSessionIndex(sessions, 'bad-date', '11:02')).toBe(0);
         expect(findMatchingSessionIndex([{ id: 1, startTime: new Date() }], '2026-09-12', '11:02')).toBe(0);
         expect(findMatchingSessionIndex([], '2026-09-12', '11:02')).toBe(-1);
 

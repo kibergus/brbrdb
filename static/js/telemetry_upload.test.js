@@ -94,6 +94,10 @@ describe('telemetry_upload.js', () => {
             .toThrow(/Missing required session metadata: class_name/);
         expect(() => buildRaceToolsPayload(testSessionMeta, '', 'Record,Time'))
             .toThrow(/Driver name is required/);
+        expect(() => buildRaceToolsPayload(testSessionMeta, 'Evil\nHeader,X', 'Record,Time'))
+            .toThrow(/Invalid newline in driver name/);
+        expect(() => buildRaceToolsPayload({ ...testSessionMeta, session_id: 'bad\r\nid' }, 'Test Driver', 'Record,Time'))
+            .toThrow(/Invalid newline in metadata field: session_id/);
         expect(() => buildRaceToolsPayload(testSessionMeta, 'Test Driver', ''))
             .toThrow(/Telemetry data is required/);
     });
@@ -219,9 +223,23 @@ describe('telemetry_upload.js', () => {
             const decodedEos = decodeBrt1Stream(eosStream);
             expect(decodedEos.records).toHaveLength(2);
             expect(decodedEos.records[1].Speed).toBeCloseTo(15.5, 2);
+
+            // Large jump exceeding int16 range triggers lossless BASELINE keyframe instead of clamping
+            const jumpStream = encodeBrt1Stream(
+                testSessionMeta,
+                [{ name: 'Time', scale: 0.001 }, { name: 'Speed', scale: 0.001 }],
+                [{ Time: 0.0, Speed: 10.0 }, { Time: 0.01, Speed: 100.0 }]
+            );
+            const decodedJump = decodeBrt1Stream(jumpStream);
+            expect(decodedJump.records[1].Speed).toBeCloseTo(100.0, 3);
         });
 
-        it('rejects truncated streams, bad magic headers, and unknown chunk types', () => {
+        it('rejects truncated streams, invalid scales, zero-channel deltas, bad magic, and unknown chunk types', () => {
+            expect(() => encodeBrt1Stream(
+                testSessionMeta,
+                [{ name: 'Time', scale: 0 }],
+                [{ Time: 0.0 }]
+            )).toThrow(/Invalid scale/);
             expect(() => decodeBrt1Stream(new Uint8Array([4, 0]))).toThrow(/Truncated BRT1 stream/);
             expect(() => decodeBrt1Stream(new Uint8Array([4, 0, 1, 0x42, 0x52, 0x54, 0x31, 10, 0, 2, 0x7b])))
                 .toThrow(/Truncated chunk payload/);
@@ -229,6 +247,11 @@ describe('telemetry_upload.js', () => {
                 .toThrow(/Invalid BRT1 magic/);
             expect(() => decodeBrt1Stream(new Uint8Array([4, 0, 1, 0x42, 0x52, 0x54, 0x31, 0, 0, 0x99])))
                 .toThrow(/Unknown BRT1 chunk type/);
+
+            const zeroChanMeta = encodeBrt1Stream(testSessionMeta, [], []);
+            const deltaZero = encodeBrt1Chunk(BRT1_CHUNK_TYPES.DELTA, new Uint8Array(2));
+            expect(() => decodeBrt1Stream(new Uint8Array([...zeroChanMeta, ...deltaZero])))
+                .toThrow(/zero channels/);
         });
     });
 });

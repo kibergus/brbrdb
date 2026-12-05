@@ -107,6 +107,11 @@ export function encodeBrt1Stream(metadata, channels, records) {
     const M = channels.length;
     const scales = channels.map(c => Number(c.scale));
     const channelNames = channels.map(c => c.name);
+    for (let j = 0; j < M; j++) {
+        if (!Number.isFinite(scales[j]) || scales[j] <= 0) {
+            throw new Error(`Invalid scale for channel '${channelNames[j]}': ${channels[j].scale}`);
+        }
+    }
 
     let prevValues = new Float64Array(M);
 
@@ -138,6 +143,11 @@ export function encodeBrt1Stream(metadata, channels, records) {
             currValues[j] = val;
             if (isNaN(prevValues[j]) && !isNaN(val)) {
                 needKeyframe = true;
+            } else if (!isNaN(val) && !isNaN(prevValues[j])) {
+                const quantizedDelta = Math.round((val - prevValues[j]) / scales[j]);
+                if (!Number.isFinite(quantizedDelta) || Math.abs(quantizedDelta) > 32767) {
+                    needKeyframe = true;
+                }
             }
         }
 
@@ -257,6 +267,7 @@ export function decodeBrt1Stream(bufferOrUint8Array) {
             records.push(rec);
         } else if (chunkType === BRT1_CHUNK_TYPES.DELTA) {
             if (!channels) throw new Error('Delta chunk received before metadata.');
+            if (M === 0) throw new Error('Delta chunk received with zero channels.');
             const sampleSize = M * 2;
             if (chunkLen % sampleSize !== 0) throw new Error(`Invalid delta chunk size ${chunkLen}.`);
             const numSamples = chunkLen / sampleSize;
@@ -370,9 +381,15 @@ export function buildRaceToolsPayload(sessionMeta, driverName, dataText, distanc
         if (!sessionMeta || !sessionMeta[key]) {
             throw new Error(`Missing required session metadata: ${key}`);
         }
+        if (/[\r\n]/.test(String(sessionMeta[key]))) {
+            throw new Error(`Invalid newline in metadata field: ${key}`);
+        }
     }
     if (!driverName) {
         throw new Error('Driver name is required.');
+    }
+    if (/[\r\n]/.test(String(driverName))) {
+        throw new Error('Invalid newline in driver name.');
     }
     if (!dataText || !dataText.trim()) {
         throw new Error('Telemetry data is required.');

@@ -122,6 +122,9 @@ describe('video_player.js', () => {
         expect(formatTime(599)).toBe('9:59');
         expect(formatTime(3600)).toBe('1:00:00');
         expect(formatTime(3665)).toBe('1:01:05');
+        expect(formatTime(-5)).toBe('0:00');
+        expect(formatTime(NaN)).toBe('0:00');
+        expect(formatTime(Infinity)).toBe('0:00');
     });
 
     it('detects spherical videos from dataset, filename conventions, and 2:1 aspect ratio', () => {
@@ -190,10 +193,14 @@ describe('video_player.js', () => {
             vi.unstubAllGlobals();
         });
 
-        it('steps, toggles playback, stops other videos, and seeks across bar width', () => {
+        it('steps, toggles playback, stops other videos, and seeks cleanly within bounds', () => {
             stepVideo('video-test', 5);
             expect(video.pause).toHaveBeenCalled();
             expect(video.currentTime).toBe(15);
+            stepVideo('video-test', -50);
+            expect(video.currentTime).toBe(0);
+            stepVideo('video-test', 500);
+            expect(video.currentTime).toBe(100);
 
             togglePlay('video-test');
             expect(otherVideo.pause).toHaveBeenCalled();
@@ -212,6 +219,27 @@ describe('video_player.js', () => {
                 currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 800 }) }
             }, 'video-test');
             expect(video.currentTime).toBeCloseTo(25);
+
+            // clientX === 0 must not fall through as falsy; zero-width or NaN duration is a no-op
+            seekVideo({
+                clientX: 0,
+                currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 800 }) }
+            }, 'video-test');
+            expect(video.currentTime).toBe(0);
+
+            video.currentTime = 42;
+            seekVideo({
+                clientX: 100,
+                currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 0 }) }
+            }, 'video-test');
+            expect(video.currentTime).toBe(42);
+
+            video.duration = NaN;
+            seekVideo({
+                clientX: 100,
+                currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 800 }) }
+            }, 'video-test');
+            expect(video.currentTime).toBe(42);
         });
 
         it('initializes PanoramaViewer and clamps pitch, wheel FOV, and toggles 360 mode', () => {

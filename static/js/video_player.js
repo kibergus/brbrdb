@@ -556,7 +556,10 @@ export function stepVideo(id, step) {
     const video = document.getElementById(id);
     if (video) {
         video.pause();
-        video.currentTime += step;
+        const next = video.currentTime + step;
+        video.currentTime = Number.isFinite(video.duration)
+            ? Math.max(0, Math.min(video.duration, next))
+            : Math.max(0, next);
     }
 }
 
@@ -639,13 +642,17 @@ export function seekVideo(e, id) {
     const video = document.getElementById(id);
     if (!video) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const clientX = e.clientX || (e.touches && e.touches[0].clientX);
+    const clientX = (typeof e.clientX === 'number')
+        ? e.clientX
+        : (e.touches && e.touches[0] && typeof e.touches[0].clientX === 'number' ? e.touches[0].clientX : null);
+    if (clientX === null || !rect || rect.width <= 0 || !Number.isFinite(video.duration)) return;
     const x = clientX - rect.left;
     const pos = Math.max(0, Math.min(1, x / rect.width));
     video.currentTime = pos * video.duration;
 }
 
 export function formatTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
     const s = Math.floor(seconds % 60);
