@@ -37,13 +37,20 @@ def get_current_key() -> str | None:
     # 1. 'X-API-Key': Custom header used by existing API routes.
     # 2. 'key' query param: Required for SSE (EventSource) connections without custom header support.
     # 3. AUTH_COOKIE: Web browser session cookie.
-    key = request.headers.get('X-API-Key') or request.args.get('key') or request.cookies.get(AUTH_COOKIE)
-
     # 4. 'Authorization: Bearer <key>': Standard HTTP authorization header used by REST clients & LLM frameworks.
-    if not key and request.headers.get('Authorization', '').startswith('Bearer '):
-        key = request.headers.get('Authorization', '')[7:].strip()
+    candidates: list[str | None] = [
+        request.headers.get('X-API-Key'),
+        request.args.get('key'),
+        request.cookies.get(AUTH_COOKIE),
+    ]
+    auth_header = request.headers.get('Authorization', '').strip()
+    if auth_header.lower().startswith('bearer '):
+        candidates.append(auth_header[7:])
 
-    return key.strip() if (key and key.strip()) else None
+    for candidate in candidates:
+        if candidate and candidate.strip():
+            return candidate.strip()
+    return None
 
 
 def get_current_acl() -> dict[str, Any]:
@@ -138,11 +145,11 @@ def can_see_telemetry(
         elif isinstance(raw_drivers, list):
             allowed_drivers = list(raw_drivers)
         else:
-            allowed_drivers = ['*']
+            allowed_drivers = []
     else:
         return False
 
-    if not allowed_leagues:
+    if not allowed_leagues or not allowed_drivers:
         return False
 
     if league is not None:
@@ -162,6 +169,8 @@ def can_upload_session_for_driver(acl: dict[str, Any], driver_name: str) -> bool
     if not upload_sessions:
         return False
     drivers = upload_sessions.get('drivers', [])
+    if not isinstance(drivers, list):
+        return False
     return '*' in drivers or driver_name in drivers
 
 
@@ -171,6 +180,8 @@ def can_upload_session_for_league(acl: dict[str, Any], league: str) -> bool:
     if not upload_sessions:
         return False
     leagues = upload_sessions.get('leagues', [])
+    if not isinstance(leagues, list):
+        return False
     return '*' in leagues or league in leagues
 
 
@@ -184,8 +195,10 @@ def get_current_author() -> tuple[str, str]:
     valid_keys = load_keys()
     if has_request_context():
         key = get_current_key()
-        if key and key in valid_keys:
-            return key, valid_keys[key].get('comment', key)
+        if key:
+            if key in valid_keys:
+                return key, valid_keys[key].get('comment', key)
+            return 'anonymous', 'Anonymous'
         if request.remote_addr in _LOCALHOST_ADDRS:
             for k, val in valid_keys.items():
                 if val.get('comment') == 'Kibergus':

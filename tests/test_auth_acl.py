@@ -48,12 +48,16 @@ def test_acl_upload_league_and_report_helpers() -> None:
     assert auth.can_upload_session_for_driver({'upload_sessions': {'drivers': ['Driver A', 'Driver B']}}, 'Driver C') is False  # noqa: E501
     assert auth.can_upload_session_for_driver({}, 'Driver A') is False
     assert auth.can_upload_session_for_driver({'upload_sessions': None}, 'Driver A') is False
+    assert auth.can_upload_session_for_driver({'upload_sessions': {'drivers': 'Alice'}}, 'li') is False
+    assert auth.can_upload_session_for_driver({'upload_sessions': {'drivers': None}}, 'Driver A') is False
 
     assert auth.can_upload_session_for_league({'upload_sessions': {'leagues': ['*']}}, 'kartsim') is True
     assert auth.can_upload_session_for_league({'upload_sessions': {'leagues': ['*']}}, 'other') is True
     assert auth.can_upload_session_for_league({'upload_sessions': {'leagues': ['kartsim', 'rotax']}}, 'rotax') is True
     assert auth.can_upload_session_for_league({'upload_sessions': {'leagues': ['kartsim', 'rotax']}}, 'other') is False
     assert auth.can_upload_session_for_league({}, 'kartsim') is False
+    assert auth.can_upload_session_for_league({'upload_sessions': {'leagues': 'kartsim'}}, 'kart') is False
+    assert auth.can_upload_session_for_league({'upload_sessions': {'leagues': None}}, 'kartsim') is False
 
     # League visibility checks
     assert auth.can_see_league({'see_leagues': ['*']}, 'kartsim') is True
@@ -103,6 +107,10 @@ def test_can_see_telemetry_unit() -> None:
     assert auth.can_see_telemetry(acl_singular, league='kartsim', driver='Alicia Waterhouse') is True
     assert auth.can_see_telemetry(acl_singular, league='kartsim', driver='Other') is False
 
+    # Fail closed on explicit empty or non-list drivers
+    assert auth.can_see_telemetry({'see_telemetry': {'leagues': ['kartsim'], 'drivers': None}}) is False
+    assert auth.can_see_telemetry({'see_telemetry': {'leagues': ['kartsim'], 'drivers': []}}) is False
+
 
 def test_get_current_key_acl_and_author() -> None:
     keys = {
@@ -120,6 +128,10 @@ def test_get_current_key_acl_and_author() -> None:
             assert auth.get_current_key() == 'ckey'
         with app.app.test_request_context('/', headers={'Authorization': 'Bearer bkey'}):
             assert auth.get_current_key() == 'bkey'
+        with app.app.test_request_context('/', headers={'Authorization': 'bearer bkey'}):
+            assert auth.get_current_key() == 'bkey'
+        with app.app.test_request_context('/', headers={'X-API-Key': '   ', 'Authorization': 'Bearer bkey'}):
+            assert auth.get_current_key() == 'bkey'
         with app.app.test_request_context('/'):
             assert auth.get_current_key() is None
 
@@ -130,6 +142,7 @@ def test_get_current_key_acl_and_author() -> None:
 
         with app.app.test_request_context('/', headers={'X-API-Key': 'unknown'}, environ_base={'REMOTE_ADDR': '127.0.0.1'}):  # noqa: E501
             assert auth.get_current_acl() == {}
+            assert auth.get_current_author() == ('anonymous', 'Anonymous')
 
         with app.app.test_request_context('/', environ_base={'REMOTE_ADDR': '127.0.0.1'}):
             local_acl = auth.get_current_acl()
