@@ -13,163 +13,148 @@
 # limitations under the License.
 # ==============================================================================
 
-import pandas as pd
+"""Unit and rendering tests for matplotlib plot helpers in plots.py."""
+
+from typing import Any
+
 import numpy as np
+import pandas as pd
+import pytest
+
 import plots
 
 
-def test_get_driver_colors_with_nan() -> None:
-    # Create mock dataframes with NaN driver names
+def _make_lap_df(
+    names: list[Any],
+    lap_times: list[float],
+    laps: list[int],
+    pos: list[int],
+    *,
+    session_name: str = 'Final',
+    session_ids: list[str] | None = None,
+    extra: dict[str, list[Any]] | None = None,
+) -> pd.DataFrame:
+    n = len(names)
+    data: dict[str, Any] = {
+        'SessionID': session_ids or ['s1'] * n,
+        'SessionName': [session_name] * n,
+        'DateTime': ['2026-08-08 10:00'] * n,
+        'League': ['fat_pro'] * n,
+        'Class': ['cadet'] * n,
+        'Name': names,
+        'LapTimeSeconds': lap_times,
+        'Lap': laps,
+        'Pos': pos,
+    }
+    if extra:
+        data.update(extra)
+    return pd.DataFrame(data)
+
+
+def test_get_driver_colors_and_prepare_plot_df_with_nan() -> None:
     df1 = pd.DataFrame({
         'Name': ['Alice', np.nan, 'Bob'],
         'LapTimeSeconds': [50.1, 52.3, 51.2],
-        'Lap': [1, 2, 3]
+        'Lap': [1, 2, 3],
     })
     df2 = pd.DataFrame({
         'Name': ['Charlie', None, 'Alice'],
         'LapTimeSeconds': [53.1, 54.2, 50.8],
-        'Lap': [1, 2, 3]
-    })
-
-    # Call get_driver_colors
-    colors = plots.get_driver_colors([df1, df2])
-
-    # Check that colors dictionary has string keys
-    assert 'Alice' in colors
-    assert 'Bob' in colors
-    assert 'Charlie' in colors
-    assert '' in colors  # the NaN should be converted to ''
-
-    # Check that all keys are strings
-    for k in colors.keys():
-        assert isinstance(k, str)
-
-
-def test_prepare_plot_df_with_nan() -> None:
-    df = pd.DataFrame({
-        'Name': ['Alice', np.nan, 'Bob'],
-        'LapTimeSeconds': [50.1, 52.3, 51.2],
         'Lap': [1, 2, 3],
-        'Pos': [1, 2, 3]
     })
 
-    plot_df = plots._prepare_plot_df(df)
+    colors = plots.get_driver_colors([df1, df2])
+    for expected in ('Alice', 'Bob', 'Charlie', ''):
+        assert expected in colors
+    assert all(isinstance(k, str) for k in colors.keys())
+
+    df1['Pos'] = [1, 2, 3]
+    plot_df = plots._prepare_plot_df(df1)
     assert not plot_df.empty
-    # The NaN in the Name column should have been converted to ''
     assert plot_df['Name'].isna().sum() == 0
     assert '' in plot_df['Name'].values
 
 
-def test_plot_violin_gap_combined_max_y_violin() -> None:
-    df_violin = pd.DataFrame({
-        'SessionID': ['s1', 's1', 's1'],
-        'SessionName': ['Final', 'Final', 'Final'],
-        'DateTime': ['2026-08-08 10:00', '2026-08-08 10:00', '2026-08-08 10:00'],
-        'League': ['fat_pro', 'fat_pro', 'fat_pro'],
-        'Class': ['cadet', 'cadet', 'cadet'],
-        'Name': ['Alice', 'Bob', 'Alice'],
-        'LapTimeSeconds': [50.1, 52.3, 51.2],
-        'Lap': [1, 1, 2],
-        'Pos': [1, 2, 1],
-    })
-    df_gap = df_violin.copy()
+def test_plot_helpers_time_format_and_figsize() -> None:
+    assert plots._format_time(65.4) == '1:05'
+    assert plots._format_time(59.0) == '0:59'
+    assert plots._get_figsize(10.0, 5.0, None) == (10.0, 5.0)
+    assert plots._get_figsize(8.0, 5.0, '4:5') == (8.0, 10.0)
+    with pytest.raises(ValueError, match='Invalid aspect ratio syntax'):
+        plots._get_figsize(8.0, 5.0, 'invalid')
 
+
+def test_plot_violin_gap_combined_and_truncated_labels() -> None:
+    df_violin = _make_lap_df(['Alice', 'Bob', 'Alice'], [50.1, 52.3, 51.2], [1, 1, 2], [1, 2, 1])
     fig = plots.plot_violin_gap_combined(
         violin_dfs=[df_violin],
-        gap_dfs=[df_gap],
+        gap_dfs=[df_violin.copy()],
         max_y=10.0,
         max_y_violin=3.5,
     )
     assert fig is not None
+    plots.plt.close(fig)
 
-
-def test_gap_plot_truncated_labels() -> None:
-    df_gap = pd.DataFrame({
-        'SessionID': ['s1', 's1', 's1', 's1'],
-        'SessionName': ['Final', 'Final', 'Final', 'Final'],
-        'DateTime': ['2026-08-08 10:00', '2026-08-08 10:00', '2026-08-08 10:00', '2026-08-08 10:00'],
-        'League': ['fat_pro', 'fat_pro', 'fat_pro', 'fat_pro'],
-        'Class': ['cadet', 'cadet', 'cadet', 'cadet'],
-        'Name': ['Alice', 'Bob', 'Charlie', 'David'],
-        'LapTimeSeconds': [50.0, 52.0, 58.0, 65.0],  # Charlie & David will exceed max_y=5.0
-        'Lap': [1, 1, 1, 1],
-        'Pos': [1, 2, 3, 4],
-    })
-
-    fig, ax = plots.plt.subplots(figsize=(10, 5))
-    plots._draw_gap_on_ax(ax, df_gap, max_y=5.0)
-
-    # All 4 driver labels should be drawn in the text objects
-    texts = [t.get_text() for t in ax.texts]
-    for driver in ['Alice', 'Bob', 'Charlie', 'David']:
-        assert driver in texts
+    df_gap = _make_lap_df(['Alice', 'Bob', 'Charlie', 'David'], [50.0, 52.0, 58.0, 65.0], [1, 1, 1, 1], [1, 2, 3, 4])
+    fig_gap, ax = plots.plt.subplots(figsize=(10, 5))
+    try:
+        plots._draw_gap_on_ax(ax, df_gap, max_y=5.0)
+        texts = [t.get_text() for t in ax.texts]
+        for driver in ('Alice', 'Bob', 'Charlie', 'David'):
+            assert driver in texts
+    finally:
+        plots.plt.close(fig_gap)
 
 
 def test_violin_plot_with_deleted_laps() -> None:
-    df = pd.DataFrame({
-        'SessionID': ['s1'] * 5,
-        'SessionName': ['Qualifying'] * 5,
-        'DateTime': ['2026-08-08 10:00'] * 5,
-        'League': ['fat_pro'] * 5,
-        'Class': ['cadet'] * 5,
-        'Name': ['Alice', 'Alice', 'Alice', 'Bob', 'Bob'],
-        'LapTimeSeconds': [52.0, 50.0, 53.0, 54.0, 55.0],
-        'Lap': [1, 2, 3, 1, 2],
-        'Pos': [1, 1, 1, 2, 2],
-        'LapTimeDeleted': [False, True, False, False, False]
-    })
+    df = _make_lap_df(
+        ['Alice', 'Alice', 'Alice', 'Bob', 'Bob'],
+        [52.0, 50.0, 53.0, 54.0, 55.0],
+        [1, 2, 3, 1, 2],
+        [1, 1, 1, 2, 2],
+        session_name='Qualifying',
+        extra={'LapTimeDeleted': [False, True, False, False, False]},
+    )
 
-    # Test _get_driver_stats: Alice's best lap should be 52.0, not the deleted 50.0
     plot_df = plots._prepare_plot_df(df)
     sorted_drivers, best_laps = plots._get_driver_stats(plot_df)
     assert sorted_drivers == ['Alice', 'Bob']
     assert best_laps['Alice'] == 52.0
     assert best_laps['Bob'] == 54.0
 
-    # Test plot_split_violins
     fig = plots.plot_split_violins(df, base_title='Test Session')
-    assert fig is not None
-
-    # Verify that ax has collections for both regular dots and the deleted 'x' marker
-    ax = fig.axes[0]
-    # In matplotlib, swarmplot with marker='x' creates a PathCollection
-    # Check that at least one collection has offsets near y=50.0
-    has_deleted_point = False
-    for col in ax.collections:
-        offsets = np.asarray(col.get_offsets())
-        if offsets.size > 0:
-            y_vals = offsets[:, 1]
-            if np.any(np.isclose(y_vals, 50.0, atol=0.1)):
-                has_deleted_point = True
-                break
-    assert has_deleted_point, 'Deleted lap at 50.0 should be plotted'
-
-    plots.plt.close(fig)
+    try:
+        assert fig is not None
+        ax = fig.axes[0]
+        has_deleted_point = any(
+            offsets.size > 0 and np.any(np.isclose(offsets[:, 1], 50.0, atol=0.1))
+            for offsets in (np.asarray(col.get_offsets()) for col in ax.collections)
+        )
+        assert has_deleted_point, 'Deleted lap at 50.0 should be plotted'
+    finally:
+        plots.plt.close(fig)
 
 
 def test_plot_split_violins_by_date_title() -> None:
-    df = pd.DataFrame({
-        'SessionID': ['s1', 's1', 's2', 's2'],
-        'SessionName': ['Practice', 'Practice', 'Practice', 'Practice'],
-        'Date': ['2026-08-29', '2026-08-29', '2026-09-05', '2026-09-05'],
-        'DateTime': [
-            '2026-08-29 10:00',
-            '2026-08-29 10:00',
-            '2026-09-05 11:00',
-            '2026-09-05 11:00',
-        ],
-        'League': ['kartsim'] * 4,
-        'Class': ['iame_waterswift_restricted_cadet_uk'] * 4,
-        'TrackName': ['Willow Springs Reverse'] * 4,
-        'Name': ['Pilot A'] * 4,
-        'LapTimeSeconds': [61.5, 61.2, 60.8, 60.5],
-        'Lap': [1, 2, 1, 2],
-        'Pos': [1, 1, 1, 1],
-    })
+    df = _make_lap_df(
+        ['Pilot A'] * 4,
+        [61.5, 61.2, 60.8, 60.5],
+        [1, 2, 1, 2],
+        [1, 1, 1, 1],
+        session_name='Practice',
+        session_ids=['s1', 's1', 's2', 's2'],
+        extra={
+            'Date': ['2026-08-29', '2026-08-29', '2026-09-05', '2026-09-05'],
+            'DateTime': ['2026-08-29 10:00', '2026-08-29 10:00', '2026-09-05 11:00', '2026-09-05 11:00'],
+            'League': ['kartsim'] * 4,
+            'Class': ['iame_waterswift_restricted_cadet_uk'] * 4,
+            'TrackName': ['Willow Springs Reverse'] * 4,
+        },
+    )
 
     fig = plots.plot_split_violins_by_date(df)
-    assert fig is not None
-    expected_title = 'KartSim Willow Springs Reverse IAME Waterswift Restricted Cadet UK'
-    assert fig.get_suptitle() == expected_title
-
-    plots.plt.close(fig)
+    try:
+        assert fig is not None
+        assert fig.get_suptitle() == 'KartSim Willow Springs Reverse IAME Waterswift Restricted Cadet UK'
+    finally:
+        plots.plt.close(fig)

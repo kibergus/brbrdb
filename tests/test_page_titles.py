@@ -13,32 +13,46 @@
 # limitations under the License.
 # ==============================================================================
 
+"""Integration checks verifying rendered <title> tags across all page routes."""
+
+from collections.abc import Iterator
 import os
 import re
-from typing import Generator, Any
-import pytest
-import psycopg2
+from typing import Any
+
 from flask.testing import FlaskClient
+import psycopg2
+import pytest
+
 import app
 import database
 import gallery_handlers
 import race_db
+from utils import populate_db
 
 
-@pytest.fixture
-def test_client_with_db(ephemeral_postgres: dict[str, Any]) -> Generator[FlaskClient, None, None]:
+@pytest.fixture(scope='module')
+def test_client_with_db(ephemeral_postgres: dict[str, Any]) -> Iterator[FlaskClient]:
     try:
         database.db.close()
     except Exception:
         pass
 
     testdata_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'testdata', 'race_db'))
-    new_db = race_db.RaceDB(base_dir=testdata_dir, db_config=ephemeral_postgres)
-    database.db = new_db
-    app.db = new_db
-    gallery_handlers.db = new_db
 
     conn = psycopg2.connect(**ephemeral_postgres)
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT pg_terminate_backend(pid)
+            FROM pg_stat_activity
+            WHERE datname = current_database() AND pid <> pg_backend_pid();
+        """)
+    conn.close()
+
+    conn = psycopg2.connect(**ephemeral_postgres)
+    populate_db.create_schema(conn, drop_first=True)
+    populate_db.populate_database(testdata_dir, conn)
     with conn.cursor() as cur:
         cur.execute("""
             INSERT INTO photos (meeting_id, filename, taken_at, album)
@@ -53,6 +67,11 @@ def test_client_with_db(ephemeral_postgres: dict[str, Any]) -> Generator[FlaskCl
     conn.commit()
     conn.close()
 
+    new_db = race_db.RaceDB(base_dir=testdata_dir, db_config=ephemeral_postgres)
+    database.db = new_db
+    app.db = new_db
+    gallery_handlers.db = new_db
+
     with app.app.test_client() as client:
         yield client
 
@@ -63,81 +82,40 @@ def _extract_title(response_data: bytes) -> str:
     return match.group(1).strip() if match else ''
 
 
-def test_league_root_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/league')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrDb'
+def test_core_page_titles(test_client_with_db: FlaskClient) -> None:
+    expected_titles = (
+        ('/league', 'BrBrDb'),
+        ('/about', 'About BrBrDb'),
+        ('/settings', 'Settings - BrBrDb'),
+        ('/auth', 'Authentication - BrBrDb'),
+        ('/auth_builder', 'Auth Builder - BrBrDb'),
+        ('/drivers', 'BrBrPeople'),
+        ('/driver/Driver%201', 'BrBrPeople: Driver 1'),
+        ('/league/piston_cup', 'Piston Cup - BrBrDb'),
+        ('/league/piston_cup/pro', 'Piston Cup pro - BrBrDb'),
+        ('/meeting/piston_cup/pro/2026-05-24/Radiator%20Springs', '2026-05-24 - Radiator Springs - BrBrDb'),
+    )
+    for url, title in expected_titles:
+        resp = test_client_with_db.get(url)
+        assert resp.status_code == 200
+        assert _extract_title(resp.data) == title
 
 
-def test_about_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/about')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'About BrBrDb'
-
-
-def test_settings_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/settings')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'Settings - BrBrDb'
-
-
-def test_auth_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/auth')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'Authentication - BrBrDb'
-
-
-def test_auth_builder_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/auth_builder')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'Auth Builder - BrBrDb'
-
-
-def test_drivers_and_driver_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/drivers')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrPeople'
-
-    resp = test_client_with_db.get('/driver/Driver%201')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrPeople: Driver 1'
-
-
-def test_league_classes_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/league/piston_cup')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'Piston Cup - BrBrDb'
-
-
-def test_league_class_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/league/piston_cup/pro')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'Piston Cup pro - BrBrDb'
-
-
-def test_meeting_title(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/meeting/piston_cup/pro/2026-05-24/Radiator%20Springs')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == '2026-05-24 - Radiator Springs - BrBrDb'
-
-
-def test_gallery_titles(test_client_with_db: FlaskClient) -> None:
-    resp = test_client_with_db.get('/gallery')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrGallery'
-
-    resp = test_client_with_db.get('/gallery?league=piston_cup')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrGallery: Piston Cup'
-
-    resp = test_client_with_db.get('/gallery?league=piston_cup&meeting=2026-05-24')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrGallery: 2026-05-24 - Radiator Springs'
-
-    resp = test_client_with_db.get('/gallery?league=piston_cup&meeting=2026-05-24&photo=photo1.jpg')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrGallery: photo1.jpg - 2026-05-24 - Radiator Springs'
-
-    resp = test_client_with_db.get('/gallery?league=piston_cup&meeting=2026-05-24&video=video1.mp4')
-    assert resp.status_code == 200
-    assert _extract_title(resp.data) == 'BrBrGallery: video1.mp4 - 2026-05-24 - Radiator Springs'
+def test_gallery_page_titles(test_client_with_db: FlaskClient) -> None:
+    expected_titles = (
+        ('/gallery', 'BrBrGallery'),
+        ('/gallery?league=piston_cup', 'BrBrGallery: Piston Cup'),
+        ('/gallery?league=piston_cup&meeting=2026-05-24', 'BrBrGallery: 2026-05-24 - Radiator Springs'),
+        (
+            '/gallery?league=piston_cup&meeting=2026-05-24&photo=photo1.jpg',
+            'BrBrGallery: photo1.jpg - 2026-05-24 - Radiator Springs',
+        ),
+        (
+            '/gallery?league=piston_cup&meeting=2026-05-24&video=video1.mp4',
+            'BrBrGallery: video1.mp4 - 2026-05-24 - Radiator Springs',
+        ),
+    )
+    for url, title in expected_titles:
+        resp = test_client_with_db.get(url)
+        assert resp.status_code == 200
+        assert _extract_title(resp.data) == title

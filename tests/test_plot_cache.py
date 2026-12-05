@@ -13,122 +13,117 @@
 # limitations under the License.
 # ==============================================================================
 
-import time
+"""Tests for PlotCache targeted invalidation, LRU eviction, and HTTP cache headers."""
+
+from collections.abc import Iterator
+import itertools
+from unittest.mock import patch
+
 from flask import Flask
+import pytest
+
 from plot_handlers import PlotCache, make_plot_response
 
 
-def test_plot_cache_targeted_invalidation() -> None:
+@pytest.fixture
+def plot_cache() -> Iterator[PlotCache]:
     cache = PlotCache(maxsize=10)
     cache.invalidate(None)
-
-    # Set entries with session IDs
-    cache.set('key1', b'data1', session_ids=['sess_A', 'sess_B'])
-    cache.set('key2', b'data2', session_ids=['sess_B', 'sess_C'])
-    cache.set('key3', b'data3', session_ids=['sess_D'])
-
-    assert cache.get('key1') == b'data1'
-    assert cache.get('key2') == b'data2'
-    assert cache.get('key3') == b'data3'
-
-    # Invalidate only sess_A -> should remove key1, keep key2 and key3
-    cache.invalidate(['sess_A'])
-    assert cache.get('key1') is None
-    assert cache.get('key2') == b'data2'
-    assert cache.get('key3') == b'data3'
-
-    # Invalidate sess_D -> should remove key3, keep key2
-    cache.invalidate('sess_D')
-    assert cache.get('key3') is None
-    assert cache.get('key2') == b'data2'
-
-    # Global clear
+    yield cache
     cache.invalidate(None)
-    assert cache.get('key2') is None
+    cache.close()
 
 
-def test_plot_cache_prefix_suffix_invalidation() -> None:
-    cache = PlotCache(maxsize=10)
-    cache.invalidate(None)
+def test_plot_cache_targeted_invalidation(plot_cache: PlotCache) -> None:
+    plot_cache.set('key1', b'data1', session_ids=['sess_A', 'sess_B'])
+    plot_cache.set('key2', b'data2', session_ids=['sess_B', 'sess_C'])
+    plot_cache.set('key3', b'data3', session_ids=['sess_D'])
 
-    # 1. Entry tagged with short session ID, invalidated with full db_session_id
-    cache.set('short_id_plot', b'plot_data_1', session_ids=['11_44_bambino_r2r_bambino_practice_4'])
-    cache.set('other_plot', b'plot_data_2', session_ids=['12_00_cadet_heat_1'])
+    assert plot_cache.get('key1') == b'data1'
+    assert plot_cache.get('key2') == b'data2'
+    assert plot_cache.get('key3') == b'data3'
 
-    cache.invalidate(['2026_10_11_Shenington_11_44_bambino_r2r_bambino_practice_4'])
-    assert cache.get('short_id_plot') is None
-    assert cache.get('other_plot') == b'plot_data_2'
+    plot_cache.invalidate([])
+    assert plot_cache.get('key1') == b'data1'
 
-    # 2. Entry tagged with full db_session_id, invalidated with short session ID
-    cache.set(
-        'full_id_plot', b'plot_data_3',
-        session_ids=['2026_10_11_Shenington_11_44_bambino_r2r_bambino_practice_4']
-    )
-    cache.invalidate(['11_44_bambino_r2r_bambino_practice_4'])
-    assert cache.get('full_id_plot') is None
-    assert cache.get('other_plot') == b'plot_data_2'
+    plot_cache.invalidate(['sess_A'])
+    assert plot_cache.get('key1') is None
+    assert plot_cache.get('key2') == b'data2'
+    assert plot_cache.get('key3') == b'data3'
+
+    plot_cache.invalidate('sess_D')
+    assert plot_cache.get('key3') is None
+    assert plot_cache.get('key2') == b'data2'
+
+    plot_cache.invalidate(None)
+    assert plot_cache.get('key2') is None
 
 
-def test_plot_cache_cross_worker_shared_db() -> None:
-    worker1_cache = PlotCache(maxsize=10)
+def test_plot_cache_prefix_suffix_invalidation(plot_cache: PlotCache) -> None:
+    short_id = '11_44_bambino_r2r_bambino_practice_4'
+    full_id = f'2026_10_11_Shenington_{short_id}'
+
+    plot_cache.set('short_id_plot', b'plot_data_1', session_ids=[short_id])
+    plot_cache.set('other_plot', b'plot_data_2', session_ids=['12_00_cadet_heat_1'])
+
+    plot_cache.invalidate([full_id])
+    assert plot_cache.get('short_id_plot') is None
+    assert plot_cache.get('other_plot') == b'plot_data_2'
+
+    plot_cache.set('full_id_plot', b'plot_data_3', session_ids=[full_id])
+    plot_cache.invalidate([short_id])
+    assert plot_cache.get('full_id_plot') is None
+    assert plot_cache.get('other_plot') == b'plot_data_2'
+
+
+def test_plot_cache_cross_worker_shared_db(plot_cache: PlotCache) -> None:
     worker2_cache = PlotCache(maxsize=10)
-    worker1_cache.invalidate(None)
+    try:
+        plot_cache.set('violin_plot_bambino', b'violin_png_bytes', session_ids=['11_44_practice_4'])
+        assert worker2_cache.get('violin_plot_bambino') == b'violin_png_bytes'
 
-    # Worker 1 caches a generated plot
-    worker1_cache.set('violin_plot_bambino', b'violin_png_bytes', session_ids=['11_44_practice_4'])
-
-    # Worker 2 reads from the shared cache (cache hit)
-    assert worker2_cache.get('violin_plot_bambino') == b'violin_png_bytes'
-
-    # Worker 2 receives an upload and invalidates the session
-    worker2_cache.invalidate(['2026_10_11_Shenington_11_44_practice_4'])
-
-    # Both Worker 1 and Worker 2 now see the cache entry invalidated
-    assert worker1_cache.get('violin_plot_bambino') is None
-    assert worker2_cache.get('violin_plot_bambino') is None
-
-    worker1_cache.close()
-    worker2_cache.close()
+        worker2_cache.invalidate(['2026_10_11_Shenington_11_44_practice_4'])
+        assert plot_cache.get('violin_plot_bambino') is None
+        assert worker2_cache.get('violin_plot_bambino') is None
+    finally:
+        worker2_cache.close()
 
 
 def test_plot_cache_lru_eviction() -> None:
     cache = PlotCache(maxsize=3)
-    cache.invalidate(None)
+    try:
+        cache.invalidate(None)
+        with patch('plot_handlers.time.time', side_effect=itertools.count(100.0, 1.0)):
+            cache.set('item1', b'val1')
+            cache.set('item2', b'val2')
+            cache.set('item3', b'val3')
 
-    cache.set('item1', b'val1')
-    time.sleep(0.01)
-    cache.set('item2', b'val2')
-    time.sleep(0.01)
-    cache.set('item3', b'val3')
-    time.sleep(0.01)
+            # Touch item1 so item2 becomes the least recently used entry
+            assert cache.get('item1') == b'val1'
+            cache.set('item4', b'val4')
 
-    # Access item1 to make item2 the least recently used
-    assert cache.get('item1') == b'val1'
-    time.sleep(0.01)
-
-    # Insert item4 -> should trigger LRU eviction of item2
-    cache.set('item4', b'val4')
-
-    assert cache.get('item1') == b'val1'
-    assert cache.get('item2') is None
-    assert cache.get('item3') == b'val3'
-    assert cache.get('item4') == b'val4'
+        assert cache.get('item1') == b'val1'
+        assert cache.get('item2') is None
+        assert cache.get('item3') == b'val3'
+        assert cache.get('item4') == b'val4'
+    finally:
+        cache.invalidate(None)
+        cache.close()
 
 
 def test_make_plot_response_headers_and_etag() -> None:
-    app = Flask(__name__)
+    test_app = Flask(__name__)
     png_bytes = b'fake_png_data_12345'
 
-    with app.test_request_context('/plots/test.png'):
-        resp = make_plot_response(png_bytes)
+    with test_app.test_request_context('/plots/test.png'):
+        resp = make_plot_response(png_bytes, filename='plot.png')
         assert resp.status_code == 200
         assert resp.headers.get('Cache-Control') == 'no-cache, must-revalidate'
+        assert resp.headers.get('Content-Disposition') == 'inline; filename=plot.png'
         etag = resp.headers.get('ETag')
-        assert etag is not None
-        assert etag.startswith('"') and etag.endswith('"')
+        assert etag is not None and etag.startswith('"') and etag.endswith('"')
 
-    # Test 304 Not Modified with If-None-Match header
-    with app.test_request_context('/plots/test.png', headers={'If-None-Match': etag}):
+    with test_app.test_request_context('/plots/test.png', headers={'If-None-Match': etag}):
         resp_304 = make_plot_response(png_bytes)
         assert resp_304.status_code == 304
         assert resp_304.headers.get('Cache-Control') == 'no-cache, must-revalidate'
