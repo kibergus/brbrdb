@@ -2,6 +2,10 @@
 
 {% block title %}BrBrDb{% endblock %}
 
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/league_list.css') }}">
+{% endblock %}
+
 {% block breadcrumb %}
 Leagues
 {% endblock %}
@@ -25,7 +29,7 @@ Leagues
         {% endfor %}
     </div>
     {% if not loop.last %}
-    <div style="height: 2rem;"></div>
+    <div class="league-group-spacer"></div>
     {% endif %}
     {% endfor %}
 </div>
