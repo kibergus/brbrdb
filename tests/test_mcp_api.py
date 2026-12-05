@@ -14,322 +14,322 @@
 # ==============================================================================
 
 import json
+from types import SimpleNamespace
+from typing import Any
+from flask.testing import FlaskClient
+import pytest
+from werkzeug.test import TestResponse
 from app import app
-from mcp_server import server
+from mcp_server import server, session_tools
+
+TEST_API_KEY = 'test-mcp-api-key'
+REMOTE_ADDR = '192.168.1.100'
 
 
-def test_mcp_fastmcp_stateless_json_config() -> None:
+@pytest.fixture
+def mcp_auth(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Register a synthetic full-access API key without depending on keys.json."""
+    fake_keys = {
+        TEST_API_KEY: {
+            'comment': 'MCP Test Key',
+            'see_telemetry': {'leagues': ['*'], 'drivers': ['*']},
+            'see_leagues': ['*'],
+            'see_drivers': True,
+            'manage_reports': True,
+        }
+    }
+    monkeypatch.setattr('auth.load_keys', lambda: fake_keys)
+    return TEST_API_KEY
+
+
+def _post_mcp(
+    client: FlaskClient,
+    payload: Any = None,
+    *,
+    key: str | None = None,
+    headers: dict[str, str] | None = None,
+    remote_addr: str = REMOTE_ADDR,
+    query: str = '',
+    raw_data: str | None = None,
+) -> TestResponse:
+    path = '/api/mcp'
+    if key is not None:
+        extra = f'&{query.lstrip("?")}' if query else ''
+        path = f'{path}?key={key}{extra}'
+    elif query:
+        path = f'{path}?{query.lstrip("?")}'
+
+    req_headers = dict(headers or {})
+    kwargs: dict[str, Any] = {'headers': req_headers, 'environ_base': {'REMOTE_ADDR': remote_addr}}
+    if raw_data is not None:
+        kwargs['data'] = raw_data
+    elif payload is not None:
+        kwargs['json'] = payload
+    return client.post(path, **kwargs)
+
+
+def test_mcp_auth_and_fastmcp_config(mcp_auth: str) -> None:
+    """Verify FastMCP stateless config and auth enforcement across headers, query, Bearer, and localhost."""
     assert server.mcp.settings.stateless_http is True
     assert server.mcp.settings.json_response is True
 
-
-def test_mcp_unauthorized_access() -> None:
     client = app.test_client()
-    response = client.post('/api/mcp', json={
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'tools/list'
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
-    assert response.status_code == 401
-    data = json.loads(response.data)
-    assert 'error' in data
-    assert 'Unauthorized' in data['error']
+    list_req = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
 
-    get_response = client.get(
+    unauth_post = _post_mcp(client, list_req)
+    assert unauth_post.status_code == 401
+    assert 'Unauthorized' in json.loads(unauth_post.data)['error']
+
+    unauth_get = client.get(
         '/api/mcp',
         headers={'Accept': 'text/event-stream'},
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        environ_base={'REMOTE_ADDR': REMOTE_ADDR},
     )
-    assert get_response.status_code == 401
+    assert unauth_get.status_code == 401
+
+    bad_key = _post_mcp(client, list_req, headers={'X-API-Key': 'invalid-key-12345'})
+    assert bad_key.status_code == 401
+
+    # Valid auth via X-API-Key, query ?key=, Bearer header, and localhost bypass
+    for label, call_kwargs in (
+        ('header', {'headers': {'X-API-Key': mcp_auth}}),
+        ('query', {'key': mcp_auth}),
+        ('bearer', {'headers': {'Authorization': f'Bearer {mcp_auth}'}}),
+        ('localhost', {'remote_addr': '127.0.0.1'}),
+    ):
+        resp = _post_mcp(client, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}, **call_kwargs)
+        assert resp.status_code == 200, label
+        assert 'application/json' in resp.content_type
+        assert 'brbrdb' in json.loads(resp.data)['result']['serverInfo']['name']
+        assert 'Mcp-Session-Id' not in resp.headers
 
 
-def test_mcp_invalid_api_key() -> None:
+def test_mcp_streamable_http_lifecycle_and_methods(mcp_auth: str) -> None:
+    """Verify initialize, notifications/id-less 202, ping, OPTIONS 204, and GET/HEAD/DELETE 405."""
     client = app.test_client()
-    response = client.post('/api/mcp', headers={
-        'X-API-Key': 'invalid-key-12345'
-    }, json={
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'tools/list'
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
-    assert response.status_code == 401
 
-
-def test_mcp_valid_api_key_header() -> None:
-    client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
-
-    response = client.post('/api/mcp', headers={
-        'X-API-Key': valid_key
-    }, json={
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'initialize'
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
-    assert response.status_code == 200
-    assert 'application/json' in response.content_type
-    res_data = json.loads(response.data)
-    assert 'brbrdb' in res_data['result']['serverInfo']['name']
-    assert 'Mcp-Session-Id' not in response.headers
-
-
-def test_mcp_valid_api_key_query_param() -> None:
-    client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
-
-    response = client.post(f'/api/mcp?key={valid_key}', json={
-        'jsonrpc': '2.0',
-        'id': 2,
-        'method': 'tools/list'
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
-    assert response.status_code == 200
-    res_data = json.loads(response.data)
-    tools = [t['name'] for t in res_data['result']['tools']]
-    assert 'list_sessions' in tools
-    assert 'get_track_info' in tools
-
-
-def test_mcp_tool_call_over_http() -> None:
-    client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
-
-    response = client.post(f'/api/mcp?key={valid_key}', json={
-        'jsonrpc': '2.0',
-        'id': 3,
-        'method': 'tools/call',
-        'params': {
-            'name': 'get_track_info',
-            'arguments': {
-                'track': 'Lydd'
-            }
-        }
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
-    assert response.status_code == 200
-    res_data = json.loads(response.data)
-    assert 'result' in res_data
-    content = res_data['result']['content']
-    assert len(content) > 0
-    assert 'Lydd Karting 2026' in content[0]['text']
-    assert 'center_line' not in content[0]['text']
-    assert 'geojson' not in content[0]['text']
-
-    response_geom = client.post(f'/api/mcp?key={valid_key}', json={
-        'jsonrpc': '2.0',
-        'id': 4,
-        'method': 'tools/call',
-        'params': {
-            'name': 'get_track_info',
-            'arguments': {
-                'track': 'Lydd',
-                'include_geometry': True
-            }
-        }
-    }, environ_base={'REMOTE_ADDR': '192.168.1.100'})
-    assert response_geom.status_code == 200
-    res_geom_data = json.loads(response_geom.data)
-    content_geom = res_geom_data['result']['content']
-    assert 'center_line' in content_geom[0]['text']
-    assert 'geojson' in content_geom[0]['text']
-
-
-def test_mcp_streamable_http_session_lifecycle() -> None:
-    client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
-
-    # 1. Initialize via stateless POST /api/mcp -> 200 JSON, no Mcp-Session-Id
-    resp_init = client.post(
-        f'/api/mcp?key={valid_key}',
+    init_custom = _post_mcp(
+        client,
+        {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
+        key=mcp_auth,
         headers={'Accept': 'application/json, text/event-stream'},
-        json={
-            'jsonrpc': '2.0',
-            'id': 1,
-            'method': 'initialize',
-            'params': {
-                'protocolVersion': '2025-03-26'
-            }
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
     )
-    assert resp_init.status_code == 200
-    assert 'application/json' in resp_init.content_type
-    data_init = json.loads(resp_init.data)
-    assert data_init['result']['protocolVersion'] == '2025-03-26'
-    assert 'Mcp-Session-Id' not in resp_init.headers
+    assert init_custom.status_code == 200
+    assert json.loads(init_custom.data)['result']['protocolVersion'] == '2025-03-26'
+    assert 'Mcp-Session-Id' not in init_custom.headers
 
-    # 2. Send initialized notification without Mcp-Session-Id -> 202 Accepted
-    resp_notif = client.post(
-        f'/api/mcp?key={valid_key}',
-        json={
-            'jsonrpc': '2.0',
-            'method': 'notifications/initialized'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
-    )
-    assert resp_notif.status_code == 202
-    assert 'Mcp-Session-Id' not in resp_notif.headers
+    init_default = _post_mcp(client, {'jsonrpc': '2.0', 'id': 2, 'method': 'initialize'}, key=mcp_auth)
+    assert init_default.status_code == 200
+    assert json.loads(init_default.data)['result']['protocolVersion'] == '2024-11-05'
 
-    # 3. Ping without Mcp-Session-Id -> 200 JSON
-    resp_ping = client.post(
-        f'/api/mcp?key={valid_key}',
-        json={
-            'jsonrpc': '2.0',
-            'id': 2,
-            'method': 'ping'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
-    )
-    assert resp_ping.status_code == 200
-    assert 'application/json' in resp_ping.content_type
-    assert 'Mcp-Session-Id' not in resp_ping.headers
+    for notif_payload in (
+        {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+        {'jsonrpc': '2.0', 'id': 3, 'method': 'cancelled'},
+        {'jsonrpc': '2.0', 'method': 'ping'},
+    ):
+        notif_resp = _post_mcp(client, notif_payload, key=mcp_auth)
+        assert notif_resp.status_code == 202
+        assert 'Mcp-Session-Id' not in notif_resp.headers
 
-    # 4. GET /api/mcp (standalone SSE stream not offered) -> 405 Method Not Allowed
+    ping_resp = _post_mcp(client, {'jsonrpc': '2.0', 'id': 4, 'method': 'ping'}, key=mcp_auth)
+    assert ping_resp.status_code == 200
+    assert ping_resp.get_json()['result'] == {}
+
+    opts_resp = client.open('/api/mcp', method='OPTIONS', environ_base={'REMOTE_ADDR': REMOTE_ADDR})
+    assert opts_resp.status_code == 204
+    assert opts_resp.headers.get('Allow') == 'POST, OPTIONS'
+    assert opts_resp.headers.get('Access-Control-Allow-Methods') == 'POST, OPTIONS'
+
     for get_headers in (
         {'Accept': 'text/event-stream'},
         {'Mcp-Session-Id': 'legacy-session-id', 'Accept': 'text/event-stream'},
         {'Accept': 'application/json'},
     ):
         resp_get = client.get(
-            f'/api/mcp?key={valid_key}',
-            headers=get_headers,
-            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+            f'/api/mcp?key={mcp_auth}', headers=get_headers, environ_base={'REMOTE_ADDR': REMOTE_ADDR}
         )
         assert resp_get.status_code == 405
         assert resp_get.headers.get('Allow') == 'POST, OPTIONS'
         assert 'application/json' in resp_get.content_type
-        err_get = json.loads(resp_get.data)
-        assert 'error' in err_get
+        assert 'error' in json.loads(resp_get.data)
 
-    # 5. HEAD /api/mcp -> 405 Method Not Allowed
-    resp_head = client.head(
-        f'/api/mcp?key={valid_key}',
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
-    )
+    resp_head = client.head(f'/api/mcp?key={mcp_auth}', environ_base={'REMOTE_ADDR': REMOTE_ADDR})
     assert resp_head.status_code == 405
     assert resp_head.headers.get('Allow') == 'POST, OPTIONS'
 
-    # 6. DELETE /api/mcp -> 405 Method Not Allowed (stateless mode)
-    for del_headers in (
-        {},
-        {'Mcp-Session-Id': 'legacy-session-id'},
-    ):
+    for del_headers in ({}, {'Mcp-Session-Id': 'legacy-session-id'}):
         resp_del = client.delete(
-            f'/api/mcp?key={valid_key}',
-            headers=del_headers,
-            environ_base={'REMOTE_ADDR': '192.168.1.100'},
+            f'/api/mcp?key={mcp_auth}', headers=del_headers, environ_base={'REMOTE_ADDR': REMOTE_ADDR}
         )
         assert resp_del.status_code == 405
         assert resp_del.headers.get('Allow') == 'POST, OPTIONS'
         assert 'application/json' in resp_del.content_type
 
 
-def test_mcp_streamable_http_content_negotiation() -> None:
+def test_mcp_content_negotiation_and_session_id_validation(mcp_auth: str) -> None:
+    """Verify Accept/Content-Type checks and stateless session ID header/query validation."""
     client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
+    ping = {'jsonrpc': '2.0', 'id': 10, 'method': 'ping'}
 
-    # POST with Accept: application/json, text/event-stream -> JSON response
-    resp_dual = client.post(
-        f'/api/mcp?key={valid_key}',
-        headers={'Accept': 'application/json, text/event-stream'},
-        json={
-            'jsonrpc': '2.0',
-            'id': 10,
-            'method': 'ping'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+    for accept in ('application/json, text/event-stream', 'application/json', '*/*', 'application/*'):
+        resp = _post_mcp(client, ping, key=mcp_auth, headers={'Accept': accept})
+        assert resp.status_code == 200, accept
+        assert 'application/json' in resp.content_type
+
+    for bad_accept in ('text/event-stream', 'text/csv'):
+        resp = _post_mcp(client, ping, key=mcp_auth, headers={'Accept': bad_accept})
+        assert resp.status_code == 406, bad_accept
+
+    rpc_ctype_resp = _post_mcp(
+        client,
+        key=mcp_auth,
+        headers={'Content-Type': 'application/json; charset=utf-8'},
+        raw_data=json.dumps(ping),
     )
-    assert resp_dual.status_code == 200
-    assert 'application/json' in resp_dual.content_type
-    assert resp_dual.get_json()['result'] == {}
+    assert rpc_ctype_resp.status_code == 200
 
-    # POST with Accept: application/json -> JSON format response
-    resp_json = client.post(
-        f'/api/mcp?key={valid_key}',
-        headers={'Accept': 'application/json'},
-        json={
-            'jsonrpc': '2.0',
-            'id': 11,
-            'method': 'ping'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
-    )
-    assert resp_json.status_code == 200
-    assert 'application/json' in resp_json.content_type
-
-    # POST with Accept: text/event-stream only -> 406 Not Acceptable in JSON-only mode
-    resp_sse_only = client.post(
-        f'/api/mcp?key={valid_key}',
-        headers={'Accept': 'text/event-stream'},
-        json={
-            'jsonrpc': '2.0',
-            'id': 12,
-            'method': 'ping'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
-    )
-    assert resp_sse_only.status_code == 406
-
-    # POST with unsupported Accept header -> 406 Not Acceptable
-    resp_not_acceptable = client.post(
-        f'/api/mcp?key={valid_key}',
-        headers={'Accept': 'text/csv'},
-        json={
-            'jsonrpc': '2.0',
-            'id': 13,
-            'method': 'ping'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
-    )
-    assert resp_not_acceptable.status_code == 406
-
-    # POST with unsupported Content-Type -> 415 Unsupported Media Type
-    resp_bad_ctype = client.post(
-        f'/api/mcp?key={valid_key}',
+    bad_ctype_resp = _post_mcp(
+        client,
+        key=mcp_auth,
         headers={'Content-Type': 'text/plain'},
-        data='invalid raw string',
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        raw_data='invalid raw string',
     )
-    assert resp_bad_ctype.status_code == 415
+    assert bad_ctype_resp.status_code == 415
 
-    # OPTIONS /api/mcp -> 204 No Content with CORS and Allow headers
-    resp_options = client.open(
-        '/api/mcp',
-        method='OPTIONS',
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+    # External worker session IDs are accepted without echoing; control/space chars -> 400
+    worker_resp = _post_mcp(
+        client, ping, key=mcp_auth, headers={'Mcp-Session-Id': 'worker-session-from-another-process-98765'}
     )
-    assert resp_options.status_code == 204
-    assert resp_options.headers.get('Allow') == 'POST, OPTIONS'
-    assert resp_options.headers.get('Access-Control-Allow-Methods') == 'POST, OPTIONS'
+    assert worker_resp.status_code == 200
+    assert 'Mcp-Session-Id' not in worker_resp.headers
+
+    query_sid_resp = _post_mcp(client, ping, key=mcp_auth, query='session_id=worker-query-sid-123')
+    assert query_sid_resp.status_code == 200
+
+    bad_sid_resp = _post_mcp(
+        client, ping, key=mcp_auth, headers={'Mcp-Session-Id': 'invalid session with spaces\x00'}
+    )
+    assert bad_sid_resp.status_code == 400
+    assert bad_sid_resp.get_json()['error']['code'] == -32600
 
 
-def test_mcp_streamable_http_stateless_multi_worker() -> None:
+def test_mcp_jsonrpc_dispatch_and_errors(mcp_auth: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify tools/list, tools/call (text & image blocks), and JSON-RPC error codes."""
     client = app.test_client()
-    valid_key = 'ba9d82ef-9d53-4a46-81fa-72c6da096ba5'
 
-    # Any valid session ID from another worker is accepted in stateless mode without echoing it
-    worker_session_id = 'worker-session-from-another-process-98765'
-    resp_post = client.post(
-        f'/api/mcp?key={valid_key}',
-        headers={'Mcp-Session-Id': worker_session_id},
-        json={
-            'jsonrpc': '2.0',
-            'id': 20,
-            'method': 'ping'
-        },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+    # Invalid JSON & non-dict JSON -> HTTP 400 / JSON-RPC -32700
+    bad_json = _post_mcp(
+        client, key=mcp_auth, headers={'Content-Type': 'application/json'}, raw_data='{not-json'
     )
-    assert resp_post.status_code == 200
-    assert 'application/json' in resp_post.content_type
-    assert 'Mcp-Session-Id' not in resp_post.headers
+    assert bad_json.status_code == 400
+    assert bad_json.get_json()['error']['code'] == -32700
 
-    # Invalid session ID format (non-ASCII / control chars) -> 400 Bad Request
-    resp_invalid_id = client.post(
-        f'/api/mcp?key={valid_key}',
-        headers={'Mcp-Session-Id': 'invalid session with spaces\x00'},
-        json={
+    non_dict = _post_mcp(client, [1, 2, 3], key=mcp_auth)
+    assert non_dict.status_code == 400
+    assert non_dict.get_json()['error']['code'] == -32700
+
+    missing_method = _post_mcp(client, {'jsonrpc': '2.0', 'id': 1}, key=mcp_auth)
+    assert missing_method.status_code == 200
+    assert missing_method.get_json()['error']['code'] == -32600
+
+    unknown_method = _post_mcp(client, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/nope'}, key=mcp_auth)
+    assert unknown_method.status_code == 200
+    assert unknown_method.get_json()['error']['code'] == -32601
+
+    list_resp = _post_mcp(client, {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'}, key=mcp_auth)
+    assert list_resp.status_code == 200
+    tools = [t['name'] for t in list_resp.get_json()['result']['tools']]
+    assert {'list_sessions', 'get_track_info', 'get_telemetry_data'}.issubset(tools)
+
+    # tools/call on get_track_info without and with geometry
+    resp_compact = _post_mcp(
+        client,
+        {
             'jsonrpc': '2.0',
-            'id': 21,
-            'method': 'ping'
+            'id': 4,
+            'method': 'tools/call',
+            'params': {'name': 'get_track_info', 'arguments': {'track': 'Lydd'}},
         },
-        environ_base={'REMOTE_ADDR': '192.168.1.100'},
+        key=mcp_auth,
     )
-    assert resp_invalid_id.status_code == 400
+    assert resp_compact.status_code == 200
+    text_compact = resp_compact.get_json()['result']['content'][0]['text']
+    assert 'Lydd Karting 2026' in text_compact
+    assert 'center_line' not in text_compact
+    assert 'geojson' not in text_compact
+
+    resp_geom = _post_mcp(
+        client,
+        {
+            'jsonrpc': '2.0',
+            'id': 5,
+            'method': 'tools/call',
+            'params': {'name': 'get_track_info', 'arguments': {'track': 'Lydd', 'include_geometry': True}},
+        },
+        key=mcp_auth,
+    )
+    text_geom = resp_geom.get_json()['result']['content'][0]['text']
+    assert 'center_line' in text_geom
+    assert 'geojson' in text_geom
+
+    # tools/call parameter validation & execution error mapping
+    bad_name_resp = _post_mcp(
+        client,
+        {'jsonrpc': '2.0', 'id': 6, 'method': 'tools/call', 'params': {'name': 123}},
+        key=mcp_auth,
+    )
+    assert bad_name_resp.get_json()['error']['code'] == -32602
+
+    exec_err_resp = _post_mcp(
+        client,
+        {
+            'jsonrpc': '2.0',
+            'id': 7,
+            'method': 'tools/call',
+            'params': {'name': 'get_track_info', 'arguments': {'track': 'NoSuchTrack999'}},
+        },
+        key=mcp_auth,
+    )
+    assert exec_err_resp.get_json()['error']['code'] == -32603
+
+    # Image block serialization path in handle_jsonrpc_request
+    async def _fake_call_tool(name: str, args: dict[str, Any]) -> list[Any]:
+        return [SimpleNamespace(data='ZmFrZV9wbmc=', mimeType='image/png')]
+
+    monkeypatch.setattr(server.mcp, 'call_tool', _fake_call_tool)
+    img_resp = _post_mcp(
+        client,
+        {
+            'jsonrpc': '2.0',
+            'id': 8,
+            'method': 'tools/call',
+            'params': {'name': 'get_telemetry_plot', 'arguments': {}},
+        },
+        key=mcp_auth,
+    )
+    assert img_resp.status_code == 200
+    assert img_resp.get_json()['result']['content'] == [
+        {'type': 'image', 'data': 'ZmFrZV9wbmc=', 'mimeType': 'image/png'}
+    ]
+
+
+def test_telemetry_npz_endpoint_error_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify /api/telemetry/npz maps missing token and service exceptions to 403, 404, and 400."""
+    client = app.test_client()
+
+    resp_missing = client.get('/api/telemetry/npz', environ_base={'REMOTE_ADDR': REMOTE_ADDR})
+    assert resp_missing.status_code == 403
+    assert 'Forbidden' in resp_missing.get_json()['error']
+
+    for exc, expected_status in (
+        (PermissionError('expired'), 403),
+        (FileNotFoundError('missing file'), 404),
+        (ValueError('bad slice'), 400),
+    ):
+        def _raise(token: str, *, _exc: Exception = exc) -> tuple[bytes, dict[str, Any], str]:
+            raise _exc
+
+        monkeypatch.setattr(session_tools, 'render_telemetry_npz_from_token', _raise)
+        resp = client.get('/api/telemetry/npz?token=dummy.sig', environ_base={'REMOTE_ADDR': REMOTE_ADDR})
+        assert resp.status_code == expected_status
+        assert 'error' in resp.get_json()
