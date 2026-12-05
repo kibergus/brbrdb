@@ -160,6 +160,10 @@ def test_gallery_meeting_navigation_and_direct_media_urls(populated_db_conn: Any
         assert resp_wrong_alb.status_code == 200
         assert 'data-filename="photo1.jpg"' in resp_wrong_alb.get_data(as_text=True)
 
+        # Invalid meeting date returns 400 (instead of Postgres 500) and helper returns False
+        assert client.get('/gallery?league=piston_cup&meeting=not-a-date', environ_base=REMOTE_ENV).status_code == 400
+        assert gallery_handlers.has_meeting_gallery('piston_cup', 'not-a-date') is False
+
 
 def test_gallery_hamburger_menu_session_link(populated_db_conn: Any) -> None:
     client = app.app.test_client()
@@ -262,6 +266,15 @@ def test_media_file_serving_crop_and_traversal_protection(tmp_path: Path) -> Non
     (video_dir / 'race.mp4').write_bytes(b'dummy video content')
     PILImage.new('RGB', (80, 40), color='red').save(photo_sub / 'pic.jpg', 'JPEG')
 
+    other_meeting = media_dir / 'other_league' / '2026_05_24_other'
+    other_meeting.mkdir(parents=True)
+    secret_vid = other_meeting / 'secret.mp4'
+    secret_vid.write_bytes(b'secret video')
+    secret_pic = other_meeting / 'secret.jpg'
+    PILImage.new('RGB', (20, 20), color='blue').save(secret_pic, 'JPEG')
+    os.symlink(secret_vid, video_dir / 'link.mp4')
+    os.symlink(secret_pic, photo_sub / 'link.jpg')
+
     keys = {
         'denied': {'see_videos': False, 'see_photos': False, 'see_leagues': ['*']},
         'allowed': {'see_videos': True, 'see_photos': True, 'see_leagues': ['*']},
@@ -280,29 +293,35 @@ def test_media_file_serving_crop_and_traversal_protection(tmp_path: Path) -> Non
             res_vid = client.get('/video_file/club100/2026_05_24_whilton/race.mp4', environ_base=REMOTE_ENV)
             assert res_vid.status_code == 200 and res_vid.data == b'dummy video content'
             assert client.get('/video_file/club100/2026_05_24_whilton/missing.mp4', environ_base=REMOTE_ENV).status_code == 404  # noqa: E501
+            assert client.get('/video_file/club100/2026_05_24_whilton/link.mp4', environ_base=REMOTE_ENV).status_code == 404  # noqa: E501
 
             res_photo = client.get('/photo_file/club100/2026_05_24_whilton/pic.jpg', environ_base=REMOTE_ENV)
             assert res_photo.status_code == 200 and len(res_photo.data) > 0
             assert client.get('/photo_file/club100/2026_05_24_whilton/missing.jpg', environ_base=REMOTE_ENV).status_code == 404  # noqa: E501
+            assert client.get('/photo_file/club100/2026_05_24_whilton/link.jpg', environ_base=REMOTE_ENV).status_code == 404  # noqa: E501
 
-            # photo_crop validation and JPEG output dimensions
+            # photo_crop validation and JPEG output dimensions (including narrow crop <36px)
             assert client.get('/photo_crop?league=club100', environ_base=REMOTE_ENV).status_code == 400
-            assert client.get(
+            for bad_crop in (
                 '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&x=bad',
-                environ_base=REMOTE_ENV,
-            ).status_code == 400
+                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&x=nan',
+                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&w=inf',
+                '/photo_crop?league=club100&meeting_folder=a/b&filename=pic.jpg',
+            ):
+                assert client.get(bad_crop, environ_base=REMOTE_ENV).status_code == 400
             assert client.get(
                 '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=missing.jpg',
                 environ_base=REMOTE_ENV,
             ).status_code == 404
 
-            res_crop = client.get(
-                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&x=0.1&y=0.2&w=0.5&h=0.5',
-                environ_base=REMOTE_ENV,
-            )
-            assert res_crop.status_code == 200 and res_crop.mimetype == 'image/jpeg'
-            with PILImage.open(io.BytesIO(res_crop.data)) as cropped:
-                assert cropped.size == (40, 20)
+            for w_arg, h_arg, expected_size in (('0.5', '0.5', (40, 20)), ('0.25', '0.25', (20, 10))):
+                res_crop = client.get(
+                    f'/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&x=0.1&y=0.2&w={w_arg}&h={h_arg}',  # noqa: E501
+                    environ_base=REMOTE_ENV,
+                )
+                assert res_crop.status_code == 200 and res_crop.mimetype == 'image/jpeg'
+                with PILImage.open(io.BytesIO(res_crop.data)) as cropped:
+                    assert cropped.size == expected_size
 
 
 def test_gallery_spherical_video_support(populated_db_conn: Any, tmp_path: Path) -> None:

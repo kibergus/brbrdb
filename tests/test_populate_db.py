@@ -134,7 +134,7 @@ def test_populate_database_penalties(db_conn: Any, tmp_path: Path) -> None:
             'Lap 2': ['1:00.500', '1:00.800'],
         },
         penalties_data={
-            'Name': ['Driver A', 'Driver B'],
+            'Name': ['Driver A', '  Driver B  '],
             'Penalty': ['+5 Seconds Penalty', 'Best laptime deleted'],
         },
     )
@@ -198,6 +198,30 @@ def test_populate_database_sync_and_orphans(db_conn: Any, tmp_path: Path) -> Non
         cur.execute('SELECT driver_name FROM drivers')
         assert cur.fetchall() == [('Driver A',)]
 
+    # Verify failed session rolls back cleanly without aborting subsequent orphans sync
+    _write_session(
+        tmp_path,
+        'club100/2026_05_17_bad',
+        {'league': 'club100', 'class_name': ['Senior'], 'track_name': 'Clay Pigeon', 'session_name': 'Bad Heat', 'session_start_datetime': '2026-05-17 09:00'},  # noqa: E501
+        {'Pos': [1], 'Name': ['Driver C'], 'Lap 1': ['1:02.0']},
+        session_id='s_bad',
+    )
+    orig_populate = populate_db.populate_single_session
+
+    def flaky_populate(meta_path: str, conn: Any, base_dir: str) -> str:
+        if '2026_05_17_bad' in meta_path:
+            with conn.cursor() as c:
+                c.execute('SELECT * FROM nonexistent_table_to_abort_tx')
+        return orig_populate(meta_path, conn, base_dir)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(populate_db, 'populate_single_session', flaky_populate)
+        populate_db.populate_database(str(tmp_path), db_conn, clean_orphans=True)
+
+    with db_conn.cursor() as cur:
+        cur.execute('SELECT session_id FROM sessions')
+        assert cur.fetchall() == [('2026_05_03_clay_pigeon_s1',)]
+
 
 def test_populate_database_duplicate_driver(db_conn: Any, tmp_path: Path) -> None:
     """Test duplicate driver entries (e.g. valid + DNS) keep the first result without UniqueViolation."""
@@ -236,6 +260,8 @@ def test_populate_db_pure_helpers(tmp_path: Path) -> None:
     assert populate_db.parse_champ_points(pd.Series({'ChampPoints': 25.0})) == 25
     assert populate_db.parse_champ_points(pd.Series({'CPts': '18'})) == 18
     assert populate_db.parse_champ_points(pd.Series({'Points': 'bad'})) is None
+    assert populate_db._normalize_pos(float('inf')) == 'inf'
+    assert populate_db._normalize_pos('-inf') == '-inf'
 
     outside = tmp_path / 'outside.json'
     outside.write_text('{}', encoding='utf-8')

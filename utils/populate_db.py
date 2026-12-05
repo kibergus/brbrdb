@@ -106,7 +106,7 @@ def _normalize_pos(v: Any) -> int | str:
     """Normalize position values, preserving strings like DNS/DNF/DSQ."""
     try:
         return int(float(v))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return str(v) if not pd.isna(v) else '999'
 
 
@@ -480,9 +480,10 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
 
                 # For penalty best lap deletion
                 best_laps_deleted_counts = {}
-                if not pen_df.empty:
+                if not pen_df.empty and 'Name' in pen_df.columns:
+                    pen_names = pen_df['Name'].astype(str).str.strip()
                     best_laps_deleted_counts = (
-                        pen_df.groupby('Name')['BestLapDeleted'].sum().astype(int).to_dict()
+                        pen_df.groupby(pen_names)['BestLapDeleted'].sum().astype(int).to_dict()
                     )
 
                 inserted_drivers = set()
@@ -491,7 +492,8 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
                     if not driver_name or pd.isna(driver_name):
                         continue
 
-                    driver_id = get_or_create_driver(cur, str(driver_name).strip())
+                    driver_name_clean = str(driver_name).strip()
+                    driver_id = get_or_create_driver(cur, driver_name_clean)
                     if driver_id in inserted_drivers:
                         print(
                             f'Warning: Duplicate entry for driver {driver_name!r} '
@@ -526,7 +528,7 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
                         lap_deleted.pop()
 
                     # Apply lap deletion penalties if any
-                    del_count = best_laps_deleted_counts.get(driver_name, 0)
+                    del_count = best_laps_deleted_counts.get(driver_name_clean, 0)
                     for _ in range(del_count):
                         # Find index of minimum non-deleted lap time (excluding Lap 0, i.e. index > 0)
                         best_idx = -1
@@ -556,7 +558,7 @@ def populate_single_session(meta_path: str, conn: Any, base_dir: str) -> str:
                     if 'Positions Gained' in row:
                         try:
                             positions_gained = int(float(row['Positions Gained']))
-                        except (ValueError, TypeError):
+                        except (ValueError, TypeError, OverflowError):
                             pass
 
                     gap = str(row['Gap']) if 'Gap' in row and pd.notna(row['Gap']) else None
@@ -662,6 +664,7 @@ def populate_database(base_dir: str, conn: Any, clean_orphans: bool = True) -> N
             print(f'Successfully processed session: {db_session_id}')
         except Exception as e:
             print(f'Failed to process session {db_session_id} from {meta_path}: {e}')
+            conn.rollback()
 
     # Synchronize orphans
     if clean_orphans:

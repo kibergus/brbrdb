@@ -20,9 +20,11 @@ The module exposes ``gallery_blueprint`` which is registered in app.py.
 """
 
 from typing import Any
+import datetime
 import io
 import json
 import logging
+import math
 import os
 
 from flask import (
@@ -52,6 +54,34 @@ def _require_media_dir() -> str:
     return media_dir
 
 
+def _validate_media_segments(league: str, meeting_folder: str, filename: str) -> None:
+    """Reject traversal segments and path separators inside league or meeting_folder."""
+    race_db.check_for_dir_traversal([league, meeting_folder, filename])
+    if '/' in league or '\\' in league or '/' in meeting_folder or '\\' in meeting_folder:
+        raise ValueError('Invalid path segment')
+
+
+def _is_within_dir(base_dir: str, candidate_path: str) -> bool:
+    """Return True when *candidate_path* resolves inside *base_dir*."""
+    real_base = os.path.realpath(base_dir)
+    real_candidate = os.path.realpath(candidate_path)
+    try:
+        return os.path.commonpath([real_base, real_candidate]) == real_base
+    except ValueError:
+        return False
+
+
+def _is_valid_iso_date(value: str) -> bool:
+    """Return True if *value* is a valid YYYY-MM-DD calendar date."""
+    if len(value) != 10:
+        return False
+    try:
+        datetime.datetime.strptime(value, '%Y-%m-%d')
+        return True
+    except ValueError:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Photo / video file-serving routes
 # ---------------------------------------------------------------------------
@@ -59,7 +89,7 @@ def _require_media_dir() -> str:
 @gallery_blueprint.route('/video_file/<league>/<meeting_folder>/<path:filename>')
 def serve_video(league: str, meeting_folder: str, filename: str) -> Response:
     try:
-        race_db.check_for_dir_traversal([league, meeting_folder, filename])
+        _validate_media_segments(league, meeting_folder, filename)
     except ValueError:
         abort(400, description="Invalid path")
 
@@ -68,9 +98,8 @@ def serve_video(league: str, meeting_folder: str, filename: str) -> Response:
 
     media_dir = _require_media_dir()
     video_dir = os.path.join(media_dir, league, meeting_folder, 'video')
-    real_media_dir = os.path.realpath(media_dir)
 
-    if os.path.exists(video_dir):
+    if os.path.exists(video_dir) and _is_within_dir(media_dir, video_dir):
         media_path = os.path.join(video_dir, filename)
         if not os.path.exists(media_path):
             base_name = os.path.basename(filename)
@@ -78,10 +107,8 @@ def serve_video(league: str, meeting_folder: str, filename: str) -> Response:
                 if base_name in files:
                     media_path = os.path.join(root, base_name)
                     break
-        if os.path.exists(media_path):
-            real_media_path = os.path.realpath(media_path)
-            if os.path.commonpath([real_media_dir, real_media_path]) == real_media_dir:
-                return send_file(media_path)
+        if os.path.exists(media_path) and _is_within_dir(video_dir, media_path):
+            return send_file(media_path)
 
     abort(404)
 
@@ -89,22 +116,28 @@ def serve_video(league: str, meeting_folder: str, filename: str) -> Response:
 def find_photo_file(media_dir: str, league: str, meeting_folder: str, filename: str) -> str | None:
     """Walk the photo directory tree and return the full path for *filename*."""
     try:
-        race_db.check_for_dir_traversal([league, meeting_folder, filename])
+        _validate_media_segments(league, meeting_folder, filename)
     except ValueError:
         return None
     photo_dir = os.path.join(media_dir, league, meeting_folder, 'photo')
-    if not os.path.exists(photo_dir):
+    if not os.path.exists(photo_dir) or not _is_within_dir(media_dir, photo_dir):
         return None
+    direct = os.path.join(photo_dir, filename)
+    if os.path.isfile(direct) and _is_within_dir(photo_dir, direct):
+        return direct
+    base_name = os.path.basename(filename)
     for root, _, files in os.walk(photo_dir):
-        if filename in files:
-            return os.path.join(root, filename)
+        if base_name in files:
+            candidate = os.path.join(root, base_name)
+            if _is_within_dir(photo_dir, candidate):
+                return candidate
     return None
 
 
 @gallery_blueprint.route('/photo_file/<league>/<meeting_folder>/<path:filename>')
 def serve_photo(league: str, meeting_folder: str, filename: str) -> Response:
     try:
-        race_db.check_for_dir_traversal([league, meeting_folder, filename])
+        _validate_media_segments(league, meeting_folder, filename)
     except ValueError:
         abort(400, description="Invalid path")
 
@@ -114,11 +147,10 @@ def serve_photo(league: str, meeting_folder: str, filename: str) -> Response:
 
     media_dir = _require_media_dir()
     real_media_dir = os.path.realpath(media_dir)
+    photo_dir = os.path.join(real_media_dir, league, meeting_folder, 'photo')
     photo_path = find_photo_file(real_media_dir, league, meeting_folder, filename)
-    if photo_path:
-        real_photo_path = os.path.realpath(photo_path)
-        if os.path.commonpath([real_media_dir, real_photo_path]) == real_media_dir:
-            return send_file(photo_path)
+    if photo_path and _is_within_dir(photo_dir, photo_path):
+        return send_file(photo_path)
 
     abort(404)
 
@@ -141,47 +173,51 @@ def photo_crop() -> Response:
     except (ValueError, TypeError):
         abort(400, description="Invalid crop coordinates")
 
+    if not all(math.isfinite(v) for v in (norm_x, norm_y, norm_w, norm_h)):
+        abort(400, description="Invalid crop coordinates")
+
     if not league or not meeting_folder or not filename:
         abort(400, description="Missing required parameters")
 
     try:
-        race_db.check_for_dir_traversal([league, meeting_folder, filename])
+        _validate_media_segments(league, meeting_folder, filename)
     except ValueError:
         abort(400, description="Invalid path")
 
     media_dir = _require_media_dir()
     real_media_dir = os.path.realpath(media_dir)
+    photo_dir = os.path.join(real_media_dir, league, meeting_folder, 'photo')
     photo_path = find_photo_file(real_media_dir, league, meeting_folder, filename)
     if not photo_path:
         abort(404)
 
-    real_photo_path = os.path.realpath(photo_path)
-    if os.path.commonpath([real_media_dir, real_photo_path]) != real_media_dir:
+    if not _is_within_dir(photo_dir, photo_path):
         abort(403)
 
     try:
-        img = PILImage.open(photo_path)
-        img_w, img_h = img.size
+        with PILImage.open(photo_path) as img:
+            img_w, img_h = img.size
 
-        crop_x = max(0, min(img_w - 1, int(norm_x * img_w)))
-        crop_y = max(0, min(img_h - 1, int(norm_y * img_h)))
-        crop_w = max(1, min(img_w - crop_x, int(norm_w * img_w)))
-        crop_h = max(1, min(img_h - crop_y, int(norm_h * img_h)))
+            crop_x = max(0, min(img_w - 1, int(norm_x * img_w)))
+            crop_y = max(0, min(img_h - 1, int(norm_y * img_h)))
+            crop_w = max(1, min(img_w - crop_x, int(norm_w * img_w)))
+            crop_h = max(1, min(img_h - crop_y, int(norm_h * img_h)))
 
-        cropped_img = img.crop((crop_x, crop_y, crop_x + crop_w, crop_y + crop_h))
-        cropped_img = _apply_watermark(cropped_img)
+            cropped_img = img.crop((crop_x, crop_y, crop_x + crop_w, crop_y + crop_h))
+            cropped_img = _apply_watermark(cropped_img)
 
-        out_io = io.BytesIO()
-        cropped_img.convert('RGB').save(out_io, 'JPEG', quality=95)
-        out_io.seek(0)
+            out_io = io.BytesIO()
+            cropped_img.convert('RGB').save(out_io, 'JPEG', quality=95)
+            out_io.seek(0)
 
-        dot_idx = filename.rfind('.')
-        base_name = filename[:dot_idx] if dot_idx != -1 else filename
-        ext = filename[dot_idx:] if dot_idx != -1 else '.jpg'
-        download_name = f"{base_name}_cropped{ext}"
+            safe_name = os.path.basename(filename)
+            dot_idx = safe_name.rfind('.')
+            base_name = safe_name[:dot_idx] if dot_idx != -1 else safe_name
+            ext = safe_name[dot_idx:] if dot_idx != -1 else '.jpg'
+            download_name = f"{base_name}_cropped{ext}"
 
-        return send_file(out_io, mimetype='image/jpeg', as_attachment=True,
-                         download_name=download_name)
+            return send_file(out_io, mimetype='image/jpeg', as_attachment=True,
+                             download_name=download_name)
     except Exception as e:
         abort(500, description=f"Image processing error: {e}")
 
@@ -192,26 +228,28 @@ def _apply_watermark(img: Any) -> Any:
     if not os.path.exists(stamp_path):
         return img
 
-    stamp = PILImage.open(stamp_path)
-    stamp_w = img.width // 6
-    if stamp_w <= 0:
+    with PILImage.open(stamp_path) as stamp:
+        stamp_w = img.width // 6
+        if stamp_w <= 0:
+            return img
+
+        stamp_aspect = stamp.width / stamp.height
+        stamp_h = int(stamp_w / stamp_aspect)
+        if stamp_h <= 0:
+            return img
+
+        # Dynamically retrieve Lanczos/Antialias filter to satisfy mypy
+        resample_obj = getattr(PILImage, 'Resampling', PILImage)
+        resample_filter = getattr(resample_obj, 'LANCZOS', 1)
+        stamp_resized = stamp.resize((stamp_w, stamp_h), resample_filter)
+
+        margin = int(img.width * 0.02)
+        paste_x = img.width - stamp_w - margin
+        paste_y = img.height - stamp_h - margin
+
+        mask = stamp_resized if stamp_resized.mode in ('RGBA', 'LA') else None
+        img.paste(stamp_resized, (paste_x, paste_y), mask)
         return img
-
-    stamp_aspect = stamp.width / stamp.height
-    stamp_h = int(stamp_w / stamp_aspect)
-
-    # Dynamically retrieve Lanczos/Antialias filter to satisfy mypy
-    resample_obj = getattr(PILImage, 'Resampling', PILImage)
-    resample_filter = getattr(resample_obj, 'LANCZOS', 1)
-    stamp_resized = stamp.resize((stamp_w, stamp_h), resample_filter)
-
-    margin = int(img.width * 0.02)
-    paste_x = img.width - stamp_w - margin
-    paste_y = img.height - stamp_h - margin
-
-    mask = stamp_resized if stamp_resized.mode in ('RGBA', 'LA') else None
-    img.paste(stamp_resized, (paste_x, paste_y), mask)
-    return img
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +355,8 @@ def _gallery_league(league: str) -> str:
 
 def _gallery_meeting(league: str, meeting_date: str) -> str:
     """Render the per-meeting gallery page with photos and videos."""
+    if not _is_valid_iso_date(meeting_date):
+        abort(400, description='Invalid meeting date')
     sessions = db.find_sessions(leagues=league, date=meeting_date)
 
     available_classes = sorted(list(set(c for s in sessions for c in s.class_name)))
@@ -811,6 +851,8 @@ def _sort_albums_chronologically(albums: set[str], sessions: list) -> list[str]:
 
 def has_meeting_gallery(league: str, meeting_date: str) -> bool:
     """Return True if photos or videos exist in DB for the given league and meeting date."""
+    if not meeting_date or not _is_valid_iso_date(meeting_date):
+        return False
     acl = auth.get_current_acl()
     if not acl.get('see_gallery'):
         return False
