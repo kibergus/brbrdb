@@ -53,6 +53,17 @@ export const loadedChannels = new Set();
 export const loadingChannels = new Map();
 const pendingSinglePlotRenders = new Set();
 
+function escHtml(s) {
+    return String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function sanitizeCssColor(rawColor, fallback = '#38bdf8') {
+    const trimmed = String(rawColor || '').trim();
+    return /^(#[0-9a-fA-F]{3,8}|(?:rgb|hsl)a?\([\d.,\s%]+\)|[a-zA-Z]{3,20})$/.test(trimmed)
+        ? trimmed
+        : fallback;
+}
+
 const COLUMN_MAPPINGS = {
     steering: ['Steering Angle'],
     rps_fl: ['RPS FL', 'RPS_FL', 'WheelSpd FL', 'Wheel Speed FL'],
@@ -1969,7 +1980,7 @@ export function renderSingleChannelPlot(activeTab) {
                     const formattedName = activeTab.charAt(0).toUpperCase() + activeTab.slice(1).replace('_', ' ');
                     targetEl.innerHTML = `
                         <div style="display: flex; align-items: center; justify-content: center; height: 100%; color: var(--text-muted, #94a3b8); font-size: 13px;">
-                            ${formattedName} telemetry is not available for this session
+                            ${escHtml(formattedName)} telemetry is not available for this session
                         </div>
                     `;
                 }
@@ -3996,12 +4007,11 @@ function renderCustomLegend(tab, targetEl) {
         state.customPlotActiveComponents = state.customPlotActiveComponents || {};
         state.customPlotActiveComponents[tab] = state.customPlotActiveComponents[tab] || {};
         const compState = state.customPlotActiveComponents[tab];
-        const escHtml = (s) => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
         const buttons = (customGroup.channels || []).map((ch) => {
             const isOn = compState[ch.channel_id] !== false;
-            const c = ch.color || '#38bdf8';
-            const bg = isOn ? (String(c).startsWith('#') ? hexToRgba(c, 0.25) : 'rgba(56, 189, 248, 0.25)') : 'transparent';
+            const c = sanitizeCssColor(ch.color);
+            const bg = isOn ? (c.startsWith('#') ? hexToRgba(c, 0.25) : 'rgba(56, 189, 248, 0.25)') : 'transparent';
             const border = isOn ? c : 'rgba(255,255,255,0.1)';
             const textCol = isOn ? '#fff' : '#94a3b8';
             return `<button class="legend-toggle-btn" type="button" data-comp="${escHtml(ch.channel_id)}" style="background: ${bg}; border: 1px solid ${border}; color: ${textCol}; padding: 4px 8px; border-radius: 4px; font-size: 9px; font-weight: 700; cursor: pointer; transition: all 0.2s; outline: none;">${escHtml(ch.label || ch.channel_id)}</button>`;

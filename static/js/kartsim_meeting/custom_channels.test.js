@@ -207,6 +207,13 @@ describe('custom_channels.js & custom plot groups', () => {
         const field = customChannelFieldKey('heart_rate');
         expect(state.lapDataLookup['sess_1-14'].points[1][field]).toBeCloseTo(153.0);
         expect(state.lapDataLookup['sess_1-18'].points[2][field]).toBeCloseTo(178.0);
+
+        // JSON null gaps are skipped rather than coerced to 0
+        applyCustomChannelPayloadToLaps({
+            channel_id: 'gapped_metric',
+            series: [{ session_id: 'sess_1', lap_num: 14, align: 'distance', x: [0, 50, 100], y: [10, null, 30] }]
+        });
+        expect(state.lapDataLookup['sess_1-14'].points[2][customChannelFieldKey('gapped_metric')]).toBeCloseTo(20.0);
     });
 
     it('mounts & unmounts dynamic plot tabs across study switches, renders multi-channel EEG traces, and invalidates on mtime change', async () => {

@@ -84,6 +84,19 @@ describe('telemetry.js', () => {
         const clamped = getPointsAtDistancesMonotonic(lap, [-5, 25], ['speed']);
         expect(clamped.map(p => p.speed)).toEqual([50, 90]);
         expect(getPointsAtDistancesMonotonic({ points: [] }, [5])).toEqual([]);
+
+        // Null endpoint gaps are omitted rather than interpolated toward 0
+        const gappedLap = {
+            points: [
+                { dist: 0, speed: 60, time: 0 },
+                { dist: 10, speed: null, time: 1 }
+            ]
+        };
+        expect(getPointAtDistance(gappedLap, 5, 'speed').speed).toBeUndefined();
+        expect(getPointAtDistance(gappedLap, 5).speed).toBeUndefined();
+        expect(getPointAtDistance(gappedLap, 5).time).toBeCloseTo(0.5);
+        expect(getPointsAtDistancesMonotonic(gappedLap, [5], ['speed', 'time'])[0]).toMatchObject({ dist: 5, time: 0.5 });
+        expect(getPointsAtDistancesMonotonic(gappedLap, [5], ['speed'])[0].speed).toBeUndefined();
     });
 
     it('precalculates braking onsets (>5 threshold) and forward/central/backward acceleration', () => {

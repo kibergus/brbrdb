@@ -107,6 +107,8 @@ describe('plots_sync.js', () => {
         state.allSessionsData = [];
         state.lapDataLookup = {};
         state.activePlotChannels = new Set();
+        state.customPlotGroups = new Map();
+        state.customPlotActiveComponents = {};
         state.speedPlotVisible = false;
         state.deltaPlotVisible = false;
         state._syncLastRange = null;
@@ -434,6 +436,74 @@ describe('plots_sync.js', () => {
             expect(relayoutMock).toHaveBeenCalledTimes(2);
             expect(relayoutMock).toHaveBeenCalledWith(mockDeltaEl, { 'xaxis.range': [275, 330], 'xaxis.autorange': false });
             expect(relayoutMock).toHaveBeenCalledWith(mockSpeedEl, { 'xaxis.range': [275, 330], 'xaxis.autorange': false });
+        });
+
+        it('renders unavailable-channel message cleanly and sanitizes custom legend colors against CSS/attribute injection', () => {
+            const unavailableEl = { id: 'plot-area-gaze', innerHTML: '', style: {} };
+            const legendPlotEl = {
+                id: 'plot-area-cg',
+                style: {},
+                children: [],
+                querySelector: vi.fn(() => null),
+                appendChild(el) { this.children.push(el); return el; },
+                on: vi.fn()
+            };
+            const createdNodes = [];
+            vi.stubGlobal('document', {
+                head: { appendChild: vi.fn() },
+                getElementById: vi.fn((id) => {
+                    if (id === 'plot-area-gaze') return unavailableEl;
+                    if (id === 'plot-area-cg') return legendPlotEl;
+                    return null;
+                }),
+                createElement: vi.fn(() => {
+                    const node = { className: '', style: {}, innerHTML: '', querySelectorAll: () => [] };
+                    createdNodes.push(node);
+                    return node;
+                })
+            });
+            vi.stubGlobal('Plotly', {
+                react: vi.fn(),
+                purge: vi.fn(),
+                relayout: vi.fn(),
+                Plots: { resize: vi.fn() }
+            });
+
+            state.allSessionsData = [{ session_id: 's1', columns: [] }];
+            state.lapDataLookup = {
+                's1-1': {
+                    lapId: 's1-1',
+                    lap_num: 1,
+                    points: [{ dist: 0, _custom_c1: 1, _custom_c2: 2 }, { dist: 50, _custom_c1: 3, _custom_c2: 4 }]
+                }
+            };
+            state.groups = ['A'];
+            state.groupEnabled = { A: true };
+            state.groupVisibilityMap = { A: true };
+            state.groupSelectionsMap = { A: new Set(['s1-1']) };
+            state.trackData = { lap_length: 100 };
+            state.customPlotGroups = new Map([
+                ['cg', {
+                    id: 'cg',
+                    label: 'Custom Group',
+                    color_mode: 'channel',
+                    channels: [
+                        { channel_id: 'c1', label: 'C1', color: 'red" onclick="alert(1)' },
+                        { channel_id: 'c2', label: 'C2', color: '#22c55e' }
+                    ]
+                }]
+            ]);
+
+            renderSingleChannelPlot('gaze');
+            expect(unavailableEl.innerHTML).toContain('Gaze telemetry is not available for this session');
+
+            loadedChannels.add('cg');
+            renderSingleChannelPlot('cg');
+            const legendNode = createdNodes.find(n => n.className === 'custom-plot-legend');
+            expect(legendNode).toBeDefined();
+            expect(legendNode.innerHTML).toContain('#38bdf8');
+            expect(legendNode.innerHTML).toContain('#22c55e');
+            expect(legendNode.innerHTML).not.toContain('onclick=');
         });
     });
 });

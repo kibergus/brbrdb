@@ -99,6 +99,7 @@ function normalizeNumericPairs(rawX, rawY) {
     let prevX = -Infinity;
 
     for (let i = 0; i < len; i++) {
+        if (rawX[i] === null || rawX[i] === undefined || rawY[i] === null || rawY[i] === undefined) continue;
         const x = Number(rawX[i]);
         const y = Number(rawY[i]);
         if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
@@ -410,7 +411,11 @@ export function syncCustomChannelsManifest(
 
         if (descChanged || cacheStale) {
             state.customChannelPayloads.delete(cacheKey);
-            _inflightPayloadFetches.delete(cacheKey);
+            for (const key of _inflightPayloadFetches.keys()) {
+                if (key.startsWith(`${cacheKey}@`)) {
+                    _inflightPayloadFetches.delete(key);
+                }
+            }
             invalidatedChannelIds.add(chId);
             clearCustomFieldFromAllLaps(chId);
         }
@@ -525,11 +530,14 @@ export async function ensureCustomPlotGroupLoaded(groupId) {
                         channelsById.set(String(item.channel_id), item);
                     }
                 });
-                state.customChannelPayloads.set(cacheKey, {
-                    mtime: desc.mtime,
-                    url: desc.url,
-                    channelsById
-                });
+                const currentDesc = state.customChannels && state.customChannels.get(desc.channel_id);
+                if (currentDesc && currentDesc.mtime === desc.mtime && currentDesc.url === desc.url) {
+                    state.customChannelPayloads.set(cacheKey, {
+                        mtime: desc.mtime,
+                        url: desc.url,
+                        channelsById
+                    });
+                }
             } finally {
                 _inflightPayloadFetches.delete(inflightKey);
             }

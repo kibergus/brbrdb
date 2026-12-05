@@ -59,19 +59,19 @@ export function getPointAtDistance(lap, distance, targetKeys = null) {
         if (Array.isArray(targetKeys)) {
             for (let i = 0; i < targetKeys.length; i++) {
                 const key = targetKeys[i];
-                if (typeof p1[key] === 'number') {
+                if (typeof p1[key] === 'number' && typeof p2[key] === 'number') {
                     result[key] = p1[key] + fraction * (p2[key] - p1[key]);
                 }
             }
         } else {
             const key = targetKeys;
-            if (typeof p1[key] === 'number') {
+            if (typeof p1[key] === 'number' && typeof p2[key] === 'number') {
                 result[key] = p1[key] + fraction * (p2[key] - p1[key]);
             }
         }
     } else {
         for (let key in p1) {
-            if (typeof p1[key] === 'number' && key !== 'dist') {
+            if (typeof p1[key] === 'number' && typeof p2[key] === 'number' && key !== 'dist') {
                 result[key] = p1[key] + fraction * (p2[key] - p1[key]);
             }
         }
@@ -125,19 +125,19 @@ export function getPointsAtDistancesMonotonic(lap, distances, targetKeys = null)
                 if (Array.isArray(targetKeys)) {
                     for (let k = 0; k < targetKeys.length; k++) {
                         const key = targetKeys[k];
-                        if (typeof p1[key] === 'number') {
+                        if (typeof p1[key] === 'number' && typeof p2[key] === 'number') {
                             result[key] = p1[key] + fraction * (p2[key] - p1[key]);
                         }
                     }
                 } else {
                     const key = targetKeys;
-                    if (typeof p1[key] === 'number') {
+                    if (typeof p1[key] === 'number' && typeof p2[key] === 'number') {
                         result[key] = p1[key] + fraction * (p2[key] - p1[key]);
                     }
                 }
             } else {
                 for (let key in p1) {
-                    if (typeof p1[key] === 'number' && key !== 'dist') {
+                    if (typeof p1[key] === 'number' && typeof p2[key] === 'number' && key !== 'dist') {
                         result[key] = p1[key] + fraction * (p2[key] - p1[key]);
                     }
                 }
