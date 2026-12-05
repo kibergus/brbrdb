@@ -58,3 +58,8 @@ function togglePilot(btn) {
         input.classList.remove('disabled-input');
     }
 }
+
+if (typeof window !== 'undefined') {
+    window.addPilot = addPilot;
+    window.togglePilot = togglePilot;
+}

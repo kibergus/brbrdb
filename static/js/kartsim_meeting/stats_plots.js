@@ -17,7 +17,7 @@
 
 import { state } from './state.js';
 import { formatLapTime, parseLapTime } from '../utils.js';
-import { getSpeedAtDistance, getMinSpeedInRange } from './telemetry.js';
+import { getMinSpeedInRange } from './telemetry.js';
 import { selectTurnAndSwitchToMap } from './lap_selection.js';
 import {
   getRedThreshold,
@@ -121,7 +121,7 @@ export function renderStatsPlots() {
         const lap = state.lapDataLookup ? state.lapDataLookup[lapId] : null;
         if (lap) {
           const sessionId = lap.session_id || lapId.slice(0, lapId.lastIndexOf('-'));
-          const session = (state.allSessionsData || []).find(s => s.session_id == sessionId);
+          const session = (state.allSessionsData || []).find(s => String(s.session_id) === String(sessionId));
           selectedLaps.push({
             ...lap,
             group: group,
@@ -511,19 +511,18 @@ function renderTurnGapsPlot(laps) {
     }
   });
 
-  let yMax = 2.0;
   let yMin = -0.05;
   let yRangeTop = 2.12;
   let tickvals = [0, 0.5, 1.0, 1.5, 2.0];
 
   if (!hasOutliers && maxObservedGap > 0) {
-    let step = 0.5;
+    let step;
     if (maxObservedGap <= 0.15) step = 0.05;
     else if (maxObservedGap <= 0.4) step = 0.1;
     else if (maxObservedGap <= 1.0) step = 0.2;
     else step = 0.5;
 
-    yMax = Math.min(2.0, Math.ceil(maxObservedGap / step) * step);
+    const yMax = Math.min(2.0, Math.ceil(maxObservedGap / step) * step);
     yMin = -0.03 * yMax;
     yRangeTop = yMax + (step * 0.25);
 

@@ -37,6 +37,8 @@ export default [
         L: "readonly", // Leaflet
         getMedian: "readonly",
         parseLapTime: "readonly",
+        getPercentile: "readonly",
+        getSteeringTicks: "readonly",
       }
     },
     rules: {
@@ -46,7 +48,7 @@ export default [
     }
   },
   {
-    files: ["static/js/utils.js", "**/*.test.js"],
+    files: ["static/js/utils.js", "static/js/meeting_socials.js", "static/js/stats_plots.js", "static/js/telemetry_plot.js", "**/*.test.js"],
     languageOptions: {
       sourceType: "module",
       globals: {

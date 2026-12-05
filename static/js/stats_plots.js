@@ -20,6 +20,12 @@
  * Shared between the meeting dashboard (kartsim_meeting) and standalone coaching reports.
  */
 
+function escHtml(s) {
+  return String((s === null || s === undefined) ? '' : s).replace(/[&<>"']/g, function(ch) {
+    return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+  });
+}
+
 // --- 1. Color Scale & Math Utilities ---
 
 /**
@@ -381,12 +387,12 @@ export function generateMinimapSvg(trackData, options) {
         : (options.font_size || defaultBaseFontSize);
       var fontWeight = isHighlighted ? '900' : '800';
 
-      labelsSvg += '<text x="' + lblX + '" y="' + lblY + '" fill="' + textColor + '" font-size="' + fontSize + '" font-weight="' + fontWeight + '" text-anchor="middle" dominant-baseline="central" style="paint-order: stroke fill; stroke: #000000; stroke-width: 3.5px; stroke-linejoin: round; text-shadow: 0 0 6px #000000, 0 0 10px #000000;">' + turnName + '</text>';
+      labelsSvg += '<text x="' + lblX + '" y="' + lblY + '" fill="' + textColor + '" font-size="' + fontSize + '" font-weight="' + fontWeight + '" text-anchor="middle" dominant-baseline="central" style="paint-order: stroke fill; stroke: #000000; stroke-width: 3.5px; stroke-linejoin: round; text-shadow: 0 0 6px #000000, 0 0 10px #000000;">' + escHtml(turnName) + '</text>';
     }
   });
 
   var maxHeightStyle = options.max_height ? 'max-height: ' + options.max_height + ';' : '';
-  var titleHtml = options.title ? '<div style="flex-shrink: 0; font-size: 0.85rem; font-weight: 700; color: #94a3b8; margin-bottom: 0.4rem; text-align: center;">' + options.title + '</div>' : '';
+  var titleHtml = options.title ? '<div style="flex-shrink: 0; font-size: 0.85rem; font-weight: 700; color: #94a3b8; margin-bottom: 0.4rem; text-align: center;">' + escHtml(options.title) + '</div>' : '';
 
   var legendHtml = '';
   if (turnDiffs && options.show_legend !== false) {

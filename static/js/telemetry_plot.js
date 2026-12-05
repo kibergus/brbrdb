@@ -373,7 +373,6 @@
 
           var startM = options.start_m !== undefined ? options.start_m : 0;
           var endM = options.end_m !== undefined ? options.end_m : 1000;
-          var requestedLapsNum = (options.laps || []).map(function(v) { return Number(v); });
           var channels = options.channels || ['Speed', 'Throttle', 'Brake', 'Steering Angle', 'Delta Time'];
           var verticalLines = options.vertical_lines || [];
           var highlightRanges = options.highlight_ranges || [];
@@ -640,14 +639,15 @@
               fixedrange: true
             };
 
+            var span, pad;
             if (normCh === 'speed' && mm && isFinite(mm.min) && isFinite(mm.max)) {
-              var span = mm.max - mm.min;
-              var pad = Math.max(1.0, span * 0.1);
+              span = mm.max - mm.min;
+              pad = Math.max(1.0, span * 0.1);
               yConfig.range = [Math.floor(mm.min - pad), Math.ceil(mm.max + pad)];
               yConfig.autorange = false;
             } else if ((normCh === 'steering' || normCh === 'steering angle') && mm && isFinite(mm.min) && isFinite(mm.max)) {
-              var span = mm.max - mm.min;
-              var pad = Math.max(1.0, span * 0.1);
+              span = mm.max - mm.min;
+              pad = Math.max(1.0, span * 0.1);
               var min = mm.min - pad;
               var max = mm.max + pad;
               var ticksFn = (typeof getSteeringTicks === 'function') ? getSteeringTicks : (global && global.getSteeringTicks);
@@ -668,7 +668,7 @@
             } else if (isDeltaTime(ch) && mm && isFinite(mm.min) && isFinite(mm.max)) {
               var dtMin = Math.min(0, mm.min);
               var dtMax = Math.max(0.05, mm.max);
-              var pad = (dtMax - dtMin) * 0.15;
+              pad = (dtMax - dtMin) * 0.15;
               yConfig.range = [dtMin - pad, dtMax + pad];
               yConfig.autorange = false;
             }

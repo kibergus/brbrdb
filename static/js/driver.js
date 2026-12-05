@@ -22,6 +22,10 @@
 
 let updateChart;
 
+function escHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
 const createStickyYAxisPlugin = (targetCanvasId) => {
     return {
         id: 'stickyYAxis_' + targetCanvasId,
@@ -205,18 +209,18 @@ document.addEventListener('DOMContentLoaded', () => {
                     else if (condLower.includes('wet')) color = '#3b82f6';
                     else if (condLower.includes('damp')) color = '#7dd3fc';
 
-                    conditionHtml = `<span style="color: ${color}; font-weight: bold; margin-left: 8px;">${condition}</span>`;
+                    conditionHtml = `<span style="color: ${color}; font-weight: bold; margin-left: 8px;">${escHtml(condition)}</span>`;
                 }
 
                 let innerHtml = '<div style="font-weight: 600; margin-bottom: 6px; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 4px; display: flex; align-items: center; justify-content: space-between;">';
                 titleLines.forEach(function (title) {
-                    innerHtml += '<span>' + title + '</span>';
+                    innerHtml += '<span>' + escHtml(title) + '</span>';
                 });
                 innerHtml += conditionHtml + '</div>';
 
                 innerHtml += '<div style="display: flex; flex-direction: column; gap: 4px;">';
                 bodyLines.forEach(function (body) {
-                    innerHtml += '<div style="display: flex; align-items: center; gap: 6px;">' + body + '</div>';
+                    innerHtml += '<div style="display: flex; align-items: center; gap: 6px;">' + escHtml(body) + '</div>';
                 });
                 innerHtml += '</div>';
 
@@ -273,7 +277,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         const pt = groupedData[groupKey].data.find(d => d.date_time === dt);
                         if (pt && pt.session_id) {
                             const url = `/session/${encodeURIComponent(pt.orig_league)}/${encodeURIComponent(pt.orig_class)}/${encodeURIComponent(pt.date)}/${encodeURIComponent(pt.track)}/${encodeURIComponent(pt.session_id)}`;
-                            window.open(url, '_blank');
+                            window.open(url, '_blank', 'noopener,noreferrer');
                         }
                     }
                 },
@@ -399,7 +403,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         const pt = groupedData[groupKey].data.find(d => d.date_time === dt);
                         if (pt && pt.session_id) {
                             const url = `/session/${encodeURIComponent(pt.orig_league)}/${encodeURIComponent(pt.orig_class)}/${encodeURIComponent(pt.date)}/${encodeURIComponent(pt.track)}/${encodeURIComponent(pt.session_id)}`;
-                            window.open(url, '_blank');
+                            window.open(url, '_blank', 'noopener,noreferrer');
                         }
                     }
                 },
@@ -918,7 +922,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
                         <circle cx="12" cy="10" r="3"></circle>
                     </svg>
-                    <span>${selectedTrack}</span>
+                    <span>${escHtml(selectedTrack)}</span>
                 `;
 
                 pill.addEventListener('click', (e) => {
@@ -969,7 +973,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         <line x1="8" y1="2" x2="8" y2="6"></line>
                         <line x1="3" y1="10" x2="21" y2="10"></line>
                     </svg>
-                    <span>${selectedYear}</span>
+                    <span>${escHtml(selectedYear)}</span>
                 `;
 
                 pill.addEventListener('click', (e) => {

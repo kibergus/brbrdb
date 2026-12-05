@@ -177,6 +177,14 @@ describe('stats_plots.js', () => {
       };
       const svgNamedB = generateMinimapSvg(unnamedFirst, { highlight_turn: 'Turn B', highlight_color: '#10b981' });
       expect(svgNamedB).toMatch(/fill="#10b981"[^>]*>Turn B</);
+
+      const xssSvg = generateMinimapSvg({
+        ...trackData,
+        turns: [{ name: '<script>alert(1)</script>', start: 50, end: 150, apex: [100] }]
+      }, { title: '<img src=x onerror=1>' });
+      expect(xssSvg).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+      expect(xssSvg).toContain('&lt;img src=x onerror=1&gt;');
+      expect(xssSvg).not.toContain('<script>');
     });
   });
 

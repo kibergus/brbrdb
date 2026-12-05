@@ -235,6 +235,7 @@ def test_see_leagues_permission() -> None:
     client = app.app.test_client()
     mock_keys = {
         'rotax_only_key': {'see_leagues': ['rotax'], 'see_drivers': True},
+        'no_leagues_key': {'see_leagues': [], 'see_drivers': True},
         'all_leagues_key': {'see_leagues': ['*'], 'see_drivers': True},
     }
     with patch('auth.load_keys', return_value=mock_keys):
@@ -242,9 +243,26 @@ def test_see_leagues_permission() -> None:
         assert client.get('/league/rotax', environ_base=REMOTE_ENV).status_code != 403
         assert client.get('/league/kartsim/last', environ_base=REMOTE_ENV).status_code == 403
         assert client.get('/meeting/kartsim/cadet/2026-05-10/Rowrah', environ_base=REMOTE_ENV).status_code == 403
+        for plot_path in (
+            '/gap_plot.png?session=kartsim/cadet/2026-05-10/Rowrah/s1',
+            '/combined_plot.png?session=kartsim/cadet/2026-05-10/Rowrah/s1',
+        ):
+            assert client.get(plot_path, environ_base=REMOTE_ENV).status_code == 403
+
+        with (
+            patch('database.db.list_leagues', return_value=['rotax', 'kartsim']),
+            patch('database.db.load', return_value=pd.DataFrame()) as mock_load,
+        ):
+            resp_drv = client.get('/driver_plot/Alexey.png', environ_base=REMOTE_ENV)
+            assert resp_drv.status_code == 404
+            assert mock_load.call_args.kwargs['leagues'] == ('rotax',)
 
         resp_league_list = client.get('/league', environ_base=REMOTE_ENV)
         assert resp_league_list.status_code == 200 and 'KartSim' not in resp_league_list.get_data(as_text=True)
+
+        client.set_cookie('auth_key', 'no_leagues_key')
+        assert client.get('/driver_plot/Alexey.png', environ_base=REMOTE_ENV).status_code == 403
+        assert client.get('/driver_percentile_plot/Alexey.png', environ_base=REMOTE_ENV).status_code == 403
 
         client.set_cookie('auth_key', 'all_leagues_key')
         assert client.get('/league/kartsim/last', environ_base=REMOTE_ENV).status_code != 403

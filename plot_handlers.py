@@ -31,6 +31,38 @@ from race_tools import sanitize
 plots_blueprint = Blueprint('plots', __name__)
 
 
+def _check_session_params_league_acl(session_params: list[str]) -> None:
+    """Abort with 403 if the current key cannot view any league referenced in session_params."""
+    acl = auth.get_current_acl()
+    see_leagues = acl.get('see_leagues')
+    if not see_leagues or not isinstance(see_leagues, list):
+        abort(403, description='Access to this league is restricted')
+    for param in session_params:
+        parts = param.split('/')
+        if len(parts) == 5 and not auth.can_see_league(acl, parts[0]):
+            abort(403, description='Access to this league is restricted')
+
+
+def _resolve_allowed_driver_leagues(
+    acl: dict[str, Any], requested_leagues: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Validate requested leagues against ACL or scope unfiltered driver queries to allowed leagues."""
+    if requested_leagues:
+        for lg in requested_leagues:
+            if not auth.can_see_league(acl, lg):
+                abort(403, description='Access to this league is restricted')
+        return requested_leagues
+    see_leagues = acl.get('see_leagues')
+    if not see_leagues or not isinstance(see_leagues, list):
+        abort(403, description='Access to this league is restricted')
+    if '*' in see_leagues:
+        return ()
+    allowed = tuple(lg for lg in db.list_leagues() if auth.can_see_league(acl, lg))
+    if not allowed:
+        abort(403, description='Access to this league is restricted')
+    return allowed
+
+
 class SessionPlotInfo(TypedDict):
     title: str
     session_id: str
@@ -459,6 +491,7 @@ def _get_gap_plot_bytes(
 def gap_plot() -> Response:
     """Route for gap plots, calculating filename for 'Save As' via headers."""
     session_params = request.args.getlist('session')
+    _check_session_params_league_acl(session_params)
     aspect = request.args.get('aspect')
     max_y = request.args.get('maxy', type=float)
 
@@ -531,6 +564,7 @@ def _get_combined_plot_bytes(
 def combined_plot() -> Response:
     """Combine violin and gap plots on one diagram for given sessions."""
     session_params = request.args.getlist('session')
+    _check_session_params_league_acl(session_params)
     aspect = request.args.get('aspect')
     max_y = request.args.get('maxy', type=float)
     max_y_violin = request.args.get('maxy_violin', type=float)
@@ -575,7 +609,7 @@ def driver_plot(name: str) -> Response:
     acl = auth.get_current_acl()
     if not acl.get('see_drivers'):
         abort(403, description='Access to drivers is restricted')
-    leagues = tuple(request.args.getlist('leagues'))
+    leagues = _resolve_allowed_driver_leagues(acl, tuple(request.args.getlist('leagues')))
     classes = tuple(request.args.getlist('classes'))
     track = request.args.get('track')
     year = request.args.get('year')
@@ -635,7 +669,7 @@ def driver_percentile_plot(name: str) -> Response:
     acl = auth.get_current_acl()
     if not acl.get('see_drivers'):
         abort(403, description='Access to drivers is restricted')
-    leagues = tuple(request.args.getlist('leagues'))
+    leagues = _resolve_allowed_driver_leagues(acl, tuple(request.args.getlist('leagues')))
     classes = tuple(request.args.getlist('classes'))
     track = request.args.get('track')
     year = request.args.get('year')

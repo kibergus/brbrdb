@@ -207,7 +207,16 @@
             } else if (meetings.length > 1) {
                 label = `${s.date} ${s.className}: ${s.sessionId}`;
             }
-            item.innerHTML = `<span style="color: var(--accent, #38bdf8);">•</span> <span style="font-family: monospace; word-break: break-all;">${label}</span>`;
+            const dot = document.createElement('span');
+            dot.style.color = 'var(--accent, #38bdf8)';
+            dot.textContent = '•';
+            const textSpan = document.createElement('span');
+            textSpan.style.fontFamily = 'monospace';
+            textSpan.style.wordBreak = 'break-all';
+            textSpan.textContent = label;
+            item.appendChild(dot);
+            item.appendChild(document.createTextNode(' '));
+            item.appendChild(textSpan);
             sessionsList.appendChild(item);
         });
     }

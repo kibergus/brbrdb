@@ -105,7 +105,7 @@ export function getSteeringTicks(min, max) {
         [min, max] = [max, min];
     }
     const span = Math.max(10, max - min);
-    let step = 10;
+    let step;
     if (span <= 25) step = 5;
     else if (span <= 60) step = 10;
     else if (span <= 120) step = 15;

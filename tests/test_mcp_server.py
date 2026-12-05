@@ -953,6 +953,11 @@ def test_report_permissions_and_authorship(reports_dir: Path, monkeypatch: pytes
     with pytest.raises(PermissionError, match='only the report author can edit'):
         server.save_report(content=f'{VALID_REPORT_HEADER}<div>Overwritten</div>', report_id=report_id)
 
+    untracked_id = str(uuid.uuid4())
+    (reports_dir / f'{untracked_id}.html').write_text(f'{VALID_REPORT_HEADER}<div>Untracked</div>')
+    with pytest.raises(PermissionError, match='only the report author can edit'):
+        server.edit_report(report_id=untracked_id, target_content='Untracked', replacement_content='Hijacked')
+
     monkeypatch.setattr('auth.load_keys', lambda: {
         'admin-key': {'is_admin': True, 'manage_reports': True},
     })

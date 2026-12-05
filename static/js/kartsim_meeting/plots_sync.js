@@ -398,7 +398,6 @@ export function updateAccelerationPlot(targetDist) {
         const groupLaps = groupLapsMap[g] || [];
         if (groupLaps.length === 0) return;
 
-        const isA = (g === 'A');
         const color = getGroupColor(g);
         const dash = 'solid';
         const width = 4;
@@ -773,7 +772,6 @@ export function updateSlipAnglePlot(targetDist) {
         const groupLaps = groupLapsMap[g] || [];
         if (groupLaps.length === 0) return;
 
-        const isA = (g === 'A');
         const color = getGroupColor(g);
         const dash = 'solid';
         const width = 4;

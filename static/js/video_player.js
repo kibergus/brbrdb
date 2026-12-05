@@ -288,7 +288,7 @@ export class PanoramaViewer {
         gl.bindTexture(gl.TEXTURE_2D, this.texture);
         try {
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
-        } catch (e) {
+        } catch {
             return;
         }
         this.render();

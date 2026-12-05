@@ -19,7 +19,6 @@
  * Telemetry computation and animation logic.
  */
 import { state } from './state.js';
-import { parseLapTime } from '../utils.js';
 
 export function findSegmentIndex(points, targetDist) {
     if (!points || points.length < 2) return -1;

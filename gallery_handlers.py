@@ -218,8 +218,9 @@ def photo_crop() -> Response:
 
             return send_file(out_io, mimetype='image/jpeg', as_attachment=True,
                              download_name=download_name)
-    except Exception as e:
-        abort(500, description=f"Image processing error: {e}")
+    except Exception:
+        logger.exception('Image processing error for %s', photo_path)
+        abort(500, description='Image processing error')
 
 
 def _apply_watermark(img: Any) -> Any:

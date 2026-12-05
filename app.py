@@ -1340,6 +1340,13 @@ def session_view(league: str, class_name: str, date: str, track: str, session_id
     raw_weather = session_data.iloc[0].get('Weather')
     weather_str = str(raw_weather).replace('_', ' ').capitalize() if pd.notna(raw_weather) and raw_weather else ''
 
+    raw_alpha_url = session_data.iloc[0].get('AlphaTimingURL', '')
+    safe_alpha_url = (
+        raw_alpha_url.strip()
+        if isinstance(raw_alpha_url, str) and raw_alpha_url.strip().startswith(('http://', 'https://'))
+        else ''
+    )
+
     session_metadata = {
         'session_id': session_id,
         'session_name': session_name,
@@ -1351,7 +1358,7 @@ def session_view(league: str, class_name: str, date: str, track: str, session_id
         'track_conditions': session_data.iloc[0].get('TrackConditions', ''),
         'temperature': session_data.iloc[0].get('Temperature', ''),
         'weather': weather_str,
-        'alphatiming_url': session_data.iloc[0].get('AlphaTimingURL', ''),
+        'alphatiming_url': safe_alpha_url,
         'is_final': sanitize.is_final_session(session_name)
     }
 

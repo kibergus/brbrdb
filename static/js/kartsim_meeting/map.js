@@ -104,7 +104,7 @@ export function calculateBoundsZoom(bounds, mapDim) {
 
         const result = Math.min(latZoom, lngZoom);
         return (isFinite(result) && result > 5) ? Math.round(result * 10) / 10 : 17.5;
-    } catch (e) {
+    } catch {
         return 17.5;
     }
 }
@@ -1343,7 +1343,7 @@ export function addTrackMarker(p1, p2, label, color) {
             markerContent.textContent = label;
             markerContent.style.color = color;
             markerContent.style.borderColor = color;
-        } catch (e) {
+        } catch {
             markerContent = null;
         }
     }

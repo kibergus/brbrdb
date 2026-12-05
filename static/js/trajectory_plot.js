@@ -361,7 +361,7 @@ export class TrajectoryPlot {
                 const lapDate = l.date || s.date || this.options.date || '';
                 const lapTrack = l.track || s.track || this.options.track || '';
 
-                let matchedSpec = null;
+                let matchedSpec;
                 if (lapSpecs.length === 0) {
                     matchedSpec = true;
                 } else {

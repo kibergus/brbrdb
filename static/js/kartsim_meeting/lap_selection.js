@@ -23,9 +23,9 @@ import { parseLapTime } from '../utils.js';
 import { getTurnTime, animateSlider, getPointAtDistance } from './telemetry.js';
 import { updateTelemetryPlots, updateAccelerationPlot, updateSlipAnglePlot, renderExpandablePlots, updateExpandablePlotsVisibility, togglePlot, setVisiblePlots, applyTelemetryXRange } from './plots_sync.js';
 import { renderStatsPlots } from './stats_plots.js';
-import { initMap, loadTrackPoints, calculateBoundsZoom, updateAllPolylineColors, getReferenceLap, updateDistanceMarker, setMapType, setTrajectoryColorMode, matchesRequestedLap, createLapPolylines } from './map.js';
+import { initMap, loadTrackPoints, updateAllPolylineColors, getReferenceLap, updateDistanceMarker, setMapType, setTrajectoryColorMode, matchesRequestedLap, createLapPolylines } from './map.js';
 import { debouncedUpdateURL } from './url_sync.js';
-import { GROUP_PALETTE, getGroupColor, hexToRgba } from './palette.js';
+import { GROUP_PALETTE, getGroupColor } from './palette.js';
 import { setActiveAgentOverlays, toggleAgentOverlay, refreshActiveCursorOverlays } from './agent_overlays.js';
 import { normalizePlotGroupId, closePlotFolderPopover } from './plot_toolbar.js';
 import { setPlotHeatmapHighlightLap } from './plot_heatmap.js';
@@ -158,7 +158,7 @@ export function collapseSidePanel(triggerResize = true) {
     state.sidePanelCollapsed = true;
     try {
         localStorage.setItem('kartsim_side_panel_collapsed', '1');
-    } catch (e) {}
+    } catch { /* ignore storage errors */ }
 
     if (toggleBtn) {
         toggleBtn.setAttribute('title', 'Expand panel');
@@ -182,7 +182,7 @@ export function expandSidePanel(triggerResize = true) {
     state.sidePanelCollapsed = false;
     try {
         localStorage.setItem('kartsim_side_panel_collapsed', '0');
-    } catch (e) {}
+    } catch { /* ignore storage errors */ }
 
     if (toggleBtn) {
         toggleBtn.setAttribute('title', 'Collapse panel');
@@ -197,7 +197,7 @@ export function expandSidePanel(triggerResize = true) {
             sidePanel.style.width = '380px';
             state.sidePanelWidth = 380;
         }
-    } catch (e) {
+    } catch {
         if (!sidePanel.style.width) {
             sidePanel.style.width = '380px';
         }
@@ -214,7 +214,6 @@ export function expandSidePanel(triggerResize = true) {
 export function initSidePanelResizer() {
     const sidePanel = document.querySelector('.map-side-panel');
     const resizer = document.getElementById('side-panel-resizer');
-    const toggleBtn = document.getElementById('side-panel-toggle-btn');
     if (!sidePanel) return;
 
     let savedCollapsed = null;
@@ -222,7 +221,7 @@ export function initSidePanelResizer() {
     try {
         savedCollapsed = localStorage.getItem('kartsim_side_panel_collapsed');
         savedWidth = localStorage.getItem('kartsim_side_panel_width');
-    } catch (e) {}
+    } catch { /* ignore storage errors */ }
 
     if (savedWidth) {
         const parsed = parseInt(savedWidth, 10);
@@ -284,7 +283,7 @@ export function initSidePanelResizer() {
         resizer.classList.remove('active');
         try {
             localStorage.setItem('kartsim_side_panel_width', sidePanel.offsetWidth);
-        } catch (e) {}
+        } catch { /* ignore storage errors */ }
 
         triggerPlotsResize();
     });
@@ -1066,7 +1065,7 @@ export function updateSortUI() {
     const turnSelector = document.getElementById('turn-selector');
     if (turnSelector) {
         turnSelector.style.display = (mode === 'turn') ? 'block' : 'none';
-        if (state.currentTurnIdx !== undefined && turnSelector.value != state.currentTurnIdx) {
+        if (state.currentTurnIdx !== undefined && String(turnSelector.value) !== String(state.currentTurnIdx)) {
             turnSelector.value = state.currentTurnIdx;
         }
     }

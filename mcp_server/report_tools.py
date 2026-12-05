@@ -124,14 +124,13 @@ def _check_author_permission(clean_id: str, author_key: str) -> None:
     """Ensure that the caller is the author of the specified report."""
     authors = _load_authors()
     record = authors.get(clean_id)
-    if record:
-        owner_key = record.get('author_key')
-        if owner_key and owner_key != author_key and not _is_report_admin(author_key):
-            raise PermissionError(
-                f"Permission denied: only the report author can edit report '{clean_id}'. "
-                "Guidance for agent: Only the original author can edit this report. Inform the user and "
-                "suggest saving as a new report if permitted and requested."
-            )
+    owner_key = record.get('author_key') if isinstance(record, dict) else None
+    if (not owner_key or owner_key != author_key) and not _is_report_admin(author_key):
+        raise PermissionError(
+            f"Permission denied: only the report author can edit report '{clean_id}'. "
+            "Guidance for agent: Only the original author can edit this report. Inform the user and "
+            "suggest saving as a new report if permitted and requested."
+        )
 
 
 def save_report_impl(content: str, report_id: str | None = None) -> dict[str, Any]:
