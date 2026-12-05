@@ -165,6 +165,24 @@ class _SimpleWsClient:
             if time.monotonic() >= deadline:
                 raise TimeoutError('Timed out waiting for matching WS frame')
 
+    def ping_pong(self, payload: bytes, timeout: float = 4.0) -> bytes:
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        frame = bytes([0x89, 0x80 | len(payload)]) + mask + masked
+        self._sock.sendall(frame)
+        self._sock.settimeout(timeout)
+        while True:
+            hdr = self._read_exact(2)
+            opcode = hdr[0] & 0x0F
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack('>H', self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack('>Q', self._read_exact(8))[0]
+            body = self._read_exact(length)
+            if opcode == 0xA:
+                return body
+
     def close(self) -> None:
         try:
             self._sock.close()
@@ -305,12 +323,16 @@ def test_sidecar_studies_manifest_cors_and_path_jailing(
         }),
         encoding='utf-8',
     )
-    (study_b / 'plot_groups.json').write_text(json.dumps({'groups': []}), encoding='utf-8')
+    (study_b / 'plot_groups.json').write_text(
+        json.dumps({'groups': [{'id': 'valid_grp', 'channels': [None, 'ch1']}]}),
+        encoding='utf-8',
+    )
 
-    # Secret file outside studies/ with symlink inside study_a pointing to it
+    # Secret file (and dangling target) outside studies/ with symlinks inside study_a
     outside_secret = tmp_path / 'outside_secret.geojson'
     outside_secret.write_text('{"secret": true}', encoding='utf-8')
     (study_a / 'overlays' / 'escape.geojson').symlink_to(outside_secret)
+    (study_a / 'overlays' / 'dangling_escape.geojson').symlink_to(tmp_path / 'does_not_exist.geojson')
 
     # 1. Preflight CORS + Private Network Access headers
     opt_status, opt_headers, _ = _http_request(
@@ -355,7 +377,9 @@ def test_sidecar_studies_manifest_cors_and_path_jailing(
     assert json.loads(miss_raw.decode('utf-8'))['channels'] == []
 
     _, _, sb_raw = _http_request(f'{base_url}/api/workspace/manifest?study=2026-04-12_buckmore_eeg')
-    sb_overlays = {o['id']: o for o in json.loads(sb_raw.decode('utf-8'))['overlays']}
+    sb_manifest = json.loads(sb_raw.decode('utf-8'))
+    sb_overlays = {o['id']: o for o in sb_manifest['overlays']}
+    assert [g['id'] for g in sb_manifest['plot_groups']] == ['valid_grp']
     assert 'plot_groups' not in sb_overlays
     assert sb_overlays['gaze_custom']['render'] == 'cursor'
     assert sb_overlays['gaze_custom']['label'] == 'Custom Cursor Gaze'
@@ -376,8 +400,11 @@ def test_sidecar_studies_manifest_cors_and_path_jailing(
     assert _http_request(f'{base_url}/files/%ZZ/bad.geojson')[0] == 400
     assert _http_request(f'{base_url}/files/%2e%2e/outside_secret.geojson')[0] == 403
     assert _http_request(f'{base_url}/files/2026-04-12_buckmore_braking/overlays/escape.geojson')[0] == 403
+    assert _http_request(f'{base_url}/files/2026-04-12_buckmore_braking/overlays/dangling_escape.geojson')[0] == 403
 
-    # 5. /api/workspace, GET /api/action, and default wrapper HTML
+    # 5. /api/workspace, GET /api/action, non-object JSON guards, and default wrapper HTML
+    assert _http_request(f'{base_url}/api/workspace', method='POST', body=[])[0] == 400
+    assert _http_request(f'{base_url}/api/action', method='POST', body=[])[0] == 400
     ws_post_st, _, ws_post_raw = _http_request(
         f'{base_url}/api/workspace',
         method='POST',
@@ -385,6 +412,14 @@ def test_sidecar_studies_manifest_cors_and_path_jailing(
     )
     assert ws_post_st == 200
     assert json.loads(ws_post_raw.decode('utf-8'))['active_study'] == '2026-04-12_buckmore_eeg'
+
+    ws_null_st, _, ws_null_raw = _http_request(
+        f'{base_url}/api/workspace',
+        method='POST',
+        body={'study': None},
+    )
+    assert ws_null_st == 200
+    assert json.loads(ws_null_raw.decode('utf-8'))['active_study'] == '2026-04-12_buckmore_eeg'
 
     ws_get_st, _, ws_get_raw = _http_request(f'{base_url}/api/workspace')
     assert ws_get_st == 200
@@ -404,6 +439,7 @@ def test_sidecar_studies_manifest_cors_and_path_jailing(
 
 def test_sidecar_mcp_tools_and_websocket_live_sync(
     sidecar_instance: tuple[str, int, Path],
+    tmp_path: Path,
 ) -> None:
     _, port, workspace_dir = sidecar_instance
     base_url = f'http://127.0.0.1:{port}'
@@ -411,6 +447,7 @@ def test_sidecar_mcp_tools_and_websocket_live_sync(
 
     with _SimpleWsClient(port) as ws:
         assert ws.recv_json(timeout=4.0)['type'] == 'COMPANION_READY'
+        assert ws.ping_pong(b'hi') == b'hi'
 
         # 1. MCP JSON-RPC protocol checks (initialize, tools/list, notifications, errors, batch)
         _, init_res = _mcp_rpc(base_url, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
@@ -547,12 +584,32 @@ def test_sidecar_mcp_tools_and_websocket_live_sync(
         )
         assert ws.recv_json(timeout=4.0)['type'] == 'workspace_sync'
 
-        # 5. get_telemetry_view_status reports connected inner client and active study
+        # 5. get_telemetry_view_status & symlinked plot_groups.json overwrite protection
         status_data = _mcp_tool_call(base_url, 5, 'get_telemetry_view_status', {})
         assert status_data['clients_connected'] >= 1
         assert status_data['active_study'] == '2026-04-12_eeg'
 
-    # 6. Outer wrapper socket (/ws?role=wrapper) does not inflate clients_connected
+        outside_pg = tmp_path / 'outside_pg.json'
+        outside_pg.write_text('{"untouched": true}', encoding='utf-8')
+        sym_study = studies_dir / '2026-04-12_sym_escape'
+        sym_study.mkdir(parents=True)
+        (sym_study / 'plot_groups.json').symlink_to(outside_pg)
+        _, sym_err = _mcp_rpc(
+            base_url,
+            {
+                'jsonrpc': '2.0',
+                'id': 51,
+                'method': 'tools/call',
+                'params': {
+                    'name': 'register_plot_group',
+                    'arguments': {'study': '2026-04-12_sym_escape', 'id': 'pwn', 'label': 'Pwn', 'channels': []},
+                },
+            },
+        )
+        assert sym_err['result']['isError'] is True
+        assert outside_pg.read_text(encoding='utf-8') == '{"untouched": true}'
+
+    # 6. Outer wrapper socket (/ws?role=wrapper) preserves URL fragment order in navigation
     with _SimpleWsClient(port, path='/ws?role=wrapper') as wrapper_ws:
         assert wrapper_ws.recv_json(timeout=4.0)['type'] == 'COMPANION_READY'
         _, _, st_raw2 = _http_request(f'{base_url}/health')
@@ -562,12 +619,13 @@ def test_sidecar_mcp_tools_and_websocket_live_sync(
             base_url,
             6,
             'set_telemetry_view',
-            {'session_url': 'https://brbrdb.brbrkitten.com/telemetry/kartsim/senior/2026-04-12/buckmore'},
+            {'session_url': 'https://brbrdb.brbrkitten.com/telemetry/kartsim/senior/2026-04-12/buckmore#turn-4'},
         )
         nav_frame = wrapper_ws.recv_json(timeout=4.0)
         assert nav_frame['type'] == 'wrapper_navigate'
         assert nav_frame['sessionUrl'].startswith('/telemetry/kartsim/senior/2026-04-12/buckmore')
-        assert 'companion=1' in nav_frame['sessionUrl']
+        assert nav_frame['sessionUrl'].endswith('#turn-4')
+        assert 'companion=1' in nav_frame['sessionUrl'].split('#', 1)[0]
         assert 'https://brbrdb.brbrkitten.com/auth?' in nav_frame['authTarget']
         assert 'next=%2Ftelemetry%2Fkartsim%2Fsenior%2F2026-04-12%2Fbuckmore' in nav_frame['authTarget']
 
@@ -640,6 +698,7 @@ def test_sidecar_cross_session_navigation_clears_stale_study_and_overlays(
 
     with _SimpleWsClient(port) as ws:
         assert ws.recv_json(timeout=4.0)['type'] == 'COMPANION_READY'
+        assert ws.ping_pong(b'hi') == b'hi'
 
         # 1. Open PFI session with study & overlay
         pfi_res = _mcp_tool_call(
@@ -678,6 +737,7 @@ def test_sidecar_cross_session_navigation_clears_stale_study_and_overlays(
     # Drain WS frames accumulated so far and reconnect cleanly before cross-session navigation
     with _SimpleWsClient(port) as ws:
         assert ws.recv_json(timeout=4.0)['type'] == 'COMPANION_READY'
+        assert ws.ping_pong(b'hi') == b'hi'
 
         # 3. Cross-track/date switch without study/overlays clears both
         silv_res = _mcp_tool_call(
