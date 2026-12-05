@@ -337,6 +337,10 @@ def test_augment_championship_data_sort_by_total_to_count() -> None:
             },
         ],
     }
+    empty_champ: dict[str, Any] = {'standings': []}
+    app.augment_championship_data(empty_champ, 'fat_pro', 'cadet', '2026')
+    assert empty_champ == {'standings': []}
+
     with _patch_championship_db([]):
         app.augment_championship_data(championship, 'fat_pro', 'cadet', '2026')
 
@@ -701,9 +705,15 @@ def test_sim_last_meeting_redirect_canonical_track(
         date=date_str,
         track_name=raw_track,
     )
+    sess_none_dt = _make_session(
+        session_start_datetime=cast(Any, None),
+        class_name=[cls_name],
+        date='2026-01-01',
+        track_name='Old Track',
+    )
     keys = {'*': {'see_leagues': ['*'], 'see_telemetry': True}}
     with (
-        _patch_kartsim_env(['Hero'], sessions=[sess], keys=keys),
+        _patch_kartsim_env(['Hero'], sessions=[sess_none_dt, sess], keys=keys),
         patch('app.db.get_track', return_value={'track_name': canonical_track}),
     ):
         resp = client.get(f'/league/{league}/last')
@@ -741,6 +751,9 @@ def test_is_safe_url_and_save_settings() -> None:
         assert app._is_safe_url('/league') is True
         assert app._is_safe_url('/settings?tab=1') is True
         assert app._is_safe_url('http://localhost/drivers') is True
+        assert app._is_safe_url('') is False
+        assert app._is_safe_url(r'/\evil.com') is False
+        assert app._is_safe_url(r'\\evil.com') is False
         assert app._is_safe_url('https://evil.com/phish') is False
         assert app._is_safe_url('//evil.com/phish') is False
         assert app._is_safe_url('javascript:alert(1)') is False
@@ -768,3 +781,40 @@ def test_is_safe_url_and_save_settings() -> None:
     )
     assert resp_bad_next.status_code == 302
     assert resp_bad_next.headers['Location'] == '/settings'
+
+    resp_empty_next = client.post(
+        '/save_settings',
+        data={'hero_pilot': 'Alice', 'next_url': ''},
+    )
+    assert resp_empty_next.status_code == 302
+    assert resp_empty_next.headers['Location'] == '/settings'
+
+
+def test_session_view_none_weather_and_driver_view_empty_db() -> None:
+    client = app.app.test_client()
+    with patch('app.db.load', return_value=pd.DataFrame()):
+        assert client.get('/driver/Ghost').status_code == 404
+
+    session_df = pd.DataFrame([{
+        'SessionID': 's1',
+        'SessionName': 'Practice',
+        'Name': 'Driver A',
+        'Lap': 1,
+        'LapTimeDeleted': False,
+        'LapTimeSeconds': 52.345,
+        'Pos': 1,
+        'PositionsGained': 0,
+        'DateTime': '2026-05-24 09:55',
+        'TrackName': 'Rowrah',
+        'TrackConditions': 'Dry',
+        'Temperature': '18C',
+        'Weather': None,
+        'AlphaTimingURL': '',
+    }])
+    with (
+        patch('app.db.load', return_value=session_df),
+        patch('app.db.load_penalties', return_value=pd.DataFrame()),
+        patch('app.db.find_sessions', return_value=[]),
+    ):
+        resp = client.get('/session/fat_pro/cadet/2026-05-24/Rowrah/s1')
+        assert resp.status_code == 200

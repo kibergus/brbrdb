@@ -202,8 +202,11 @@ def _is_safe_url(target: str) -> bool:
     """Return True only if *target* resolves to a path on the same host.
 
     Prevents open-redirect attacks where an attacker supplies an absolute URL
-    (e.g. ``https://evil.com``) as the ``next`` parameter.
+    (e.g. ``https://evil.com``) or backslash-prefixed URL (e.g. ``/\\evil.com``)
+    as the ``next`` parameter.
     """
+    if not target or '\\' in target:
+        return False
     ref_url = urlparse(request.host_url)
     test_url = urlparse(urljoin(request.host_url, target))
     return test_url.scheme in ('http', 'https') and ref_url.netloc == test_url.netloc
@@ -348,7 +351,7 @@ def _get_session_results(df: pd.DataFrame, session_id: str | None) -> dict[str, 
 
 def augment_championship_data(championship: dict, league: str, class_name: str, year: str | None) -> None:
     """Adds preliminary results from local data to the championship standings if rounds are missing."""
-    if not championship or 'standings' not in championship:
+    if not championship or not championship.get('standings'):
         return
 
     all_meetings = db.list_meetings(league, year=year, class_name=class_name)
@@ -653,7 +656,7 @@ def save_settings() -> Response:
     disabled_str = ', '.join(final_disabled)
 
     raw_next_url = request.form.get('next_url') or ''
-    next_url = raw_next_url if _is_safe_url(raw_next_url) else url_for('settings')
+    next_url = raw_next_url if raw_next_url and _is_safe_url(raw_next_url) else url_for('settings')
     resp = make_response(redirect(next_url))
     resp.set_cookie(
         'hero_pilot',
@@ -701,7 +704,7 @@ def last_meeting_redirect(league: str) -> werkzeug_wrappers.Response | str:
             return render_template('suggest_hero.html')
 
         # Find the last session by start datetime
-        last_session = max(sessions, key=lambda s: s.session_start_datetime)
+        last_session = max(sessions, key=lambda s: s.session_start_datetime or '')
 
         # Redirect to the meeting page using canonical track name
         default_class = aliases.get_default_class(league)
@@ -1334,6 +1337,8 @@ def session_view(league: str, class_name: str, date: str, track: str, session_id
 
     dt = session_data.iloc[0].get('DateTime', '')
     time_part = dt.split(' ')[1] if dt and isinstance(dt, str) and ' ' in dt else ''
+    raw_weather = session_data.iloc[0].get('Weather')
+    weather_str = str(raw_weather).replace('_', ' ').capitalize() if pd.notna(raw_weather) and raw_weather else ''
 
     session_metadata = {
         'session_id': session_id,
@@ -1345,7 +1350,7 @@ def session_view(league: str, class_name: str, date: str, track: str, session_id
         'track': session_data.iloc[0].get('TrackName', ''),
         'track_conditions': session_data.iloc[0].get('TrackConditions', ''),
         'temperature': session_data.iloc[0].get('Temperature', ''),
-        'weather': session_data.iloc[0].get('Weather', '').replace('_', ' ').capitalize(),
+        'weather': weather_str,
         'alphatiming_url': session_data.iloc[0].get('AlphaTimingURL', ''),
         'is_final': sanitize.is_final_session(session_name)
     }
@@ -1568,6 +1573,8 @@ def driver_view(name: str) -> str:
     # Load all data to find this driver across all sessions
     # This will be fast after the first load due to lru_cache in RaceDB
     df = db.load()
+    if df.empty or 'League' not in df.columns:
+        abort(404)
     df = df[df['League'].apply(lambda lg: auth.can_see_league(acl, lg))]
     if df.empty:
         abort(404)
