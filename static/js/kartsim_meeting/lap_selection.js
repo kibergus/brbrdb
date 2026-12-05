@@ -30,6 +30,10 @@ import { setActiveAgentOverlays, toggleAgentOverlay, refreshActiveCursorOverlays
 import { normalizePlotGroupId, closePlotFolderPopover } from './plot_toolbar.js';
 import { setPlotHeatmapHighlightLap } from './plot_heatmap.js';
 
+function escHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
 export function showRightPanelTab(tabId) {
     state.activeRightTab = tabId;
     
@@ -565,15 +569,17 @@ export function loadProgressionPlots() {
                 card.className = 'plot-card';
                 const loadingId = `loading-progression-${index}`;
                 const imgId = `plot-img-progression-${index}`;
+                const rawUrl = String(plot.plot_url || '');
+                const safePlotUrl = /^(?:\/(?!\/)|https?:\/\/)/.test(rawUrl) ? rawUrl : '';
 
                 card.innerHTML = `
-                    <h3 style="margin-bottom: 1rem;">${plot.title}</h3>
+                    <h3 style="margin-bottom: 1rem;">${escHtml(plot.title)}</h3>
                     <div class="plot-loading" id="${loadingId}">
                         <div class="spinner"></div> Generating progression plot...
                     </div>
                     <img id="${imgId}"
-                        src="${plot.plot_url}"
-                        alt="${track} - ${plot.title} Progression" style="display: none; width: 100%; height: auto;">
+                        src="${escHtml(safePlotUrl)}"
+                        alt="${escHtml(track)} - ${escHtml(plot.title)} Progression" style="display: none; width: 100%; height: auto;">
                 `;
 
                 container.appendChild(card);
@@ -1655,7 +1661,7 @@ export function showSelectionMenu(e, group) {
         header.className = 'menu-section-header';
         header.innerHTML = `
             <span class="session-dot" style="background: ${sColor};"></span>
-            <span style="color: ${sColor}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${sName}</span>
+            <span style="color: ${sColor}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escHtml(sName)}</span>
         `;
         sec.appendChild(header);
 
@@ -2182,6 +2188,10 @@ export function maybeNavigateToSessionUrl(data) {
         return false;
     }
 
+    if ((parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') || parsedTarget.origin !== currentOrigin) {
+        return false;
+    }
+
     const currentPathname = window.location.pathname || '';
     const currentParams = new URLSearchParams(window.location.search || '');
     const normalizePath = (p) => {
@@ -2240,9 +2250,7 @@ export function maybeNavigateToSessionUrl(data) {
         }
     }
 
-    const finalUrl = parsedTarget.origin === currentOrigin
-        ? `${parsedTarget.pathname}${parsedTarget.search}${parsedTarget.hash}`
-        : parsedTarget.toString();
+    const finalUrl = `${parsedTarget.pathname}${parsedTarget.search}${parsedTarget.hash}`;
 
     if (typeof window.location.assign === 'function') {
         window.location.assign(finalUrl);
@@ -2955,6 +2963,8 @@ export function selectLaps(lapsA, lapsB) {
 export function initReportInteractions() {
     if (typeof window !== 'undefined' && window.addEventListener) {
         window.addEventListener('message', (event) => {
+            const expectedOrigin = window.location && window.location.origin;
+            if (expectedOrigin && event.origin !== expectedOrigin) return;
             if (!event.data || typeof event.data !== 'object') return;
             const type = typeof event.data.type === 'string' ? event.data.type.toLowerCase() : '';
             const isKnownType = ['telemetry_jump', 'telemetry_select_laps', 'telemetry_center_map'].includes(type);

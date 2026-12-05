@@ -244,7 +244,7 @@ describe('lap_selection.js', () => {
     });
 
     describe('showStatsSubTab', () => {
-        it('switches between overview and progression subtabs and fetches progression plots', () => {
+        it('switches between overview and progression subtabs and sanitizes progression plot cards', async () => {
             resetProgressionLoaded();
             const mockOverviewBtn = { classList: { toggle: vi.fn() } };
             const mockProgressionBtn = { classList: { toggle: vi.fn() } };
@@ -254,7 +254,8 @@ describe('lap_selection.js', () => {
                 style: {},
                 dataset: { league: 'kartsim', class: 'iame', track: 'Dunkeswell', date: '2026-07-29' }
             };
-            const mockContainer = { innerHTML: '', appendChild: vi.fn() };
+            const createdCards = [];
+            const mockContainer = { innerHTML: '', appendChild: vi.fn(c => createdCards.push(c)) };
 
             vi.stubGlobal('document', {
                 getElementById: vi.fn(id => ({
@@ -268,7 +269,10 @@ describe('lap_selection.js', () => {
             });
             vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
                 json: () => Promise.resolve({
-                    plots: [{ condition: 'Dry', title: 'Dry Conditions', plot_url: '/track_plot/kartsim/iame/Dunkeswell/Dry.png' }]
+                    plots: [
+                        { condition: 'Dry', title: 'Dry Conditions', plot_url: '/track_plot/kartsim/iame/Dunkeswell/Dry.png' },
+                        { condition: 'XSS', title: '<img src=x onerror=1>', plot_url: 'javascript:alert(1)' }
+                    ]
                 })
             }));
 
@@ -282,6 +286,13 @@ describe('lap_selection.js', () => {
             expect(mockProgressionBtn.classList.toggle).toHaveBeenCalledWith('active', true);
             expect(mockProgressionPane.style.display).toBe('block');
             expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/api/track_progression'));
+
+            await new Promise(resolve => setTimeout(resolve, 0));
+            expect(createdCards).toHaveLength(2);
+            expect(createdCards[1].innerHTML).toContain('&lt;img src=x onerror=1&gt;');
+            expect(createdCards[1].innerHTML).not.toContain('<img src=x');
+            expect(createdCards[1].innerHTML).toContain('src=""');
+            expect(createdCards[1].innerHTML).not.toContain('javascript:');
         });
     });
 
@@ -524,6 +535,7 @@ describe('lap_selection.js', () => {
                 addEventListener: vi.fn((ev, fn) => { if (ev === 'click') clickListener = fn; })
             };
             vi.stubGlobal('window', {
+                location: { origin: 'https://brbrdb.brbrkitten.com' },
                 addEventListener: vi.fn((ev, fn) => { if (ev === 'message') messageListener = fn; })
             });
             vi.stubGlobal('document', {
@@ -543,13 +555,16 @@ describe('lap_selection.js', () => {
             expect(mockDisplay.textContent).toBe('726m');
             expect(state.globalTelemetryXRange).toEqual([700, 800]);
 
-            messageListener({ data: { type: 'telemetry_jump', dist: '316.5', xlim: '290,380' } });
+            messageListener({ origin: 'https://evil.example', data: { type: 'telemetry_jump', dist: 123.0 } });
+            expect(state.playbackDistance).toBe(725.5);
+
+            messageListener({ origin: 'https://brbrdb.brbrkitten.com', data: { type: 'telemetry_jump', dist: '316.5', xlim: '290,380' } });
             expect(state.playbackDistance).toBe(316.5);
             expect(mockSlider.value).toBe(316.5);
             expect(mockDisplay.textContent).toBe('317m');
             expect(state.globalTelemetryXRange).toEqual([290, 380]);
 
-            messageListener({ data: { type: 'TELEMETRY_JUMP', dist: 450.0, xlim: [400, 500] } });
+            messageListener({ origin: 'https://brbrdb.brbrkitten.com', data: { type: 'TELEMETRY_JUMP', dist: 450.0, xlim: [400, 500] } });
             expect(state.playbackDistance).toBe(450.0);
             expect(mockSlider.value).toBe(450.0);
             expect(mockDisplay.textContent).toBe('450m');
@@ -905,16 +920,17 @@ describe('lap_selection.js', () => {
             expect(sections[1].innerHTML).toContain('Practice Session');
             getMenu().remove();
 
-            // Multi-driver headers
+            // Multi-driver headers and XSS escaping
             state.allSessionsData = [
                 { session_id: '18_43_practice_kartsim_coach_rs', session_name: '18:43 Practice', driver_name: 'KartSim Coach RS', laps: [{ lap_num: 1, lap_time: '0:55.000', is_valid: true }] },
-                { session_id: '18_43_practice_katia_guseinova', session_name: '18:43 Practice', driver_name: 'Katia Guseinova', laps: [{ lap_num: 1, lap_time: '0:54.000', is_valid: true }] }
+                { session_id: '18_43_practice_katia_guseinova', session_name: '18:43 Practice', driver_name: '<img src=x onerror=1> Katia', laps: [{ lap_num: 1, lap_time: '0:54.000', is_valid: true }] }
             ];
             showSelectionMenu(event, 'A');
             sections = getMenu().querySelectorAll('.menu-section');
             expect(sections).toHaveLength(3);
             expect(sections[1].innerHTML).toContain('KartSim Coach RS');
-            expect(sections[2].innerHTML).toContain('Katia Guseinova');
+            expect(sections[2].innerHTML).toContain('&lt;img src=x onerror=1&gt; Katia');
+            expect(sections[2].innerHTML).not.toContain('<img');
         });
 
         it('adds groups, protects Group A from deletion, deletes Group B, and toggles enabled state', () => {
@@ -1034,6 +1050,12 @@ describe('lap_selection.js', () => {
             });
             expect(assignMock).toHaveBeenCalledTimes(1);
             expect(assignMock.mock.calls[0][0]).toContain('turn=0');
+
+            // Reject unsafe schemes and cross-origin open redirects
+            assignMock.mockClear();
+            handleReportTriggerAction({ sessionUrl: 'javascript:alert(1)' });
+            handleReportTriggerAction({ sessionUrl: 'https://evil.example/phish?companion=1' });
+            expect(assignMock).not.toHaveBeenCalled();
         });
     });
 
