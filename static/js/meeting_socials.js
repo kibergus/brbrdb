@@ -66,11 +66,11 @@ function reloadSocialPlot(index) {
         params.set('maxy_violin', violinInput.value);
     }
 
-    // Preserve other original parameters
+    // Preserve other original parameters (including repeated keys such as session=)
     const originalUrl = new URL(img.src, window.location.origin);
     originalUrl.searchParams.forEach((value, key) => {
         if (key !== 'maxy' && key !== 'maxy_violin' && key !== 't') {
-            params.set(key, value);
+            params.append(key, value);
         }
     });
 
@@ -95,17 +95,23 @@ async function downloadAllPlots() {
 
         try {
             const response = await fetch(img.src);
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
             const blob = await response.blob();
             const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = filename;
-            document.body.appendChild(a);
-            a.click();
-            window.URL.revokeObjectURL(url);
-            document.body.removeChild(a);
-            // Tiny delay to avoid browser choking on many simultaneous downloads
-            await new Promise(resolve => setTimeout(resolve, 400));
+            try {
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                // Tiny delay to avoid browser choking on many simultaneous downloads or premature revoke
+                await new Promise(resolve => setTimeout(resolve, 400));
+            } finally {
+                window.URL.revokeObjectURL(url);
+            }
         } catch (e) {
             console.error('Failed to download', img.src, e);
         }

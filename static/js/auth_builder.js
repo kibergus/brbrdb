@@ -39,12 +39,15 @@ export function formatRedirectPath(rawPath, currentOrigin) {
 
     for (const prefix of prefixesToStrip) {
         if (prefix && trimmed.startsWith(prefix)) {
-            trimmed = trimmed.slice(prefix.length).trim();
-            break;
+            const nextChar = trimmed[prefix.length];
+            if (nextChar === undefined || nextChar === '/' || nextChar === '?' || nextChar === '#') {
+                trimmed = trimmed.slice(prefix.length).trim();
+                break;
+            }
         }
     }
 
-    if (!trimmed) {
+    if (!trimmed || trimmed.startsWith('//')) {
         return '/';
     }
     if (trimmed.startsWith('/') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {

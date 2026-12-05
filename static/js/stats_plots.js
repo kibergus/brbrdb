@@ -27,7 +27,7 @@
  * Lowest power of 2 (minimum 0.5s) that is >= max gap.
  */
 export function getRedThreshold(maxGap) {
-  if (!maxGap || maxGap <= 0.5) return 0.5;
+  if (!Number.isFinite(maxGap) || maxGap <= 0.5) return 0.5;
   var val = 0.5;
   while (val < maxGap) {
     val *= 2;
@@ -220,6 +220,7 @@ export function generateMinimapSvg(trackData, options) {
   var lapLength = trackData.lap_length || svgPoints[svgPoints.length - 1].dist;
 
   function normDist(d) {
+    if (!Number.isFinite(lapLength) || lapLength <= 0) return 0;
     var nd = d % lapLength;
     if (nd < 0) nd += lapLength;
     return nd;
@@ -269,11 +270,14 @@ export function generateMinimapSvg(trackData, options) {
       highlightTurnIdx = options.highlight_turn;
     } else {
       var searchTurn = String(options.highlight_turn).toLowerCase().replace(/^turn\s+/, '');
-      for (var tIdx = 0; tIdx < turns.length; tIdx++) {
-        var nameStr = String(turns[tIdx].name || '').toLowerCase().replace(/^turn\s+/, '');
-        if (nameStr === searchTurn || nameStr.indexOf(searchTurn) !== -1 || searchTurn.indexOf(nameStr) !== -1) {
-          highlightTurnIdx = tIdx;
-          break;
+      if (searchTurn) {
+        for (var tIdx = 0; tIdx < turns.length; tIdx++) {
+          var nameStr = String(turns[tIdx].name || '').toLowerCase().replace(/^turn\s+/, '');
+          if (!nameStr) continue;
+          if (nameStr === searchTurn || nameStr.indexOf(searchTurn) !== -1 || searchTurn.indexOf(nameStr) !== -1) {
+            highlightTurnIdx = tIdx;
+            break;
+          }
         }
       }
     }

@@ -96,6 +96,26 @@ describe('telemetry_plot.js', () => {
         ).rejects.toMatchObject({ status, isAuthError: true });
       }
     });
+
+    it('falls back to first session in fetchSessionData when session_id is omitted', async () => {
+      const channelBuf = makeDeltaBlock(0.0, 1.0, [10, 20]);
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((url) => {
+        if (url.includes('/api/telemetry?')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => [
+              { session_id: 'first_sess', columns: ['Lap Distance', 'Time', 'Speed'], laps: [] },
+              { session_id: 'with_undefined_in_id', columns: ['Lap Distance', 'Time', 'Speed'], laps: [] }
+            ]
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, arrayBuffer: async () => channelBuf });
+      }));
+
+      const sess = await TelemetryPlot.fetchSessionData({ track: 'Lydd', date: '2026-08-21' });
+      expect(sess.session_id).toBe('first_sess');
+    });
   });
 
   describe('render configuration', () => {

@@ -62,6 +62,8 @@ describe('stats_plots.js', () => {
     it('computes power-of-two red thresholds and green-yellow-red diff colors', () => {
       expect(getRedThreshold(0)).toBe(0.5);
       expect(getRedThreshold(0.5)).toBe(0.5);
+      expect(getRedThreshold(Infinity)).toBe(0.5);
+      expect(getRedThreshold(NaN)).toBe(0.5);
       expect(getRedThreshold(0.6)).toBe(1);
       expect(getRedThreshold(1.5)).toBe(2);
 
@@ -165,6 +167,16 @@ describe('stats_plots.js', () => {
       const svgTurn1 = generateMinimapSvg(trackData, { highlight_turn: 1, highlight_color: '#10b981' });
       expect(svgTurn1).toMatch(/fill="#e2e8f0"[^>]*>Turn A</);
       expect(svgTurn1).toMatch(/fill="#10b981"[^>]*>Turn B</);
+
+      const unnamedFirst = {
+        ...trackData,
+        turns: [
+          { name: '', start: 50, end: 150, apex: [100] },
+          { name: 'Turn B', start: 500, end: 600, apex: [550] }
+        ]
+      };
+      const svgNamedB = generateMinimapSvg(unnamedFirst, { highlight_turn: 'Turn B', highlight_color: '#10b981' });
+      expect(svgNamedB).toMatch(/fill="#10b981"[^>]*>Turn B</);
     });
   });
 

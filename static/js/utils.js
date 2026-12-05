@@ -38,13 +38,22 @@ export const getMedian = (arr) => {
  * @returns {number} The time in seconds.
  */
 export function parseLapTime(timeStr) {
-    if (!timeStr) return 999999;
-    if (typeof timeStr !== 'string') timeStr = String(timeStr);
-    const parts = timeStr.split(':');
-    if (parts.length === 2) {
-        return parseFloat(parts[0]) * 60 + parseFloat(parts[1]);
+    if (timeStr === null || timeStr === undefined || timeStr === '') return 999999;
+    if (typeof timeStr === 'number') {
+        return Number.isFinite(timeStr) ? timeStr : 999999;
     }
-    return parseFloat(parts[0]);
+    const trimmed = String(timeStr).trim();
+    if (!trimmed) return 999999;
+    const parts = trimmed.split(':');
+    let val;
+    if (parts.length === 2) {
+        val = Number(parts[0]) * 60 + Number(parts[1]);
+    } else if (parts.length === 1) {
+        val = Number(parts[0]);
+    } else {
+        return 999999;
+    }
+    return Number.isFinite(val) ? val : 999999;
 }
 
 /**
@@ -53,9 +62,10 @@ export function parseLapTime(timeStr) {
  * @returns {string} The formatted time string.
  */
 export function formatLapTime(seconds) {
-    if (seconds === Infinity || seconds === 0 || isNaN(seconds)) return '-';
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
+    if (!Number.isFinite(seconds) || seconds <= 0) return '-';
+    const totalMs = Math.round(seconds * 1000);
+    const mins = Math.floor(totalMs / 60000);
+    const secs = (totalMs % 60000) / 1000;
     if (mins > 0) {
         return `${mins}:${secs.toFixed(3).padStart(6, '0')}`;
     }
@@ -71,7 +81,8 @@ export function formatLapTime(seconds) {
 export const getPercentile = (arr, percentile) => {
     if (arr.length === 0) return null;
     const sorted = [...arr].sort((a, b) => a - b);
-    const index = (sorted.length - 1) * (percentile / 100);
+    const clamped = Math.max(0, Math.min(100, percentile));
+    const index = (sorted.length - 1) * (clamped / 100);
     const lower = Math.floor(index);
     const upper = Math.ceil(index);
     const weight = index - lower;
@@ -90,6 +101,8 @@ export function getSteeringTicks(min, max) {
     if (!isFinite(min) || !isFinite(max)) {
         min = -45;
         max = 45;
+    } else if (min > max) {
+        [min, max] = [max, min];
     }
     const span = Math.max(10, max - min);
     let step = 10;

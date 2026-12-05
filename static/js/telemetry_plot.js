@@ -151,10 +151,13 @@
         })
         .then(function(sessionsData) {
           var targetSession = null;
-          for (var i = 0; i < sessionsData.length; i++) {
-            if (sessionsData[i].session_id === sessionId || sessionsData[i].session_id.indexOf(sessionId) !== -1) {
-              targetSession = sessionsData[i];
-              break;
+          if (sessionId) {
+            for (var i = 0; i < sessionsData.length; i++) {
+              var sId = sessionsData[i] && sessionsData[i].session_id;
+              if (sId && (sId === sessionId || sId.indexOf(sessionId) !== -1)) {
+                targetSession = sessionsData[i];
+                break;
+              }
             }
           }
           if (!targetSession && sessionsData.length > 0) {

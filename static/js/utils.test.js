@@ -47,6 +47,8 @@ describe('utils.js', () => {
         expect(getPercentile(arr, 90)).toBeCloseTo(9.1);
         expect(getPercentile(arr, 0)).toBe(1);
         expect(getPercentile(arr, 100)).toBe(10);
+        expect(getPercentile([1, 2, 3], -10)).toBe(1);
+        expect(getPercentile([1, 2, 3], 150)).toBe(3);
         expect(getPercentile([5], 50)).toBe(5);
         expect(getPercentile([], 90)).toBeNull();
     });
@@ -55,12 +57,17 @@ describe('utils.js', () => {
         expect(parseLapTime('1:04.500')).toBe(64.5);
         expect(parseLapTime('45.123')).toBe(45.123);
         expect(parseLapTime(45.5)).toBe(45.5);
+        expect(parseLapTime(0)).toBe(0);
         expect(parseLapTime('')).toBe(999999);
+        expect(parseLapTime('bad')).toBe(999999);
 
         expect(formatLapTime(0)).toBe('-');
+        expect(formatLapTime(-5)).toBe('-');
         expect(formatLapTime(NaN)).toBe('-');
         expect(formatLapTime(Infinity)).toBe('-');
         expect(formatLapTime(45.5)).toBe('45.500');
+        expect(formatLapTime(59.9999)).toBe('1:00.000');
+        expect(formatLapTime(119.9999)).toBe('2:00.000');
         expect(formatLapTime(64.532)).toBe('1:04.532');
         expect(formatLapTime(65)).toBe('1:05.000');
     });
@@ -71,6 +78,7 @@ describe('utils.js', () => {
                 tickvals: [-30, -20, -10, 0, 10, 20, 30],
                 ticktext: ['30 R', '20 R', '10 R', '0', '10 L', '20 L', '30 L']
             });
+            expect(getSteeringTicks(30, -30)).toEqual(getSteeringTicks(-30, 30));
 
             const asym = getSteeringTicks(-15, 45);
             expect(asym.ticktext[asym.tickvals.indexOf(-20)]).toBe('20 R');

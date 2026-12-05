@@ -27,7 +27,7 @@ describe('meeting_socials.js', () => {
     beforeEach(() => {
         mockImg = {
             id: 'social-img-1',
-            src: 'https://example.com/plots/combined_plot.png?session=s1&aspect=4%3A5',
+            src: 'https://example.com/plots/combined_plot.png?session=s1&session=s2&aspect=4%3A5',
             style: { display: 'block' },
             getAttribute: vi.fn(() => 'Heat 1 Plot')
         };
@@ -77,6 +77,7 @@ describe('meeting_socials.js', () => {
         expect(mockImg.src).not.toContain('maxy=');
         expect(mockImg.src).not.toContain('maxy_violin=');
         expect(mockImg.src).toContain('session=s1');
+        expect(mockImg.src).toContain('session=s2');
 
         expect(() => reloadSocialPlot(999)).not.toThrow();
     });
@@ -94,7 +95,9 @@ describe('meeting_socials.js', () => {
             createElement: vi.fn(() => mockLink),
             body
         });
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ blob: async () => new Blob(['png']) }));
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(['png']) })
+            .mockResolvedValueOnce({ ok: false, status: 500 }));
 
         const promise = downloadAllPlots();
         await vi.advanceTimersByTimeAsync(400);
@@ -107,6 +110,15 @@ describe('meeting_socials.js', () => {
         expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
         expect(mockBtn.disabled).toBe(false);
         expect(mockBtn.style.opacity).toBe('1');
+        expect(mockBtn.textContent).toBe('Download All');
+
+        // Non-ok response should skip object URL creation and still restore button state
+        vi.mocked(mockLink.click).mockClear();
+        vi.mocked(window.URL.createObjectURL).mockClear();
+        await downloadAllPlots();
+        expect(window.URL.createObjectURL).not.toHaveBeenCalled();
+        expect(mockLink.click).not.toHaveBeenCalled();
+        expect(mockBtn.disabled).toBe(false);
         expect(mockBtn.textContent).toBe('Download All');
     });
 });

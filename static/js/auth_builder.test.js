@@ -53,6 +53,8 @@ describe('formatRedirectPath', () => {
             ['   ', '/'],
             [null, '/'],
             [undefined, '/'],
+            ['//evil.com/phish', '/'],
+            ['https://brbrdb.brbrkitten.com.evil.com/phish', 'https://brbrdb.brbrkitten.com.evil.com/phish'],
             ['https://example.com/external', 'https://example.com/external'],
         ];
         for (const [raw, expected] of cases) {
