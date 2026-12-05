@@ -21,7 +21,7 @@
 import { state } from './state.js';
 import { parseLapTime } from '../utils.js';
 import { getTurnTime, animateSlider, getPointAtDistance } from './telemetry.js';
-import { updateTelemetryPlots, updateAccelerationPlot, updateSlipAnglePlot, renderExpandablePlots, updateExpandablePlotsVisibility, togglePlot, setVisiblePlots } from './plots_sync.js';
+import { updateTelemetryPlots, updateAccelerationPlot, updateSlipAnglePlot, renderExpandablePlots, updateExpandablePlotsVisibility, togglePlot, setVisiblePlots, applyTelemetryXRange } from './plots_sync.js';
 import { renderStatsPlots } from './stats_plots.js';
 import { initMap, loadTrackPoints, calculateBoundsZoom, updateAllPolylineColors, getReferenceLap, updateDistanceMarker, setMapType, setTrajectoryColorMode, matchesRequestedLap, createLapPolylines } from './map.js';
 import { debouncedUpdateURL } from './url_sync.js';
@@ -923,7 +923,11 @@ export function setTelemetryRange(startDist, endDist) {
     if (range && !isNaN(range[0]) && !isNaN(range[1])) {
         state.globalTelemetryXRange = range;
         state._syncLastRange = [range[0], range[1]];
-        renderExpandablePlots();
+        if (typeof applyTelemetryXRange === 'function') {
+            applyTelemetryXRange(range);
+        } else {
+            renderExpandablePlots();
+        }
         debouncedUpdateURL();
     }
 }
@@ -2180,13 +2184,20 @@ export function maybeNavigateToSessionUrl(data) {
 
     const currentPathname = window.location.pathname || '';
     const currentParams = new URLSearchParams(window.location.search || '');
-    const targetSessionId = parsedTarget.searchParams.get('session_id');
-    const currentSessionId = currentParams.get('session_id');
+    const normalizePath = (p) => {
+        const stripped = String(p || '').replace(/\/+$/, '') || '/';
+        try {
+            return decodeURIComponent(stripped);
+        } catch {
+            return stripped;
+        }
+    };
 
-    const pathDiffers = Boolean(parsedTarget.pathname && parsedTarget.pathname !== currentPathname);
-    const sessionDiffers = Boolean(targetSessionId && targetSessionId !== currentSessionId);
+    const pathDiffers = Boolean(
+        parsedTarget.pathname && normalizePath(parsedTarget.pathname) !== normalizePath(currentPathname)
+    );
 
-    if (!pathDiffers && !sessionDiffers) {
+    if (!pathDiffers) {
         return false;
     }
 
@@ -2241,12 +2252,148 @@ export function maybeNavigateToSessionUrl(data) {
     return true;
 }
 
-export function handleReportTriggerAction(data) {
-    if (!data) return;
+function resolveRequestedLapsToSet(val) {
+    const out = new Set();
+    if (!val || val === 'none') return out;
+    const arr = Array.isArray(val) ? val : String(val).split(',');
+    const requested = new Set(arr.map(s => String(s).trim()).filter(Boolean));
+    if (requested.size === 0) return out;
+    if (state.allSessionsData && state.allSessionsData.length > 0) {
+        state.allSessionsData.forEach((session, sIdx) => {
+            if (!session.laps) return;
+            session.laps.forEach(lap => {
+                const lapId = `${session.session_id}-${lap.lap_num}`;
+                if (matchesRequestedLap(requested, lapId, session, lap, sIdx)) {
+                    out.add(lapId);
+                }
+            });
+        });
+    } else {
+        requested.forEach(id => out.add(id));
+    }
+    return out;
+}
 
-    if (maybeNavigateToSessionUrl(data)) {
+function setsEqual(a, b) {
+    const sa = a || new Set();
+    const sb = b || new Set();
+    if (sa.size !== sb.size) return false;
+    for (const item of sa) {
+        if (!sb.has(item)) return false;
+    }
+    return true;
+}
+
+function snapshotGroupSelections(mapObj) {
+    const snap = new Map();
+    if (!mapObj || typeof mapObj !== 'object') return snap;
+    Object.keys(mapObj).forEach(k => {
+        snap.set(k, new Set(mapObj[k] || []));
+    });
+    return snap;
+}
+
+function ensureGroupState(groupId) {
+    if (!state.groups) state.groups = [];
+    if (!state.groups.includes(groupId)) state.groups.push(groupId);
+    if (!state.groupSelectionsMap) state.groupSelectionsMap = {};
+    if (!state.groupSelectionsMap[groupId]) state.groupSelectionsMap[groupId] = new Set();
+    if (!state.groupSelectionsStats) state.groupSelectionsStats = {};
+    if (!state.groupSelectionsStats[groupId]) state.groupSelectionsStats[groupId] = new Set();
+    if (!state.groupVisibilityMap) state.groupVisibilityMap = {};
+    if (state.groupVisibilityMap[groupId] === undefined) state.groupVisibilityMap[groupId] = true;
+    if (!state.groupVisibilityStats) state.groupVisibilityStats = {};
+    if (state.groupVisibilityStats[groupId] === undefined) state.groupVisibilityStats[groupId] = true;
+    if (!state.groupEnabled) state.groupEnabled = {};
+    if (state.groupEnabled[groupId] === undefined) state.groupEnabled[groupId] = true;
+}
+
+function removeGroupState(groupId) {
+    if (state.groupSelectionsMap) delete state.groupSelectionsMap[groupId];
+    if (state.groupSelectionsStats) delete state.groupSelectionsStats[groupId];
+    if (state.groupVisibilityMap) delete state.groupVisibilityMap[groupId];
+    if (state.groupVisibilityStats) delete state.groupVisibilityStats[groupId];
+    if (state.groupEnabled) delete state.groupEnabled[groupId];
+}
+
+function collapseGroupsTo(targetGroupIds) {
+    const kept = (targetGroupIds && targetGroupIds.length > 0) ? targetGroupIds : ['A'];
+    const keptSet = new Set(kept);
+    const existing = Array.isArray(state.groups) ? [...state.groups] : [];
+    existing.forEach(g => {
+        if (!keptSet.has(g)) removeGroupState(g);
+    });
+    if (state.groupSelectionsMap) {
+        Object.keys(state.groupSelectionsMap).forEach(g => {
+            if (!keptSet.has(g)) delete state.groupSelectionsMap[g];
+        });
+    }
+    if (state.groupSelectionsStats) {
+        Object.keys(state.groupSelectionsStats).forEach(g => {
+            if (!keptSet.has(g)) delete state.groupSelectionsStats[g];
+        });
+    }
+    state.groups = [...kept];
+    kept.forEach(ensureGroupState);
+}
+
+function mergeSessionUrlQueryFallbacks(rawData) {
+    const rawTarget = rawData.sessionUrl || rawData.url;
+    if (!rawTarget || typeof rawTarget !== 'string' || typeof window === 'undefined' || !window.location) {
+        return rawData;
+    }
+    let parsedTarget;
+    try {
+        parsedTarget = new URL(rawTarget, window.location.origin || 'http://localhost');
+    } catch {
+        return rawData;
+    }
+    if (!parsedTarget.search) return rawData;
+
+    const merged = { ...rawData };
+    const sp = parsedTarget.searchParams;
+    const fillIfUndef = (key, paramName = key) => {
+        if (merged[key] === undefined && sp.has(paramName)) {
+            merged[key] = sp.get(paramName);
+        }
+    };
+    fillIfUndef('tab');
+    fillIfUndef('rtab');
+    fillIfUndef('dist');
+    fillIfUndef('xlim');
+    fillIfUndef('focusRange');
+    fillIfUndef('mapRange');
+    fillIfUndef('turn');
+    fillIfUndef('laps');
+    fillIfUndef('lapsA');
+    fillIfUndef('lapsB');
+    fillIfUndef('slapsA');
+    fillIfUndef('slapsB');
+    fillIfUndef('plots');
+    fillIfUndef('plot');
+    fillIfUndef('tcol');
+    fillIfUndef('mapType');
+    fillIfUndef('study');
+    fillIfUndef('overlays');
+    fillIfUndef('groups');
+    fillIfUndef('resetGroups');
+    if (merged.plots === undefined && merged.plot === undefined && (sp.has('speed') || sp.has('delta'))) {
+        const parts = [];
+        if (sp.get('delta') === '1') parts.push('delta');
+        if (sp.get('speed') === '1') parts.push('speed');
+        merged.plots = parts.join(',') || 'none';
+    }
+    return merged;
+}
+
+export function handleReportTriggerAction(rawData) {
+    if (!rawData) return;
+
+    if (maybeNavigateToSessionUrl(rawData)) {
         return;
     }
+
+    const data = mergeSessionUrlQueryFallbacks(rawData);
 
     const hasDistField = data.dist !== undefined && data.dist !== null && data.dist !== '';
     const parsedDist = hasDistField ? parseFloat(data.dist) : NaN;
@@ -2260,7 +2407,12 @@ export function handleReportTriggerAction(data) {
     const hasExplicitCoords = (data.lat !== undefined && data.lng !== undefined) || isCenterMapCoords;
     const hasExplicitXRange = Boolean(rangeData || focusRangeData);
     const hasExplicitMapFocus = Boolean(mapRangeData || focusRangeData || hasExplicitCoords);
-    const hasExplicitLaps = (data.laps !== undefined || data.lapsA !== undefined || data.lapsB !== undefined);
+    const hasGroupConfig = Boolean(data.resetGroups || data.groups !== undefined || data.statsGroups !== undefined);
+    const hasExplicitLaps = Boolean(
+        hasGroupConfig ||
+        data.laps !== undefined || data.lapsA !== undefined || data.lapsB !== undefined ||
+        data.slapsA !== undefined || data.slapsB !== undefined
+    );
     const hasExplicitPlots = (data.plots !== undefined || data.plot !== undefined);
     const tcolMode = data.tcol || data.trajectoryColor;
     const isReportMode = Boolean(typeof window !== 'undefined' && window.KART_CONFIG && window.KART_CONFIG.isReportMode);
@@ -2314,74 +2466,214 @@ export function handleReportTriggerAction(data) {
     }
     const effectivePreserveMapFocus = hasExplicitMapFocus || Boolean(fallbackOutOfTurnMapRange);
 
-    // 1. Switch tab (map/stats) first if requested so subsequent actions target the active tab
-    if (data.tab) {
-        showTab(data.tab);
+    // Snapshot state for diffing before applying batched mutations
+    const prevTab = state.activeTab;
+    const prevRightTab = state.activeRightTab;
+    const prevTurnIdx = state.currentTurnIdx;
+    const prevSortMode = state.sortMode;
+    const prevGroups = Array.isArray(state.groups) ? [...state.groups] : ['A', 'B'];
+    const prevMapSel = snapshotGroupSelections(state.groupSelectionsMap || state.groupSelections);
+    const prevMapVis = { ...(state.groupVisibilityMap || {}) };
+    const prevStatsSel = snapshotGroupSelections(state.groupSelectionsStats);
+    const prevStatsVis = { ...(state.groupVisibilityStats || {}) };
+    const prevDeltaVisible = Boolean(state.deltaPlotVisible);
+    const prevSpeedVisible = Boolean(state.speedPlotVisible);
+    const prevPlotChannels = new Set(state.activePlotChannels || []);
+    const prevXRange = Array.isArray(state.globalTelemetryXRange) ? [...state.globalTelemetryXRange] : null;
+    const prevTcol = state.trajectoryColorMode;
+
+    // 1. Switch tab only if it actually changed
+    const targetTab = data.tab || (resolvedTurnIdx !== null ? 'map' : null);
+    const tabChanged = Boolean(targetTab && targetTab !== prevTab);
+    if (tabChanged) {
+        showTab(targetTab);
     }
 
-    // 2. Turn select (preserving explicit overrides so pill focus parameters always win)
+    // 2. Turn selection (in-memory state update; focus/render deferred to single batched pass)
+    let needTurnMapFocus = false;
+    let turnDefaultDist = null;
     if (resolvedTurnIdx !== null) {
-        selectTurnAndSwitchToMap(resolvedTurnIdx, {
-            preserveLaps: hasExplicitLaps,
-            preservePlots: hasExplicitPlots,
-            preserveTrajectoryColor,
-            preserveXRange: hasExplicitXRange,
-            preserveDistance: hasExplicitDist,
-            preserveMapFocus: effectivePreserveMapFocus,
-            targetTab: data.tab || 'map'
+        const turns = state.trackData && state.trackData.turns ? state.trackData.turns : [];
+        if (resolvedTurnIdx < turns.length) {
+            state.currentTurnIdxMap = resolvedTurnIdx;
+            state.currentTurnIdx = resolvedTurnIdx;
+            state.sortModeMap = 'turn';
+            state.sortMode = 'turn';
+            const turnSelector = typeof document !== 'undefined' ? document.getElementById('turn-selector') : null;
+            if (turnSelector) turnSelector.value = resolvedTurnIdx;
+            updateSortUI();
+
+            const turn = turns[resolvedTurnIdx];
+            if (!hasExplicitLaps && state.allSessionsData) {
+                const turnLaps = [];
+                state.allSessionsData.forEach(session => {
+                    if (!session.laps) return;
+                    session.laps.forEach(lap => {
+                        if (lap.is_valid === false) return;
+                        const t = getTurnTime(lap, resolvedTurnIdx);
+                        if (t !== null && t !== undefined && t > 0.5 && !isNaN(t)) {
+                            turnLaps.push({ lapId: `${session.session_id}-${lap.lap_num}`, time: t });
+                        }
+                    });
+                });
+                turnLaps.sort((a, b) => a.time - b.time);
+                const selectedIds = new Set();
+                if (turnLaps.length > 0) {
+                    selectedIds.add(turnLaps[0].lapId);
+                    const medianIdx = Math.floor(turnLaps.length / 2);
+                    if (turnLaps[medianIdx]) selectedIds.add(turnLaps[medianIdx].lapId);
+                }
+                if (selectedIds.size > 0) {
+                    if (!state.groupSelectionsMap) state.groupSelectionsMap = {};
+                    state.groupSelectionsMap.A = selectedIds;
+                    if (!state.groupVisibilityMap) state.groupVisibilityMap = {};
+                    state.groupVisibilityMap.A = true;
+                }
+            }
+
+            if (!hasExplicitPlots && !data.openPlot && !data.togglePlot) {
+                state.deltaPlotVisible = true;
+            }
+            if (!preserveTrajectoryColor && prevTcol !== 'delta_t') {
+                setTrajectoryColorMode('delta_t');
+            }
+            if (turn) {
+                if (!hasExplicitXRange) {
+                    let rangeEnd = turn.end;
+                    const nextTurn = turns[resolvedTurnIdx + 1];
+                    if (nextTurn) rangeEnd = nextTurn.start;
+                    else if (state.trackData && state.trackData.lap_length) rangeEnd = state.trackData.lap_length;
+                    const rangeStart = Math.max(0, turn.start - 20);
+                    state.globalTelemetryXRange = [rangeStart, rangeEnd];
+                    state._syncLastRange = [rangeStart, rangeEnd];
+                }
+                if (!hasExplicitDist) {
+                    turnDefaultDist = (turn.start !== undefined && turn.start !== null) ? turn.start : 0;
+                }
+                if (state.map && !effectivePreserveMapFocus) {
+                    needTurnMapFocus = true;
+                }
+            }
+        }
+    }
+
+    // 3. Group consolidation & lap selection (in-memory, diffed)
+    const shouldResetGroups = data.resetGroups === true || data.resetGroups === 'true' || data.resetGroups === '1' || data.resetGroups === 1;
+    if (Array.isArray(data.groups)) {
+        const groupIds = data.groups
+            .map(item => (item && typeof item === 'object' ? item.id : item))
+            .map(id => String(id || '').trim().toUpperCase())
+            .filter(Boolean);
+        collapseGroupsTo(groupIds.length > 0 ? groupIds : ['A']);
+        data.groups.forEach(item => {
+            if (!item || typeof item !== 'object') return;
+            const gId = String(item.id || '').trim().toUpperCase();
+            if (!gId) return;
+            ensureGroupState(gId);
+            if (item.laps !== undefined) {
+                state.groupSelectionsMap[gId] = resolveRequestedLapsToSet(item.laps);
+            }
+            if (item.visible !== undefined) {
+                state.groupVisibilityMap[gId] = Boolean(item.visible);
+            }
+            if (item.enabled !== undefined) {
+                state.groupEnabled[gId] = Boolean(item.enabled);
+            }
+        });
+    } else if (typeof data.groups === 'string' && data.groups.trim()) {
+        const groupIds = data.groups.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+        collapseGroupsTo(groupIds.length > 0 ? groupIds : ['A']);
+    } else if (shouldResetGroups) {
+        collapseGroupsTo(['A']);
+    } else if (data.groups && typeof data.groups === 'object' && !Array.isArray(data.groups)) {
+        Object.keys(data.groups).forEach(rawId => {
+            const gId = String(rawId || '').trim().toUpperCase();
+            if (!gId) return;
+            ensureGroupState(gId);
+            state.groupSelectionsMap[gId] = resolveRequestedLapsToSet(data.groups[rawId]);
         });
     }
 
-    // 3. Lap selection
-    if (data.laps !== undefined && data.lapsA === undefined && data.lapsB === undefined) {
-        selectLaps(data.laps, 'none');
-    } else if (data.lapsA !== undefined || data.lapsB !== undefined) {
-        selectLaps(data.lapsA, data.lapsB);
+    if (Array.isArray(data.statsGroups)) {
+        data.statsGroups.forEach(item => {
+            if (!item || typeof item !== 'object') return;
+            const gId = String(item.id || '').trim().toUpperCase();
+            if (!gId) return;
+            ensureGroupState(gId);
+            if (item.laps !== undefined) {
+                state.groupSelectionsStats[gId] = resolveRequestedLapsToSet(item.laps);
+            }
+            if (item.visible !== undefined) {
+                state.groupVisibilityStats[gId] = Boolean(item.visible);
+            }
+        });
+    } else if (data.statsGroups && typeof data.statsGroups === 'object') {
+        Object.keys(data.statsGroups).forEach(rawId => {
+            const gId = String(rawId || '').trim().toUpperCase();
+            if (!gId) return;
+            ensureGroupState(gId);
+            state.groupSelectionsStats[gId] = resolveRequestedLapsToSet(data.statsGroups[rawId]);
+        });
     }
 
-    // 4. Plot visibility (idempotent openPlot / togglePlot / exact plots)
+    const useStatsTarget = state.activeTab === 'stats' &&
+        data.slapsA === undefined && data.slapsB === undefined && data.statsGroups === undefined;
+    const targetSelections = useStatsTarget
+        ? (state.groupSelectionsStats || (state.groupSelectionsStats = {}))
+        : (state.groupSelectionsMap || (state.groupSelectionsMap = {}));
+
+    if (data.laps !== undefined && data.lapsA === undefined && data.lapsB === undefined) {
+        if (typeof data.laps === 'object' && !Array.isArray(data.laps) && data.laps !== null) {
+            Object.keys(data.laps).forEach(group => {
+                ensureGroupState(group);
+                targetSelections[group] = resolveRequestedLapsToSet(data.laps[group]);
+            });
+        } else {
+            ensureGroupState('A');
+            targetSelections.A = resolveRequestedLapsToSet(data.laps);
+            if (targetSelections.B) targetSelections.B.clear();
+        }
+    } else {
+        if (data.lapsA !== undefined) {
+            ensureGroupState('A');
+            targetSelections.A = resolveRequestedLapsToSet(data.lapsA);
+        }
+        if (data.lapsB !== undefined) {
+            const resolvedB = resolveRequestedLapsToSet(data.lapsB);
+            if (resolvedB.size > 0 || (state.groups && state.groups.includes('B'))) {
+                ensureGroupState('B');
+                targetSelections.B = resolvedB;
+            }
+        }
+    }
+
+    if (data.slapsA !== undefined) {
+        ensureGroupState('A');
+        state.groupSelectionsStats.A = resolveRequestedLapsToSet(data.slapsA);
+    }
+    if (data.slapsB !== undefined) {
+        const resolvedSlapsB = resolveRequestedLapsToSet(data.slapsB);
+        if (resolvedSlapsB.size > 0 || (state.groups && state.groups.includes('B'))) {
+            ensureGroupState('B');
+            state.groupSelectionsStats.B = resolvedSlapsB;
+        }
+    }
+
+    // 4. Plot visibility (openPlot in-memory; togglePlot/setVisiblePlots deferred until after lap/range state commit)
     if (data.openPlot) {
         const rawList = Array.isArray(data.openPlot) ? data.openPlot : String(data.openPlot).split(',');
-        let plotOpened = false;
+        if (!state.activePlotChannels) state.activePlotChannels = new Set();
         rawList.forEach(item => {
             const p = normalizePlotGroupId(item);
             if (!p || p === '*') return;
-            if (p === 'delta') {
-                if (!state.deltaPlotVisible) {
-                    state.deltaPlotVisible = true;
-                    plotOpened = true;
-                }
-            } else if (p === 'speed') {
-                if (!state.speedPlotVisible) {
-                    state.speedPlotVisible = true;
-                    plotOpened = true;
-                }
-            } else {
-                if (!state.activePlotChannels.has(p)) {
-                    state.activePlotChannels.add(p);
-                    plotOpened = true;
-                }
-            }
+            if (p === 'delta') state.deltaPlotVisible = true;
+            else if (p === 'speed') state.speedPlotVisible = true;
+            else state.activePlotChannels.add(p);
         });
-        if (plotOpened) {
-            updateExpandablePlotsVisibility();
-        }
-    }
-
-    if (data.togglePlot) {
-        const skipBecauseOpen = data.openPlot &&
-            normalizePlotGroupId(data.togglePlot) === normalizePlotGroupId(data.openPlot);
-        if (!skipBecauseOpen) {
-            togglePlot(data.togglePlot);
-        }
-    }
-
-    if (data.plots !== undefined || data.plot !== undefined) {
-        setVisiblePlots(data.plots !== undefined ? data.plots : data.plot);
     }
 
     // 5. Styling & workspace overlays
-    if (tcolMode) {
+    if (tcolMode && String(tcolMode).trim() !== prevTcol) {
         setTrajectoryColorMode(String(tcolMode).trim());
     }
     if (data.mapType) {
@@ -2407,7 +2699,7 @@ export function handleReportTriggerAction(data) {
         }
     }
 
-    // 6. Panel layout & right tab (before map fitBounds so #map reflects final dimensions)
+    // 6. Panel layout & right tab
     if (data.collapseSidePanel || data.sidePanel === 'collapsed') {
         if (typeof collapseSidePanel === 'function') {
             collapseSidePanel(true);
@@ -2418,38 +2710,137 @@ export function handleReportTriggerAction(data) {
         }
     }
 
+    const rightTabChanged = Boolean(data.rtab && data.rtab !== prevRightTab);
     if (data.rtab) {
-        showRightPanelTab(data.rtab);
+        state.activeRightTab = data.rtab;
     }
 
-    // 7. Explicit X-range & Map focus (always overrides turn-based defaults)
-    if (rangeData) {
-        setTelemetryRange(rangeData);
+    // 7. Explicit X-range & Map focus (single focus call; focusRange overrides turn focus)
+    const explicitRange = focusRangeData ? parseRangeBounds(focusRangeData) : parsedRangeBounds;
+    if (explicitRange) {
+        state.globalTelemetryXRange = explicitRange;
+        state._syncLastRange = [explicitRange[0], explicitRange[1]];
     }
-    if (mapRangeData) {
-        focusMapOnRange(mapRangeData);
-    }
-    if (focusRangeData) {
-        setTelemetryRange(focusRangeData);
-        focusMapOnRange(focusRangeData);
-    }
+
     if (data.lat !== undefined && data.lng !== undefined) {
         centerMapOnCoords(data.lat, data.lng, data.zoom);
     } else if (isCenterMapCoords) {
         centerMapOnCoords(data.centerMap.lat, data.centerMap.lng, data.centerMap.zoom);
+    } else if (focusRangeData) {
+        focusMapOnRange(focusRangeData);
+    } else if (mapRangeData) {
+        focusMapOnRange(mapRangeData);
     } else if (fallbackOutOfTurnMapRange) {
         focusMapOnRange(fallbackOutOfTurnMapRange);
+    } else if (needTurnMapFocus) {
+        focusMapOnTurn(resolvedTurnIdx);
+    }
+
+    // Compute diffs for batched render commit
+    const currGroups = Array.isArray(state.groups) ? state.groups : [];
+    const groupsChanged = currGroups.length !== prevGroups.length ||
+        currGroups.some((g, idx) => g !== prevGroups[idx]);
+
+    const currMapSel = state.groupSelectionsMap || state.groupSelections || {};
+    const currMapVis = state.groupVisibilityMap || {};
+    const mapLapsChanged = groupsChanged || currGroups.some(g =>
+        !setsEqual(currMapSel[g], prevMapSel.get(g)) ||
+        Boolean(currMapVis[g]) !== Boolean(prevMapVis[g])
+    );
+
+    const currStatsSel = state.groupSelectionsStats || {};
+    const currStatsVis = state.groupVisibilityStats || {};
+    const statsLapsChanged = groupsChanged || currGroups.some(g =>
+        !setsEqual(currStatsSel[g], prevStatsSel.get(g)) ||
+        Boolean(currStatsVis[g]) !== Boolean(prevStatsVis[g])
+    );
+
+    const currChannels = state.activePlotChannels || new Set();
+    const plotsChanged =
+        Boolean(state.deltaPlotVisible) !== prevDeltaVisible ||
+        Boolean(state.speedPlotVisible) !== prevSpeedVisible ||
+        !setsEqual(currChannels, prevPlotChannels);
+
+    const currXRange = state.globalTelemetryXRange;
+    const xRangeChanged = Boolean(
+        Array.isArray(currXRange) && currXRange.length === 2 &&
+        (!prevXRange || prevXRange.length !== 2 ||
+            Math.abs(currXRange[0] - prevXRange[0]) > 1e-6 ||
+            Math.abs(currXRange[1] - prevXRange[1]) > 1e-6)
+    );
+
+    const turnOrSortChanged = Boolean(
+        resolvedTurnIdx !== null && (resolvedTurnIdx !== prevTurnIdx || prevSortMode !== 'turn')
+    );
+
+    // Single batched render commit
+    if (groupsChanged || mapLapsChanged || turnOrSortChanged || (state.activeTab === 'stats' && statsLapsChanged)) {
+        renderGroupVisibilityControls();
+        renderGroupManagementPopup();
+        renderLapList();
+        updateSelectAllCheckboxes();
+    }
+
+    if (state.activeTab !== 'stats' && mapLapsChanged) {
+        updateFastestSelectedLap();
+        syncAllLapVisibilities();
+        updateAllPolylineColors();
+    }
+
+    let plotsRenderedByHelper = false;
+    const skipToggleBecauseOpen = data.openPlot && data.togglePlot &&
+        normalizePlotGroupId(data.togglePlot) === normalizePlotGroupId(data.openPlot);
+    if (data.togglePlot && !skipToggleBecauseOpen) {
+        togglePlot(data.togglePlot);
+        plotsRenderedByHelper = true;
+    }
+
+    if (hasExplicitPlots) {
+        const preSetDelta = Boolean(state.deltaPlotVisible);
+        const preSetSpeed = Boolean(state.speedPlotVisible);
+        const preSetChannels = new Set(state.activePlotChannels || []);
+        setVisiblePlots(data.plots !== undefined ? data.plots : data.plot);
+        const postSetChannels = state.activePlotChannels || new Set();
+        const setVisibleChanged =
+            Boolean(state.deltaPlotVisible) !== preSetDelta ||
+            Boolean(state.speedPlotVisible) !== preSetSpeed ||
+            !setsEqual(postSetChannels, preSetChannels);
+        if (setVisibleChanged) {
+            plotsRenderedByHelper = true;
+        }
+    } else if (plotsChanged) {
+        updateExpandablePlotsVisibility();
+        plotsRenderedByHelper = true;
+    }
+
+    if (state.activeTab === 'stats') {
+        if (groupsChanged || statsLapsChanged || tabChanged) {
+            renderStatsPlots();
+        }
+    } else {
+        // Never recalculate hidden Stats-tab aggregates when on Map tab
+        if (!plotsRenderedByHelper) {
+            if (mapLapsChanged) {
+                renderExpandablePlots();
+            } else if (xRangeChanged && typeof applyTelemetryXRange === 'function') {
+                applyTelemetryXRange(currXRange);
+            }
+        }
+        if (rightTabChanged || mapLapsChanged) {
+            showRightPanelTab(state.activeRightTab || 'cornering');
+        }
     }
 
     // 8. Explicit Distance seek (applied after turn/lap/plot updates so marker cannot be clobbered)
-    if (hasExplicitDist) {
-        state.playbackDistance = parsedDist;
-        state.currentTargetDist = parsedDist;
-        const slider = document.getElementById('distance-slider');
-        const display = document.getElementById('distance-display');
-        if (slider) slider.value = parsedDist;
-        if (display) display.textContent = Math.round(parsedDist) + 'm';
-        updateDistanceMarker(parsedDist);
+    const finalDist = hasExplicitDist ? parsedDist : turnDefaultDist;
+    if (finalDist !== null && Number.isFinite(finalDist)) {
+        state.playbackDistance = finalDist;
+        state.currentTargetDist = finalDist;
+        const slider = typeof document !== 'undefined' ? document.getElementById('distance-slider') : null;
+        const display = typeof document !== 'undefined' ? document.getElementById('distance-display') : null;
+        if (slider) slider.value = finalDist;
+        if (display) display.textContent = Math.round(finalDist) + 'm';
+        updateDistanceMarker(finalDist);
     }
 
     // 9. URL sync
@@ -2584,6 +2975,9 @@ export function initReportInteractions() {
                                    event.data.turn !== undefined ||
                                    event.data.tcol !== undefined || event.data.trajectoryColor !== undefined ||
                                    event.data.mapType !== undefined ||
+                                   event.data.resetGroups !== undefined || event.data.groups !== undefined ||
+                                   event.data.statsGroups !== undefined ||
+                                   event.data.slapsA !== undefined || event.data.slapsB !== undefined ||
                                    event.data.sessionUrl !== undefined || event.data.url !== undefined;
             if (isKnownType || (!type && hasKnownPayload)) {
                 handleReportTriggerAction(event.data);

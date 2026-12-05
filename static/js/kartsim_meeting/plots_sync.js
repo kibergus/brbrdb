@@ -1149,6 +1149,9 @@ export function updateTelemetryPlots(targetDist) {
         updateSlipAnglePlot(targetDist);
         return;
     }
+    if (state.activeRightTab && state.activeRightTab !== 'cornering') {
+        return;
+    }
 
     const now = Date.now();
     if (now - lastPlotUpdate < 100) return;
@@ -3687,39 +3690,100 @@ export function togglePlot(plotName) {
     debouncedUpdateURL();
 }
 
-export function setVisiblePlots(plotNames) {
-    state.activePlotChannels.forEach(channel => {
-        const targetArea = document.getElementById('plot-area-' + channel);
-        if (targetArea) {
-            clearPlotHeatmap(targetArea);
-            if (typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
-                window.Plotly.purge(targetArea);
-            }
-        }
-    });
-    state.activePlotChannels.clear();
-
-    if (plotNames === undefined || plotNames === null) {
-        state.deltaPlotVisible = false;
-        state.speedPlotVisible = false;
-        updateExpandablePlotsVisibility();
-        debouncedUpdateURL();
+export function applyTelemetryXRange(range) {
+    if (!Array.isArray(range) || range.length !== 2) return;
+    if (typeof document === 'undefined' || typeof window === 'undefined' || !window.Plotly || typeof window.Plotly.relayout !== 'function') {
         return;
     }
 
-    const raw = String(plotNames).trim();
-    if (!raw || raw === 'none' || raw === '0' || raw === 'false') {
-        state.deltaPlotVisible = false;
-        state.speedPlotVisible = false;
-    } else {
-        const list = (Array.isArray(plotNames) ? plotNames : raw.split(',')).map(s => normalizePlotGroupId(s));
-        state.deltaPlotVisible = list.includes('delta');
-        state.speedPlotVisible = list.includes('speed');
-        list.forEach(channel => {
-            if (!channel || channel === '*' || channel === 'delta' || channel === 'speed') return;
-            state.activePlotChannels.add(channel);
-        });
+    const plotIds = [];
+    if (state.deltaPlotVisible) plotIds.push('plot-area-delta');
+    if (state.speedPlotVisible) plotIds.push('plot-area-speed');
+    if (state.activePlotChannels) {
+        state.activePlotChannels.forEach(tab => plotIds.push('plot-area-' + tab));
     }
+
+    if (plotIds.length === 0) return;
+
+    const update = { 'xaxis.range': [range[0], range[1]], 'xaxis.autorange': false };
+    let needsFullRender = false;
+
+    state._syncLastRange = [range[0], range[1]];
+    state._syncApplying = true;
+    try {
+        plotIds.forEach(id => {
+            const gd = document.getElementById(id);
+            if (gd && gd._fullLayout && typeof gd.emit === 'function') {
+                const relayoutRes = window.Plotly.relayout(gd, update);
+                if (gd._heatmapState) {
+                    if (relayoutRes && typeof relayoutRes.then === 'function') {
+                        relayoutRes.then(() => renderPlotHeatmapCanvas(gd));
+                    } else {
+                        renderPlotHeatmapCanvas(gd);
+                    }
+                }
+            } else if (gd) {
+                needsFullRender = true;
+            }
+        });
+    } finally {
+        state._syncApplying = false;
+    }
+
+    if (needsFullRender) {
+        renderExpandablePlots();
+    } else {
+        if (state.deltaPlotVisible) updateDeltaYLim(false);
+        if (state.speedPlotVisible) updateSpeedYLim(false);
+        if (state.activePlotChannels) {
+            state.activePlotChannels.forEach(tab => updateChannelYLim(tab, false));
+        }
+    }
+}
+
+export function setVisiblePlots(plotNames) {
+    let nextDelta = false;
+    let nextSpeed = false;
+    const nextChannels = new Set();
+
+    if (plotNames !== undefined && plotNames !== null) {
+        const raw = String(plotNames).trim();
+        if (raw && raw !== 'none' && raw !== '0' && raw !== 'false') {
+            const list = (Array.isArray(plotNames) ? plotNames : raw.split(',')).map(s => normalizePlotGroupId(s));
+            nextDelta = list.includes('delta');
+            nextSpeed = list.includes('speed');
+            list.forEach(channel => {
+                if (!channel || channel === '*' || channel === 'delta' || channel === 'speed') return;
+                nextChannels.add(channel);
+            });
+        }
+    }
+
+    const currentChannels = state.activePlotChannels || new Set();
+    const sameDelta = Boolean(state.deltaPlotVisible) === nextDelta;
+    const sameSpeed = Boolean(state.speedPlotVisible) === nextSpeed;
+    const sameChannels = currentChannels.size === nextChannels.size &&
+        Array.from(nextChannels).every(ch => currentChannels.has(ch));
+
+    if (sameDelta && sameSpeed && sameChannels) {
+        return;
+    }
+
+    currentChannels.forEach(channel => {
+        if (!nextChannels.has(channel)) {
+            const targetArea = document.getElementById('plot-area-' + channel);
+            if (targetArea) {
+                clearPlotHeatmap(targetArea);
+                if (typeof window !== 'undefined' && window.Plotly && window.Plotly.purge) {
+                    window.Plotly.purge(targetArea);
+                }
+            }
+        }
+    });
+
+    state.activePlotChannels = nextChannels;
+    state.deltaPlotVisible = nextDelta;
+    state.speedPlotVisible = nextSpeed;
 
     updateExpandablePlotsVisibility();
     debouncedUpdateURL();

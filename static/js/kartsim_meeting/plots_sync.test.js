@@ -35,7 +35,7 @@ vi.mock('./lap_selection.js', () => ({
     getSessionColor: vi.fn(() => '#38bdf8')
 }));
 
-import { attachBottomPlotHover, updateSlipAnglePlot, renderSingleChannelPlot, loadedChannels, loadingChannels } from './plots_sync.js';
+import { attachBottomPlotHover, updateSlipAnglePlot, renderSingleChannelPlot, loadedChannels, loadingChannels, setVisiblePlots, applyTelemetryXRange } from './plots_sync.js';
 import { setDistanceMarkerPosition } from './map.js';
 import { updateCursorOverlays } from './agent_overlays.js';
 
@@ -415,5 +415,78 @@ describe('plots_sync.js renderSingleChannelPlot shared in-flight channel load', 
         const bottomReactCalls = mockPlotly.react.mock.calls.filter(call => call[0] === mockBottomChart);
         expect(bottomReactCalls).toHaveLength(1);
         expect(bottomReactCalls[0][1].map(t => t.name)).toEqual(['Front', 'Rear']);
+    });
+
+    it('setVisiblePlots skips Plotly.purge when visible plots are unchanged and purges only removed channels when changed', () => {
+        const purgeMock = vi.fn();
+        const plotAreas = {
+            'plot-area-steering': { style: {}, querySelector: vi.fn().mockReturnValue(null) },
+            'plot-area-gforce': { style: {}, querySelector: vi.fn().mockReturnValue(null) },
+            'plot-area-pedals': { style: {}, querySelector: vi.fn().mockReturnValue(null) }
+        };
+        vi.stubGlobal('document', {
+            getElementById: vi.fn().mockImplementation((id) => plotAreas[id] || null),
+            querySelector: vi.fn().mockReturnValue(null),
+            querySelectorAll: vi.fn().mockReturnValue([])
+        });
+        vi.stubGlobal('window', {
+            Plotly: { purge: purgeMock }
+        });
+        vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+        vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+        state.allSessionsData = [];
+        state.deltaPlotVisible = true;
+        state.speedPlotVisible = true;
+        state.activePlotChannels = new Set(['steering', 'gforce']);
+
+        // Identical plot set -> zero purges
+        setVisiblePlots(['speed', 'delta', 'steering', 'gforce']);
+        expect(purgeMock).not.toHaveBeenCalled();
+
+        // Remove gforce, keep steering, add pedals -> purges ONLY gforce
+        setVisiblePlots(['speed', 'delta', 'steering', 'pedals']);
+        expect(purgeMock).toHaveBeenCalledTimes(1);
+        expect(purgeMock).toHaveBeenCalledWith(plotAreas['plot-area-gforce']);
+        expect(state.activePlotChannels.has('steering')).toBe(true);
+        expect(state.activePlotChannels.has('pedals')).toBe(true);
+        expect(state.activePlotChannels.has('gforce')).toBe(false);
+    });
+
+    it('applyTelemetryXRange updates xaxis.range via Plotly.relayout without calling Plotly.newPlot', () => {
+        const relayoutMock = vi.fn();
+        const newPlotMock = vi.fn();
+        const mockSpeedEl = {
+            _fullLayout: { xaxis: { range: [0, 1000] }, yaxis: {} },
+            emit: vi.fn()
+        };
+        const mockDeltaEl = {
+            _fullLayout: { xaxis: { range: [0, 1000] }, yaxis: {} },
+            emit: vi.fn()
+        };
+        vi.stubGlobal('document', {
+            getElementById: vi.fn().mockImplementation((id) => {
+                if (id === 'plot-area-speed') return mockSpeedEl;
+                if (id === 'plot-area-delta') return mockDeltaEl;
+                return null;
+            }),
+            querySelector: vi.fn().mockReturnValue(null),
+            querySelectorAll: vi.fn().mockReturnValue([])
+        });
+        vi.stubGlobal('window', {
+            Plotly: { relayout: relayoutMock, newPlot: newPlotMock }
+        });
+
+        state.speedPlotVisible = true;
+        state.deltaPlotVisible = true;
+        state.activePlotChannels = new Set();
+
+        applyTelemetryXRange([275, 330]);
+
+        expect(state._syncLastRange).toEqual([275, 330]);
+        expect(newPlotMock).not.toHaveBeenCalled();
+        expect(relayoutMock).toHaveBeenCalledTimes(2);
+        expect(relayoutMock).toHaveBeenCalledWith(mockDeltaEl, { 'xaxis.range': [275, 330], 'xaxis.autorange': false });
+        expect(relayoutMock).toHaveBeenCalledWith(mockSpeedEl, { 'xaxis.range': [275, 330], 'xaxis.autorange': false });
     });
 });

@@ -865,5 +865,20 @@ def test_sidecar_cross_session_navigation_clears_stale_study_and_overlays(
         )
         assert only_overlays['active_study'] == ''
         assert only_overlays['active_overlays'] == ['new_ov']
+
+        # 8. Group consolidation fields (reset_groups / groups / stats_groups)
+        group_res = _mcp_tool_call(
+            base_url,
+            113,
+            'set_telemetry_view',
+            {
+                'reset_groups': True,
+                'groups': [{'id': 'A', 'laps': ['10_40_practice-10'], 'visible': True}],
+                'stats_groups': [{'id': 'A', 'laps': ['10_40_practice-10'], 'visible': True}],
+            },
+        )
+        assert group_res['action']['resetGroups'] is True
+        assert group_res['action']['groups'] == [{'id': 'A', 'laps': ['10_40_practice-10'], 'visible': True}]
+        assert group_res['action']['statsGroups'] == [{'id': 'A', 'laps': ['10_40_practice-10'], 'visible': True}]
     finally:
         ws.close()

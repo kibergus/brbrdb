@@ -16,9 +16,10 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { showTab, toggleGroupVisibility, showStatsSubTab, resetProgressionLoaded, toggleSidePanel, collapseSidePanel, expandSidePanel, initSidePanelResizer, showRightPanelTab, initReportInteractions, resetReportView, selectLaps, handleReportTriggerAction, setTelemetryRange, focusMapOnRange, focusMapOnTurn, getDistanceRangeBounds, setSort, selectTurnAndSwitchToMap, getSessionColor, updateSessionSelectorColors, renderLapList, toggleSessionDropdown, selectSessionFromDropdown, SESSION_PALETTE, getSessionOrderIndex, compareLaps, getSortedLaps, selectLapsByCriteria, showSelectionMenu, addGroup, deleteGroup, toggleGroupEnabled, toggleMobileSidebar, centerMapOnCoords, seekToDistance, setPlotXLim, setGroupALaps } from './lap_selection.js';
-import { setTrajectoryColorMode, setMapType, updateDistanceMarker } from './map.js';
+import { setTrajectoryColorMode, setMapType, updateDistanceMarker, updateAllPolylineColors } from './map.js';
 import { state } from './state.js';
 import * as plotsSync from './plots_sync.js';
+import * as statsPlots from './stats_plots.js';
 
 vi.mock('./map.js', () => ({
     initMap: vi.fn(),
@@ -43,7 +44,8 @@ vi.mock('./plots_sync.js', () => ({
     updateDeltaYLim: vi.fn(),
     updateExpandablePlotsVisibility: vi.fn(),
     togglePlot: vi.fn(),
-    setVisiblePlots: vi.fn()
+    setVisiblePlots: vi.fn(),
+    applyTelemetryXRange: vi.fn()
 }));
 
 vi.mock('./stats_plots.js', () => ({
@@ -1824,6 +1826,191 @@ describe('Report pill overrides and map focus precedence', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe('telemetry_jump responsiveness, diffing, batching, and group consolidation', () => {
+    let fitBounds;
+    let assignMock;
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        fitBounds = vi.fn();
+        assignMock = vi.fn();
+
+        state.activeTab = 'map';
+        state.activeRightTab = 'cornering';
+        state.sortMode = 'turn';
+        state.sortModeMap = 'turn';
+        state.currentTurnIdx = 1;
+        state.currentTurnIdxMap = 1;
+        state.trajectoryColorMode = 'delta_t';
+        state.playbackDistance = 285;
+        state.currentTargetDist = 285;
+        state.globalTelemetryXRange = [275, 330];
+        state.deltaPlotVisible = true;
+        state.speedPlotVisible = true;
+        state.activePlotChannels = new Set(['pedals']);
+        state.groups = ['A', 'B', 'C', 'D'];
+        state.groupSelectionsMap = {
+            A: new Set(['10_40_practice-10']),
+            B: new Set(['10_40_practice-6']),
+            C: new Set(),
+            D: new Set()
+        };
+        state.groupSelectionsStats = {
+            A: new Set(['10_40_practice-10']),
+            B: new Set(['10_40_practice-6']),
+            C: new Set(),
+            D: new Set()
+        };
+        state.groupVisibilityMap = { A: true, B: true, C: true, D: true };
+        state.groupVisibilityStats = { A: true, B: true, C: true, D: true };
+        state.groupEnabled = { A: true, B: true, C: true, D: true };
+        state.map = { fitBounds, panTo: vi.fn(), setZoom: vi.fn(), setCenter: vi.fn() };
+
+        const centerLine = [];
+        for (let d = 0; d <= 940; d += 10) {
+            centerLine.push({ dist: d, lat: 34.87 + d * 0.0001, lng: -118.26 + d * 0.0001 });
+        }
+        state.trackData = {
+            lap_length: 941,
+            center_line: centerLine,
+            turns: [
+                { name: 'Turn 1', start: 55, apex: [105], end: 215 },
+                { name: 'Turn 2', start: 255, apex: [299], end: 365 }
+            ]
+        };
+        state.allSessionsData = [
+            {
+                session_id: '10_40_practice',
+                laps: [
+                    { lap_num: 10, is_valid: true, lap_time: '49.600', turn_times: [11.43, 8.80] },
+                    { lap_num: 6, is_valid: true, lap_time: '50.100', turn_times: [11.86, 8.95] }
+                ]
+            }
+        ];
+
+        vi.stubGlobal('document', {
+            getElementById: vi.fn().mockReturnValue(null),
+            querySelector: vi.fn().mockReturnValue(null),
+            querySelectorAll: vi.fn().mockReturnValue([])
+        });
+        vi.stubGlobal('window', {
+            location: {
+                origin: 'https://brbrdb.brbrkitten.com',
+                pathname: '/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/2026-11-25/Willow%20Springs%20Reverse',
+                search: '?companion=1&ws_port=38472',
+                assign: assignMock
+            },
+            history: { replaceState: vi.fn() }
+        });
+    });
+
+    it('never reloads on same-pathname sessionUrl query changes (including session_id) and skips redundant work on pill jumps', () => {
+        handleReportTriggerAction({
+            type: 'telemetry_jump',
+            sessionUrl: '/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/2026-11-25/Willow%20Springs%20Reverse?session_id=10_40_practice&dist=290&xlim=275,330',
+            tab: 'map',
+            rtab: 'cornering',
+            lapsA: ['10_40_practice-10'],
+            lapsB: ['10_40_practice-6'],
+            turn: 1,
+            focusRange: [275, 330],
+            dist: 290,
+            plots: ['speed', 'delta', 'pedals']
+        });
+
+        expect(assignMock).not.toHaveBeenCalled();
+        expect(state.currentTargetDist).toBe(290);
+        expect(updateDistanceMarker).toHaveBeenCalledWith(290);
+
+        // Unchanged laps/plots/rtab/tab -> zero polyline rebuilds, zero expandable plot re-renders, zero stats recalculation
+        expect(updateAllPolylineColors).not.toHaveBeenCalled();
+        expect(plotsSync.renderExpandablePlots).not.toHaveBeenCalled();
+        expect(plotsSync.updateExpandablePlotsVisibility).not.toHaveBeenCalled();
+        expect(statsPlots.renderStatsPlots).not.toHaveBeenCalled();
+    });
+
+    it('applies focusRange directly without running turn-based focusMapOnTurn when both turn and focusRange are supplied', () => {
+        vi.useFakeTimers();
+        try {
+            handleReportTriggerAction({
+                turn: 0,
+                lapsA: ['10_40_practice-10'],
+                lapsB: ['10_40_practice-6'],
+                focusRange: [260, 340],
+                dist: 299
+            });
+            vi.advanceTimersByTime(350);
+            expect(fitBounds).toHaveBeenCalled();
+            // Center lat should correspond to ~300m (around 34.900), NOT Turn 1 (~135m -> 34.8835)
+            const centerLat = fitBounds.mock.calls.at(-1)[0].getCenter().lat();
+            expect(centerLat).toBeGreaterThan(34.895);
+            expect(plotsSync.applyTelemetryXRange).toHaveBeenCalledWith([260, 340]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('collapses multi-session auto-groups in-place via resetGroups and groups/statsGroups without page reload or stats recalc on Map tab', () => {
+        handleReportTriggerAction({
+            type: 'telemetry_jump',
+            tab: 'map',
+            resetGroups: true,
+            groups: [{ id: 'A', laps: ['10_40_practice-10', '10_40_practice-6'], visible: true }],
+            statsGroups: [{ id: 'A', laps: ['10_40_practice-10'], visible: true }]
+        });
+
+        expect(assignMock).not.toHaveBeenCalled();
+        expect(state.groups).toEqual(['A']);
+        expect(state.groupSelectionsMap.B).toBeUndefined();
+        expect(state.groupSelectionsMap.C).toBeUndefined();
+        expect(state.groupSelectionsMap.D).toBeUndefined();
+        expect(state.groupSelectionsMap.A.has('10_40_practice-10')).toBe(true);
+        expect(state.groupSelectionsMap.A.has('10_40_practice-6')).toBe(true);
+        expect(state.groupSelectionsStats.A.has('10_40_practice-10')).toBe(true);
+        expect(updateAllPolylineColors).toHaveBeenCalled();
+        expect(statsPlots.renderStatsPlots).not.toHaveBeenCalled();
+    });
+
+    it('does not re-create Group B when resetGroups is combined with empty lapsB', () => {
+        handleReportTriggerAction({
+            type: 'telemetry_jump',
+            tab: 'map',
+            resetGroups: true,
+            lapsA: ['10_40_practice-10'],
+            lapsB: []
+        });
+
+        expect(state.groups).toEqual(['A']);
+        expect(state.groupSelectionsMap.A.has('10_40_practice-10')).toBe(true);
+        expect(state.groupSelectionsMap.B).toBeUndefined();
+    });
+
+    it('runs setVisiblePlots once after lap and range updates without redundant updateExpandablePlotsVisibility or renderExpandablePlots calls', () => {
+        let seenLapsDuringSetVisible = null;
+        let seenRangeDuringSetVisible = null;
+        plotsSync.setVisiblePlots.mockImplementationOnce(() => {
+            seenLapsDuringSetVisible = Array.from(state.groupSelectionsMap.A || []);
+            seenRangeDuringSetVisible = state.globalTelemetryXRange ? [...state.globalTelemetryXRange] : null;
+            state.activePlotChannels = new Set(['steering']);
+        });
+
+        handleReportTriggerAction({
+            type: 'telemetry_jump',
+            tab: 'map',
+            lapsA: ['10_40_practice-6'],
+            focusRange: [260, 340],
+            plots: ['speed', 'delta', 'steering']
+        });
+
+        expect(plotsSync.setVisiblePlots).toHaveBeenCalledTimes(1);
+        expect(plotsSync.setVisiblePlots).toHaveBeenCalledWith(['speed', 'delta', 'steering']);
+        expect(seenLapsDuringSetVisible).toEqual(['10_40_practice-6']);
+        expect(seenRangeDuringSetVisible).toEqual([260, 340]);
+        expect(plotsSync.updateExpandablePlotsVisibility).not.toHaveBeenCalled();
+        expect(plotsSync.renderExpandablePlots).not.toHaveBeenCalled();
     });
 });
 

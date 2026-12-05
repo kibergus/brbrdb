@@ -1657,16 +1657,37 @@ export function setDistanceMarkerPosition(targetDist) {
     }
 }
 
+let _distanceMarkerRafId = null;
+let _pendingDistanceMarkerDist = null;
+
 export function updateDistanceMarker(targetDist) {
     if (!state.trackData || !state.distanceMarker) return;
     state.currentTargetDist = targetDist;
     debouncedUpdateURL();
-    updateCursorOverlays(targetDist);
+
+    const applyMarkerFrame = (dist) => {
+        updateCursorOverlays(dist);
+        setDistanceMarkerPosition(dist);
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+        _pendingDistanceMarkerDist = targetDist;
+        if (_distanceMarkerRafId === null) {
+            _distanceMarkerRafId = requestAnimationFrame(() => {
+                _distanceMarkerRafId = null;
+                const d = _pendingDistanceMarkerDist;
+                _pendingDistanceMarkerDist = null;
+                if (d !== null && d !== undefined) {
+                    applyMarkerFrame(d);
+                }
+            });
+        }
+    } else {
+        applyMarkerFrame(targetDist);
+    }
 
     import('./plots_sync.js').then(plots => {
         plots.updateExpandablePlotsIndicator();
         plots.updateTelemetryPlots(targetDist);
     });
-
-    setDistanceMarkerPosition(targetDist);
 }
