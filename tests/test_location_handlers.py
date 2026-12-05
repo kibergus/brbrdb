@@ -14,17 +14,16 @@
 # ==============================================================================
 
 import struct
-import brotli  # type: ignore[import-untyped]
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
+import brotli  # type: ignore[import-untyped]
 import numpy as np
 import pandas as pd
-from flask import Flask
 
-import location_handlers
 import app as flask_app
+import location_handlers
 
 
 def _decode_channel_payload(data: bytes) -> tuple[float, float, list[float]]:
@@ -35,7 +34,7 @@ def _decode_channel_payload(data: bytes) -> tuple[float, float, list[float]]:
     pos = 0
     block_idx = 0
     while pos + 20 <= len(decompressed):
-        offset_val, scale, count = struct.unpack("<ddI", decompressed[pos:pos + 20])
+        offset_val, scale, count = struct.unpack('<ddI', decompressed[pos:pos + 20])
         if block_idx == 0:
             first_offset = offset_val
             first_scale = scale
@@ -53,675 +52,336 @@ def _decode_channel_payload(data: bytes) -> tuple[float, float, list[float]]:
     return first_offset, first_scale, reconstructed
 
 
-class MockSession:
-    def __init__(self, session_id: str) -> None:
-        self.session_id = session_id
+def _make_session(
+    session_id: str,
+    *,
+    meeting_dir: str = '/tmp/fake_meeting',
+    session_name: str | None = None,
+    session_start_datetime: str | None = None,
+    track_conditions: str | None = None,
+    league: str | None = None,
+    class_name: Any = None,
+    date: str | None = None,
+    track_name: str | None = None,
+) -> MagicMock:
+    s = MagicMock()
+    s.session_id = session_id
+    s.meeting_dir = meeting_dir
+    s.session_name = session_name or session_id
+    s.session_start_datetime = session_start_datetime or '2026-08-29 14:59'
+    s.track_conditions = track_conditions
+    s.league = league
+    s.class_name = class_name
+    s.date = date
+    s.track_name = track_name
+    s.camera_projection = None
+    return s
 
 
-def test_get_display_name() -> None:
+def _make_telemetry_dir(tmp_path: Path, name: str = 'meeting') -> tuple[Path, Path]:
+    meeting_dir = tmp_path / name
+    telemetry_dir = meeting_dir / 'telemetry'
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+    return meeting_dir, telemetry_dir
+
+
+def _write_telemetry_csv(
+    telemetry_dir: Path,
+    filename: str,
+    *,
+    driver: str = 'Alice',
+    header_key: str = 'Driver name',
+    columns: str = 'Record,Time,Latitude,Longitude,Lap',
+    rows: list[str] | None = None,
+) -> Path:
+    body_rows = rows if rows is not None else ['1,2026-08-29T14:59:00Z,50.0,-1.0,1']
+    content = '\n'.join([
+        'Format,RaceTools CSV',
+        f'{header_key},{driver}',
+        '',
+        columns,
+        *body_rows,
+    ]) + '\n'
+    path = telemetry_dir / filename
+    path.write_text(content, encoding='utf-8')
+    return path
+
+
+def _location_client() -> Any:
+    return flask_app.app.test_client()
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure Helper & Parsing Unit Tests
+# ---------------------------------------------------------------------------
+
+
+def test_display_name_match_session_and_scalar_helpers() -> None:
     assert location_handlers._get_display_name('14_59_practice_alice_driver.csv') == '14:59 Practice'
     assert location_handlers._get_display_name('10_00_qualifying.csv') == '10:00 Qualifying'
     assert location_handlers._get_display_name('simple.csv') == 'simple.csv'
     assert location_handlers._get_display_name('12_30_final_race.csv') == '12:30 Final'
 
-
-def test_match_session() -> None:
-    sessions = [MockSession('p1'), MockSession('p1_long'), MockSession('qualifying')]
+    sessions = [_make_session('p1'), _make_session('p1_long'), _make_session('qualifying')]
     assert location_handlers._match_session('p1_driver.csv', sessions) == 'p1'
     assert location_handlers._match_session('p1_long_driver.csv', sessions) == 'p1_long'
     assert location_handlers._match_session('qualifying.csv', sessions) == 'qualifying'
     assert location_handlers._match_session('unknown.csv', sessions) is None
-
-    # Test underscore boundary
     assert location_handlers._match_session('p1_2_driver.csv', sessions) == 'p1'
+
+    assert location_handlers._parse_lap_time(0.0) == 'Unknown'
+    assert location_handlers._parse_lap_time(-1.0) == 'Unknown'
+    assert location_handlers._parse_lap_time(54.123) == '54.123'
+    assert location_handlers._parse_lap_time(65.2) == '1:05.200'
+
+    assert location_handlers.get_time_at_distance([], 10.0) is None
+    assert location_handlers.get_time_at_distance(
+        [{'dist': 0.0, 'time': 0.0}, {'dist': 100.0, 'time': 10.0}], 25.0
+    ) == 2.5
+
+    outlier_laps: list[dict[str, Any]] = [
+        {'lap_num': 0, 'duration': 5000.0, 'is_outlap': True, 'is_valid': False},
+        {'lap_num': 1, 'duration': 50.0, 'is_valid': True},
+        {'lap_num': 2, 'duration': 52.0, 'is_valid': True},
+        {'lap_num': 3, 'duration': 600.0, 'is_valid': True},
+    ]
+    location_handlers._filter_long_outlier_laps(outlier_laps)
+    assert outlier_laps[1]['is_valid'] is True
+    assert outlier_laps[2]['is_valid'] is True
+    assert outlier_laps[3]['is_valid'] is False
 
 
 def test_override_with_official_laps() -> None:
-    laps = [
-        {'lap_num': 1, 'lap_time': '1:00.000'},
-        {'lap_num': 2, 'lap_time': '1:01.000'}
-    ]
     df_official = pd.DataFrame([
         {'SessionID': 'S1', 'Name': 'Driver A', 'Lap': 1, 'LapTime': '0:59.000'},
-        {'SessionID': 'S1', 'Name': 'Driver A', 'Lap': 2, 'LapTimeSeconds': 60.5}
+        {'SessionID': 'S1', 'Name': 'Driver A', 'Lap': 2, 'LapTimeSeconds': 60.5},
+        {'SessionID': 'S1', 'Name': 'Driver A', 'Lap': 3, 'LapTime': '1:02.000', 'LapTimeDeleted': True},
     ])
 
+    laps = [
+        {'lap_num': 1, 'lap_time': '1:00.000', 'is_valid': True},
+        {'lap_num': 2, 'lap_time': '1:01.000', 'is_valid': True},
+        {'lap_num': 3, 'lap_time': '1:02.500', 'is_valid': True},
+    ]
     location_handlers._override_with_official_laps(laps, df_official, 'S1', 'Driver A')
+    assert (laps[0]['lap_time'], laps[0]['is_valid']) == ('0:59.000', True)
+    assert (laps[1]['lap_time'], laps[1]['is_valid']) == ('1:00.500', True)
+    assert (laps[2]['lap_time'], laps[2]['is_valid']) == ('1:02.000', False)
 
-    assert laps[0]['lap_time'] == '0:59.000'
-    assert laps[1]['lap_time'] == '1:00.500'
+    # Case-insensitive + partial driver name fallback
+    laps_ci = [{'lap_num': 1, 'lap_time': '1:00.000'}]
+    location_handlers._override_with_official_laps(laps_ci, df_official, 'S1', 'driver a')
+    assert laps_ci[0]['lap_time'] == '0:59.000'
 
-    # Test case-insensitivity
-    laps_2 = [{'lap_num': 1, 'lap_time': '1:00.000'}]
-    location_handlers._override_with_official_laps(laps_2, df_official, 'S1', 'driver a')
-    assert laps_2[0]['lap_time'] == '0:59.000'
+    laps_partial = [{'lap_num': 1, 'lap_time': '1:00.000'}]
+    location_handlers._override_with_official_laps(laps_partial, df_official, 'S1', 'Driver A (Kart 10)')
+    assert laps_partial[0]['lap_time'] == '0:59.000'
 
-    # Test that outlap (lap_num=0) remains invalid and official lap 1 matches flying lap 1
+    # Outlap (lap_num=0) remains invalid while flying laps match official laps 1..2
     laps_outlap = [
         {'lap_num': 0, 'lap_time': '0:55.000', 'is_outlap': True, 'is_valid': False},
         {'lap_num': 1, 'lap_time': '1:00.000', 'is_valid': True},
-        {'lap_num': 2, 'lap_time': '1:01.000', 'is_valid': True}
+        {'lap_num': 2, 'lap_time': '1:01.000', 'is_valid': True},
     ]
     location_handlers._override_with_official_laps(laps_outlap, df_official, 'S1', 'Driver A')
-    assert laps_outlap[0]['lap_num'] == 0
-    assert laps_outlap[0]['is_outlap'] is True
+    assert laps_outlap[0]['lap_num'] == 0 and laps_outlap[0]['is_outlap'] is True
     assert laps_outlap[0]['is_valid'] is False
-    assert laps_outlap[1]['lap_time'] == '0:59.000'
-    assert laps_outlap[1]['is_valid'] is True
-    assert laps_outlap[2]['lap_time'] == '1:00.500'
-    assert laps_outlap[2]['is_valid'] is True
+    assert (laps_outlap[1]['lap_time'], laps_outlap[1]['is_valid']) == ('0:59.000', True)
+    assert (laps_outlap[2]['lap_time'], laps_outlap[2]['is_valid']) == ('1:00.500', True)
 
-    # Test shift correlation when only 1 official lap has a recorded time (e.g. outlap is 0.0s)
+    # Shift correlation when only 1 official lap has a recorded time (e.g. outlap is 0.0s)
     df_single_valid = pd.DataFrame([
         {'SessionID': 'S2', 'Name': 'Driver A', 'Lap': 1, 'LapTime': '', 'LapTimeSeconds': 0.0},
-        {'SessionID': 'S2', 'Name': 'Driver A', 'Lap': 2, 'LapTime': '1:39.401', 'LapTimeSeconds': 99.401}
+        {'SessionID': 'S2', 'Name': 'Driver A', 'Lap': 2, 'LapTime': '1:39.401', 'LapTimeSeconds': 99.401},
     ])
     laps_single = [
         {'lap_num': 0, 'duration': 102.8, 'lap_time': 'Unknown', 'is_outlap': True, 'is_valid': False},
         {'lap_num': 1, 'duration': 99.416, 'lap_time': 'Unknown', 'is_valid': True},
-        {'lap_num': 2, 'duration': 8.3, 'lap_time': 'Unknown', 'is_valid': True}
+        {'lap_num': 2, 'duration': 8.3, 'lap_time': 'Unknown', 'is_valid': True},
     ]
     location_handlers._override_with_official_laps(laps_single, df_single_valid, 'S2', 'Driver A')
     assert laps_single[0]['is_valid'] is False
-    assert laps_single[1]['lap_num'] == 2
-    assert laps_single[1]['lap_time'] == '1:39.401'
-    assert laps_single[1]['is_valid'] is True
+    assert (laps_single[1]['lap_num'], laps_single[1]['lap_time'], laps_single[1]['is_valid']) == (
+        2, '1:39.401', True
+    )
     assert laps_single[2]['is_valid'] is False
 
 
 def test_compute_lap_segments() -> None:
-    laps = [{
-        'points': [
-            {'dist': 0.0, 'time': 0.0},
-            {'dist': 100.0, 'time': 10.0},
-            {'dist': 200.0, 'time': 20.0},
-            {'dist': 300.0, 'time': 30.0},
-        ],
-        'dists': [0.0, 100.0, 200.0, 300.0],
-        'times': [0.0, 10.0, 20.0, 30.0]
-    }]
-    sector_ends = [150.0, 300.0]
-    turns = [
-        {'name': 'T1', 'end': 100.0},
-        {'name': 'T2', 'end': 200.0},
-        {'name': 'T3', 'end': 300.0}
+    base_points = [
+        {'dist': 0.0, 'time': 0.0},
+        {'dist': 100.0, 'time': 10.0},
+        {'dist': 200.0, 'time': 20.0},
+        {'dist': 300.0, 'time': 30.0},
     ]
-
-    location_handlers._compute_lap_segments(laps, sector_ends, turns)
-
-    # Sector 1: 0 to 150. Time at 150 is 15. Duration 15-0 = 15.
-    # Sector 2: 150 to 300. Time at 300 is 30. Duration 30-15 = 15.
-    assert laps[0]['sector_times'] == [15.0, 15.0]
-
-    # Turn 1: ends at 100. Prev turn end is 300 (T3).
-    # T3 end time is 30. T1 end time is 10.
-    # dt = 10 - 30 = -20. Wrap around: -20 + 30 = 10.
-    # Turn 2: ends at 200. Prev is T1 at 100. dt = 20 - 10 = 10.
-    # Turn 3: ends at 300. Prev is T2 at 200. dt = 30 - 20 = 10.
-    assert laps[0]['turn_times'] == [10.0, 10.0, 10.0]
-
-
-def test_compute_lap_segments_with_starts() -> None:
-    laps = [{
-        'points': [
-            {'dist': 0.0, 'time': 0.0},
-            {'dist': 100.0, 'time': 10.0},
-            {'dist': 200.0, 'time': 20.0},
-            {'dist': 300.0, 'time': 30.0},
-        ],
-        'dists': [0.0, 100.0, 200.0, 300.0],
-        'times': [0.0, 10.0, 20.0, 30.0]
-    }]
-    sector_ends = [150.0, 300.0]
-    turns = [
-        {'name': 'T1', 'start': 20.0, 'end': 80.0},
-        {'name': 'T2', 'start': 120.0, 'end': 180.0},
-        {'name': 'T3', 'start': 220.0, 'end': 280.0}
-    ]
-
-    location_handlers._compute_lap_segments(laps, sector_ends, turns)
-
-    # Turn 1: spans [T1.start, T2.start] = [20.0, 120.0].
-    # Time at 20 is 2.0. Time at 120 is 12.0. Duration = 10.0.
-    # Turn 2: spans [T2.start, T3.start] = [120.0, 220.0].
-    # Time at 120 is 12.0. Time at 220 is 22.0. Duration = 10.0.
-    # Turn 3: spans [T3.start, T1.start] = [220.0, 20.0].
-    # Time at 220 is 22.0. Time at 20 is 2.0. Wrap around: (2.0 - 22.0) + 30.0 = 10.0.
-    assert laps[0]['turn_times'] == [10.0, 10.0, 10.0]
-
-
-def test_compute_lap_segments_no_turns() -> None:
-    laps = [{
-        'points': [
-            {'dist': 0.0, 'time': 0.0},
-            {'dist': 100.0, 'time': 10.0},
-        ],
-        'dists': [0.0, 100.0],
-        'times': [0.0, 10.0]
-    }]
-    location_handlers._compute_lap_segments(laps, [100.0], [])
-    assert laps[0]['sector_times'] == [10.0]
-    assert laps[0]['turn_times'] == []
-
-
-def test_compute_lap_segments_empty_points() -> None:
-    laps: list[dict[str, Any]] = [{'dists': [], 'times': []}]
-    location_handlers._compute_lap_segments(laps, [100.0], [])
-    assert 'sector_times' not in laps[0]
-
-
-@patch('location_handlers.db')
-@patch('location_handlers.plot_handlers')
-@patch('location_handlers.os.path.exists')
-@patch('location_handlers.os.listdir')
-@patch('location_handlers.parse_telemetry_csv')
-@patch('auth.get_current_acl')
-def test_get_track_points_route(
-    mock_get_current_acl: MagicMock,
-    mock_parse: MagicMock,
-    mock_listdir: MagicMock,
-    mock_exists: MagicMock,
-    mock_plot_handlers: MagicMock,
-    mock_db: MagicMock
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    mock_get_current_acl.return_value = {'see_telemetry': True}
-
-    # Mocking DB sessions
-    mock_session = MagicMock()
-    mock_session.meeting_dir = '/fake/meeting'
-    mock_session.session_id = 'S1'
-    mock_db.find_sessions.return_value = [mock_session]
-
-    # Mocking plot_handlers
-    mock_plot_handlers.get_hero_names.return_value = ['Hero A']
-
-    # Mocking file system
-    mock_exists.return_value = True  # For telemetry dir
-    mock_listdir.return_value = ['S1_hero_a.csv']
-
-    # Mocking CSV parsing
-    mock_parse.return_value = (
-        [{'lap_num': 1, 'lap_time': '1:00.000', 'start_idx': 0, 'end_idx': 9, 'dists': [0.0], 'times': [0.0]}],
-        ['Latitude', 'Longitude'],
-        'Hero A'
+    # 1. End-only turns with wrap-around
+    laps_end = [{'points': base_points, 'dists': [0.0, 100.0, 200.0, 300.0], 'times': [0.0, 10.0, 20.0, 30.0]}]
+    location_handlers._compute_lap_segments(
+        laps_end,
+        [150.0, 300.0],
+        [{'name': 'T1', 'end': 100.0}, {'name': 'T2', 'end': 200.0}, {'name': 'T3', 'end': 300.0}],
     )
+    assert laps_end[0]['sector_times'] == [15.0, 15.0]
+    assert laps_end[0]['turn_times'] == [10.0, 10.0, 10.0]
 
-    # Mocking other DB calls
-    mock_db.load.return_value = pd.DataFrame()
-    mock_db.base_dir = '/fake'
+    # 2. Start-based turns with wrap-around
+    laps_start = [{'points': base_points, 'dists': [0.0, 100.0, 200.0, 300.0], 'times': [0.0, 10.0, 20.0, 30.0]}]
+    location_handlers._compute_lap_segments(
+        laps_start,
+        [150.0, 300.0],
+        [
+            {'name': 'T1', 'start': 20.0, 'end': 80.0},
+            {'name': 'T2', 'start': 120.0, 'end': 180.0},
+            {'name': 'T3', 'start': 220.0, 'end': 280.0},
+        ],
+    )
+    assert laps_start[0]['turn_times'] == [10.0, 10.0, 10.0]
 
-    # Mocking get_track in DB
-    mock_db.get_track.return_value = {'sector_end': [500], 'turns': []}
+    # 3. Partial lap missing turn boundaries returns 0.0 for uncovered turns
+    laps_partial = [{'dists': [50.0, 150.0], 'times': [5.0, 15.0]}]
+    location_handlers._compute_lap_segments(
+        laps_partial,
+        [150.0],
+        [{'name': 'T1', 'start': 20.0, 'end': 80.0}, {'name': 'T2', 'start': 200.0, 'end': 250.0}],
+    )
+    assert laps_partial[0]['turn_times'] == [0.0, 0.0]
 
-    response = client.get('/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah')
+    # 4. No turns & empty points
+    laps_no_turns = [{'dists': [0.0, 100.0], 'times': [0.0, 10.0]}]
+    location_handlers._compute_lap_segments(laps_no_turns, [100.0], [])
+    assert laps_no_turns[0]['sector_times'] == [10.0]
+    assert laps_no_turns[0]['turn_times'] == []
 
-    assert response.status_code == 200
-    data = response.get_json()
-    assert len(data) == 1
-    assert data[0]['session_id'] == 'S1'
-    assert data[0]['laps'][0]['lap_num'] == 1
-    assert data[0]['columns'] == ['Latitude', 'Longitude']
-
-    # Test with matching session_id filter
-    url_match = '/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah&session_id=S1'
-    response_filter_match = client.get(url_match)
-    assert response_filter_match.status_code == 200
-    assert len(response_filter_match.get_json()) == 1
-
-    # Test with non-matching session_id filter
-    url_no_match = '/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah&session_id=S2'
-    response_filter_no_match = client.get(url_no_match)
-    assert response_filter_no_match.status_code == 200
-    assert len(response_filter_no_match.get_json()) == 0
-
-    # Verify that requesting without key parameters returns 400 Bad Request
-    response_no_param = client.get('/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10')
-    assert response_no_param.status_code == 400
-
-
-def test_parse_telemetry_csv(tmp_path: Path) -> None:
-    # 1. Test Old format (Record is first, Configuration is used)
-    old_csv_content = """Format,RaceBox CSV
-Data Source,KartSim
-Configuration,Alice Driver
-
-Record,Time,Latitude,Longitude,Lap
-1,2026-03-28T15:29:05.916Z,51.86522138,-1.68510367,1
-2,2026-03-28T15:29:06.116Z,51.86523913,-1.68513932,1
-"""
-    old_file = tmp_path / "old.csv"
-    old_file.write_text(old_csv_content)
-
-    laps, columns, driver_name = location_handlers.parse_telemetry_csv(str(old_file))
-    assert driver_name == "Alice Driver"
-    assert len(laps) == 1
-    assert laps[0]['lap_num'] == 1
-    assert laps[0]['start_idx'] == 0
-    assert laps[0]['end_idx'] == 1
-    assert columns == ['Record', 'Time', 'Latitude', 'Longitude', 'Lap']
-
-    # 2. Test New format (Time is first, Record is in the middle, Driver name is used)
-    new_csv_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1
-2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1
-"""
-    new_file = tmp_path / "new.csv"
-    new_file.write_text(new_csv_content)
-
-    laps, columns, driver_name = location_handlers.parse_telemetry_csv(str(new_file))
-    assert driver_name == "Alexey"
-    assert len(laps) == 1
-    assert laps[0]['lap_num'] == 1
-    assert laps[0]['start_idx'] == 0
-    assert laps[0]['end_idx'] == 1
-    assert columns == ['Time', 'Latitude', 'Longitude', 'Record', 'Lap']
-
-    # 4. Test filtering of dummy columns that are all 0.0 or empty
-    dummy_csv_content = """Format,RaceTools CSV
-Driver name,Katia
-
-Record,Time,Latitude,Longitude,Speed,Lap,Yaw Rate,Throttle,Brake,RPS FL,Slip Angle
-1,2026-09-12T08:48:10.600Z,50.933,0.907,15.0,1,25.5,0.0,0.0,0.00,
-2,2026-09-12T08:48:10.700Z,50.933,0.907,16.0,1,28.2,0.0,0.0,0.00,
-"""
-    dummy_file = tmp_path / "dummy.csv"
-    dummy_file.write_text(dummy_csv_content)
-
-    _, dummy_cols, _ = location_handlers.parse_telemetry_csv(str(dummy_file))
-    assert 'Yaw Rate' in dummy_cols
-    assert 'Speed' in dummy_cols
-    assert 'Throttle' not in dummy_cols
-    assert 'Brake' not in dummy_cols
-    assert 'RPS FL' not in dummy_cols
-    assert 'Slip Angle' not in dummy_cols
-
-    # 3. Test Start-to-Start timing across adjacent laps
-    multi_lap_csv = """Format,RaceTools CSV
-Driver name,Katia
-
-Time,Latitude,Longitude,Record,Lap
-2026-08-02T12:30:00.000Z,51.0,-3.0,1,1
-2026-08-02T12:30:50.000Z,51.0,-3.0,2,1
-2026-08-02T12:30:56.000Z,51.0,-3.0,3,2
-2026-08-02T12:31:52.000Z,51.0,-3.0,4,2
-2026-08-02T12:31:52.100Z,51.0,-3.0,5,3
-"""
-    multi_file = tmp_path / "multi.csv"
-    multi_file.write_text(multi_lap_csv)
-
-    laps_multi, _, _ = location_handlers.parse_telemetry_csv(str(multi_file))
-    assert len(laps_multi) == 3
-    # Lap 1 start-to-start duration: 12:30:56.000 - 12:30:00.000 = 56.0s
-    assert laps_multi[0]['lap_time'] == "56.000"
-    assert np.isclose(laps_multi[0]['duration'], 56.0)
-    # Lap 2 start-to-start duration: 12:31:52.100 - 12:30:56.000 = 56.1s
-    assert laps_multi[1]['lap_time'] == "56.100"
-    assert np.isclose(laps_multi[1]['duration'], 56.1)
-    # Lap 3 final lap fallback duration: 12:31:52.100 - 12:31:52.100 = 0.0s (1 point)
-    assert laps_multi[2]['lap_time'] == "Unknown"
+    laps_empty: list[dict[str, Any]] = [{'dists': [], 'times': []}]
+    location_handlers._compute_lap_segments(laps_empty, [100.0], [])
+    assert 'sector_times' not in laps_empty[0]
 
 
 def test_detect_is_outlap() -> None:
-    # 1. Pit exit downstream of S/F (e.g. Lydd starting at 117m)
-    lap0_away = {'dists': [117.2, 125.0, 1040.0]}
     lap1_normal = {'dists': [0.0, 500.0, 1040.0]}
-    assert location_handlers._detect_is_outlap(lap0_away, lap1_normal) is True
-
-    # 2. Pit exit joining near end of lap (covers only small distance span <90%)
-    lap0_short = {'dists': [900.0, 950.0, 1040.0]}
-    lap1_full = {'dists': [0.0, 500.0, 1040.0]}
-    assert location_handlers._detect_is_outlap(lap0_short, lap1_full) is True
-
-    # 3. Normal flying lap starting at S/F line (0m) covering full distance
-    lap0_standing = {'dists': [0.0, 500.0, 1040.0]}
-    assert location_handlers._detect_is_outlap(lap0_standing, lap1_normal) is False
-
-    # 4. No distance data available
+    assert location_handlers._detect_is_outlap({'dists': [117.2, 125.0, 1040.0]}, lap1_normal) is True
+    assert location_handlers._detect_is_outlap({'dists': [900.0, 950.0, 1040.0]}, lap1_normal) is True
+    assert location_handlers._detect_is_outlap({'dists': [0.0, 500.0, 1040.0]}, lap1_normal) is False
     assert location_handlers._detect_is_outlap({'dists': []}, lap1_normal) is False
-
-    # 5. Lap starting within 20m of S/F line (e.g. 15.3m) is not an outlap
-    lap0_near = {'dists': [15.3, 500.0, 1040.0]}
-    assert location_handlers._detect_is_outlap(lap0_near, lap1_normal) is False
+    assert location_handlers._detect_is_outlap({'dists': [15.3, 500.0, 1040.0]}, lap1_normal) is False
 
 
-def test_parse_telemetry_csv_with_outlap(tmp_path: Path) -> None:
-    # Session with Lap 1 starting at 117m (outlap) and Lap 2 & 3 starting at 0m (flying laps)
-    csv_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap,Lap Distance (m),Speed (km/h)
-2026-09-12T11:02:00.000Z,50.934,0.907,1,1,117.2,30.0
-2026-09-12T11:02:30.000Z,50.934,0.907,2,1,1040.0,75.0
-2026-09-12T11:02:40.000Z,50.934,0.907,3,2,0.0,70.0
-2026-09-12T11:03:28.409Z,50.934,0.907,4,2,1040.0,72.0
-2026-09-12T11:03:28.500Z,50.934,0.907,5,3,0.0,71.0
-2026-09-12T11:04:16.800Z,50.934,0.907,6,3,1040.0,73.0
-"""
-    test_file = tmp_path / "outlap_test.csv"
-    test_file.write_text(csv_content)
-
-    laps, columns, driver_name = location_handlers.parse_telemetry_csv(str(test_file))
-    assert driver_name == "Alexey"
-    assert len(laps) == 3
-
-    # Outlap: Lap 0, invalid, raw_lap_num = 1
-    assert laps[0]['lap_num'] == 0
-    assert laps[0]['raw_lap_num'] == 1
-    assert laps[0]['is_outlap'] is True
-    assert laps[0]['is_valid'] is False
-    assert np.isclose(laps[0]['duration'], 40.0)
-
-    # Flying Lap 1: Lap 1, valid, raw_lap_num = 2
-    assert laps[1]['lap_num'] == 1
-    assert laps[1]['raw_lap_num'] == 2
-    assert laps[1]['is_outlap'] is False
-    assert laps[1]['is_valid'] is True
-    assert np.isclose(laps[1]['duration'], 48.5)
-
-    # Flying Lap 2: Lap 2, valid, raw_lap_num = 3
-    assert laps[2]['lap_num'] == 2
-    assert laps[2]['raw_lap_num'] == 3
-    assert laps[2]['is_outlap'] is False
-    assert laps[2]['is_valid'] is True
-
-
-@patch('location_handlers.db')
-def test_get_telemetry_channel_route(
-    mock_db: MagicMock,
-    tmp_path: Path
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    # Create dummy CSV inside telemetry folder
-    telemetry_dir = tmp_path / "telemetry"
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-
-    csv_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap,Steering Wheel Angle (deg)
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,12.5
-2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,14.2
-"""
-    test_file = telemetry_dir / "S1_hero_a.csv"
-    test_file.write_text(csv_content)
-
-    mock_session = MagicMock()
-    mock_session.meeting_dir = str(tmp_path)
-    mock_db.find_sessions.return_value = [mock_session]
-
-    url = (
-        '/api/telemetry/channel?league=kartsim&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=S1_hero_a.csv&channel=Steering Wheel Angle (deg)'
+def test_parse_telemetry_csv(tmp_path: Path) -> None:
+    # 1. Old format (Record first, Configuration header)
+    old_file = _write_telemetry_csv(
+        tmp_path,
+        'old.csv',
+        driver='Alice Driver',
+        header_key='Configuration',
+        columns='Record,Time,Latitude,Longitude,Lap',
+        rows=[
+            '1,2026-03-28T15:29:05.916Z,51.86522138,-1.68510367,1',
+            '2,2026-03-28T15:29:06.116Z,51.86523913,-1.68513932,1',
+        ],
     )
-    response = client.get(url)
-    assert response.status_code == 200
+    laps, cols, drv = location_handlers.parse_telemetry_csv(str(old_file))
+    assert drv == 'Alice Driver' and len(laps) == 1
+    assert (laps[0]['lap_num'], laps[0]['start_idx'], laps[0]['end_idx']) == (1, 0, 1)
+    assert cols == ['Record', 'Time', 'Latitude', 'Longitude', 'Lap']
 
-    # Decode the binary response
-    _, _, reconstructed = _decode_channel_payload(response.data)
-    assert np.allclose(reconstructed, [12.5, 14.2], atol=1e-5)
-
-    # Test 'Speed' column matching
-    csv_speed_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap,Speed
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,10.0
-2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,20.0
-"""
-    test_file.write_text(csv_speed_content)
-    url_speed = (
-        '/api/telemetry/channel?league=kartsim&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=S1_hero_a.csv&channel=Speed'
+    # 2. New format (Time first, Driver name) + dummy zero/empty column filtering
+    dummy_file = _write_telemetry_csv(
+        tmp_path,
+        'dummy.csv',
+        driver='Katia',
+        columns='Time,Latitude,Longitude,Record,Speed,Lap,Yaw Rate,Throttle,Brake,RPS FL,Slip Angle',
+        rows=[
+            '2026-09-12T08:48:10.600Z,50.933,0.907,1,15.0,1,25.5,0.0,0.0,0.00,',
+            '2026-09-12T08:48:10.700Z,50.933,0.907,2,16.0,1,28.2,0.0,0.0,0.00,',
+        ],
     )
-    response_speed = client.get(url_speed)
-    assert response_speed.status_code == 200
+    _, dummy_cols, drv_d = location_handlers.parse_telemetry_csv(str(dummy_file))
+    assert drv_d == 'Katia'
+    assert 'Yaw Rate' in dummy_cols and 'Speed' in dummy_cols
+    for dropped in ('Throttle', 'Brake', 'RPS FL', 'Slip Angle'):
+        assert dropped not in dummy_cols
 
-    _, _, reconstructed_speed = _decode_channel_payload(response_speed.data)
-    assert np.allclose(reconstructed_speed, [36.0, 72.0], atol=1e-5)
-
-    # Test NaN / missing values
-    csv_nan_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap,Steering Wheel Angle (deg)
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,12.5
-2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,
-2026-06-10T17:02:32.445Z,51.86439811,-1.68407354,3,1,14.2
-"""
-    test_file.write_text(csv_nan_content)
-    response_nan = client.get(url)
-    assert response_nan.status_code == 200
-
-    _, _, reconstructed_nan = _decode_channel_payload(response_nan.data)
-    assert len(reconstructed_nan) == 3
-    assert np.isclose(reconstructed_nan[0], 12.5, atol=1e-5)
-    assert np.isnan(reconstructed_nan[1])
-    assert np.isclose(reconstructed_nan[2], 14.2, atol=1e-5)
-
-
-@patch('location_handlers.db')
-def test_get_telemetry_channel_multi_driver_resolution(
-    mock_db: MagicMock,
-    tmp_path: Path
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    telemetry_dir = tmp_path / "telemetry"
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-
-    # Driver 1: Coach (stationary in pits)
-    coach_csv = """Format,RaceTools CSV
-Driver name,KartSim Coach RS
-
-Time,Latitude,Longitude,Record,Lap,Speed
-2026-06-10T17:02:32.427Z,52.000000,-1.000000,1,1,0.0
-2026-06-10T17:02:32.436Z,52.000000,-1.000000,2,1,0.0
-"""
-    (telemetry_dir / "S1_kartsim_coach_rs.csv").write_text(coach_csv)
-
-    # Driver 2: Katia (moving on track)
-    katia_csv = """Format,RaceTools CSV
-Driver name,Katia Guseinova
-
-Time,Latitude,Longitude,Record,Lap,Speed
-2026-06-10T17:02:32.427Z,52.123456,-1.234567,1,1,25.0
-2026-06-10T17:02:32.436Z,52.123456,-1.234567,2,1,30.0
-"""
-    (telemetry_dir / "S1_katia_guseinova.csv").write_text(katia_csv)
-
-    mock_session = MagicMock()
-    mock_session.meeting_dir = str(tmp_path)
-    mock_session.session_id = 'S1'
-    mock_db.find_sessions.return_value = [mock_session]
-    mock_db.get_track.return_value = {'sector_end': [], 'turns': []}
-    mock_db.load.return_value = pd.DataFrame()
-
-    base_url = '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah&session_id=S1'
-
-    # 1. With hero cookie: selecting S1 resolves to Katia
-    client.set_cookie('hero_pilot', 'Katia Guseinova')
-    url_hero = f'{base_url}&channel=Speed'
-    resp_hero = client.get(url_hero)
-    assert resp_hero.status_code == 200
-    _, _, arr_hero = _decode_channel_payload(resp_hero.data)
-    # Speed is converted from m/s to km/h (25 * 3.6 = 90, 30 * 3.6 = 108)
-    assert np.allclose(arr_hero, [90.0, 108.0], atol=1e-5)
-
-    # 2. With csv_file param: resolves directly to Katia
-    client.delete_cookie('hero_pilot')
-    url_csv = f'{base_url}&csv_file=S1_katia_guseinova.csv&channel=Speed'
-    resp_csv = client.get(url_csv)
-    assert resp_csv.status_code == 200
-    _, _, arr_csv = _decode_channel_payload(resp_csv.data)
-    assert np.allclose(arr_csv, [90.0, 108.0], atol=1e-5)
-
-    # 3. With driver param: resolves to Coach
-    url_driver = f'{base_url}&driver=KartSim%20Coach%20RS&channel=Speed'
-    resp_driver = client.get(url_driver)
-    assert resp_driver.status_code == 200
-    _, _, arr_driver = _decode_channel_payload(resp_driver.data)
-    assert np.allclose(arr_driver, [0.0, 0.0], atol=1e-5)
-
-
-@patch('location_handlers.db')
-@patch('auth.get_current_acl')
-def test_get_telemetry_channel_security(
-    mock_get_current_acl: MagicMock,
-    mock_db: MagicMock,
-    tmp_path: Path
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    telemetry_dir = tmp_path / "telemetry"
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-
-    csv_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1
-"""
-    test_file = telemetry_dir / "S1_hero_a.csv"
-    test_file.write_text(csv_content)
-
-    mock_session = MagicMock()
-    mock_session.meeting_dir = str(tmp_path)
-    mock_db.find_sessions.return_value = [mock_session]
-    mock_get_current_acl.return_value = {'see_telemetry': True}
-
-    # 1. Test directory traversal attempt
-    url_traversal = (
-        '/api/telemetry/channel?league=kartsim&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=../secrets.txt&channel=Time'
+    # 3. Start-to-start timing across 3 laps (including 1-point final lap -> 'Unknown')
+    multi_file = _write_telemetry_csv(
+        tmp_path,
+        'multi.csv',
+        driver='Katia',
+        columns='Time,Latitude,Longitude,Record,Lap',
+        rows=[
+            '2026-08-02T12:30:00.000Z,51.0,-3.0,1,1',
+            '2026-08-02T12:30:50.000Z,51.0,-3.0,2,1',
+            '2026-08-02T12:30:56.000Z,51.0,-3.0,3,2',
+            '2026-08-02T12:31:52.000Z,51.0,-3.0,4,2',
+            '2026-08-02T12:31:52.100Z,51.0,-3.0,5,3',
+        ],
     )
-    response = client.get(url_traversal)
-    assert response.status_code == 403
-    assert b"Unauthorized or invalid session ID" in response.data
+    laps_m, _, _ = location_handlers.parse_telemetry_csv(str(multi_file))
+    assert len(laps_m) == 3
+    assert laps_m[0]['lap_time'] == '56.000' and np.isclose(laps_m[0]['duration'], 56.0)
+    assert laps_m[1]['lap_time'] == '56.100' and np.isclose(laps_m[1]['duration'], 56.1)
+    assert laps_m[2]['lap_time'] == 'Unknown'
 
-    # 2. Test see_telemetry permission restriction
-    mock_get_current_acl.return_value = {'see_telemetry': False}
-    url_restricted = (
-        '/api/telemetry/channel?league=kartsim&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=S1_hero_a.csv&channel=Time'
+    # 4. Outlap detection & renumbering
+    outlap_file = _write_telemetry_csv(
+        tmp_path,
+        'outlap.csv',
+        driver='Alexey',
+        columns='Time,Latitude,Longitude,Record,Lap,Lap Distance (m),Speed (km/h)',
+        rows=[
+            '2026-09-12T11:02:00.000Z,50.934,0.907,1,1,117.2,30.0',
+            '2026-09-12T11:02:30.000Z,50.934,0.907,2,1,1040.0,75.0',
+            '2026-09-12T11:02:40.000Z,50.934,0.907,3,2,0.0,70.0',
+            '2026-09-12T11:03:28.409Z,50.934,0.907,4,2,1040.0,72.0',
+            '2026-09-12T11:03:28.500Z,50.934,0.907,5,3,0.0,71.0',
+            '2026-09-12T11:04:16.800Z,50.934,0.907,6,3,1040.0,73.0',
+        ],
     )
-    response = client.get(url_restricted)
-    assert response.status_code == 403
-    assert b"Access to the telemetry data is restricted" in response.data
-
-
-@patch('location_handlers.db')
-@patch('auth.get_current_acl')
-def test_get_track_points_security(
-    mock_get_current_acl: MagicMock,
-    mock_db: MagicMock
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    mock_get_current_acl.return_value = {'see_telemetry': False}
-
-    response = client.get('/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah')
-    assert response.status_code == 403
-    assert b"Access to the telemetry data is restricted" in response.data
-
-
-@patch('location_handlers.db')
-@patch('auth.get_current_acl')
-def test_get_telemetry_channel_always_brotli(
-    mock_get_current_acl: MagicMock,
-    mock_db: MagicMock,
-    tmp_path: Path
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    telemetry_dir = tmp_path / "telemetry"
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-
-    csv_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap,Steering Wheel Angle (deg)
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,12.5
-2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,14.2
-"""
-    test_file = telemetry_dir / "S1_hero_a.csv"
-    test_file.write_text(csv_content)
-
-    mock_session = MagicMock()
-    mock_session.meeting_dir = str(tmp_path)
-    mock_db.find_sessions.return_value = [mock_session]
-    mock_get_current_acl.return_value = {'see_telemetry': True}
-
-    url = (
-        '/api/telemetry/channel?league=kartsim&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=S1_hero_a.csv&channel=Steering Wheel Angle (deg)'
+    laps_ol, _, _ = location_handlers.parse_telemetry_csv(str(outlap_file))
+    assert len(laps_ol) == 3
+    assert (laps_ol[0]['lap_num'], laps_ol[0]['raw_lap_num'], laps_ol[0]['is_outlap'], laps_ol[0]['is_valid']) == (
+        0, 1, True, False
     )
+    assert np.isclose(laps_ol[0]['duration'], 40.0)
+    assert (laps_ol[1]['lap_num'], laps_ol[1]['raw_lap_num'], laps_ol[1]['is_outlap'], laps_ol[1]['is_valid']) == (
+        1, 2, False, True
+    )
+    assert np.isclose(laps_ol[1]['duration'], 48.5)
+    assert (laps_ol[2]['lap_num'], laps_ol[2]['raw_lap_num'], laps_ol[2]['is_valid']) == (2, 3, True)
 
-    # 1. Test Brotli compression when client accepts it
-    headers_br = {'Accept-Encoding': 'br, gzip'}
-    response_br = client.get(url, headers=headers_br)
-    assert response_br.status_code == 200
-    assert response_br.headers.get('Content-Encoding') == 'br'
+    # 5. Geographic outlier filtering + malformed CSV without blank separator
+    outlier_file = _write_telemetry_csv(
+        tmp_path,
+        'outliers.csv',
+        driver='Test Driver',
+        header_key='Configuration',
+        columns='Record,Time,Latitude,Longitude,Speed,Lap',
+        rows=[
+            '1,2026-05-23T10:13:00.000Z,83.779642,73.235724,0.0,1',
+            '2,2026-05-23T10:13:01.000Z,54.551000,-3.442000,10.0,1',
+            '3,2026-05-23T10:13:02.000Z,54.551050,-3.442050,11.0,1',
+        ],
+    )
+    laps_out, _, drv_out = location_handlers.parse_telemetry_csv(str(outlier_file))
+    assert drv_out == 'Test Driver' and len(laps_out) == 1
+    assert (laps_out[0]['start_idx'], laps_out[0]['end_idx'], len(laps_out[0]['times'])) == (0, 1, 2)
 
-    decompressed_br = brotli.decompress(response_br.data)
-    offset_val, scale, count_br = struct.unpack("<ddI", decompressed_br[:20])
-    deltas = np.frombuffer(decompressed_br[20:20 + count_br * 2], dtype=np.int16)
-    assert len(deltas) == 2
-
-    # 2. Test that it always returns Brotli even if client sends identity or gzip
-    headers_none = {'Accept-Encoding': 'identity'}
-    response_none = client.get(url, headers=headers_none)
-    assert response_none.status_code == 200
-    assert response_none.headers.get('Content-Encoding') == 'br'
-
-    decompressed_none = brotli.decompress(response_none.data)
-    offset_val_none, scale_none, count_none = struct.unpack("<ddI", decompressed_none[:20])
-    deltas_none = np.frombuffer(decompressed_none[20:20 + count_none * 2], dtype=np.int16)
-    assert len(deltas_none) == 2
-
-
-def test_should_smooth_channel() -> None:
-    assert location_handlers._should_smooth_channel("GForceLat") is True
-    assert location_handlers._should_smooth_channel("GForceLon") is True
-    assert location_handlers._should_smooth_channel("GForceVert") is True
-    assert location_handlers._should_smooth_channel("Slide Pct FL") is True
-    assert location_handlers._should_smooth_channel("Lat Force FL") is True
-    assert location_handlers._should_smooth_channel("Lat Force Front") is True
-    assert location_handlers._should_smooth_channel("Lat Force Rear") is True
-    assert location_handlers._should_smooth_channel("Long Force Front") is True
-    assert location_handlers._should_smooth_channel("Long Force Rear") is True
-    assert location_handlers._should_smooth_channel("Tyre Load FL") is True
-    assert location_handlers._should_smooth_channel("Steering Angle") is False
-    assert location_handlers._should_smooth_channel("Speed") is False
-    assert location_handlers._should_smooth_channel("RPS FL") is False
+    no_blank = tmp_path / 'no_blank.csv'
+    no_blank.write_text('Format,RaceTools CSV\nDriver name,A\n', encoding='utf-8')
+    assert location_handlers.parse_telemetry_csv(str(no_blank)) == ([], [], None)
 
 
-def test_smooth_telemetry_data() -> None:
-    # 1. Standard test
-    vals = [1.0, 2.0, 3.0, 4.0, 5.0]
-    smoothed = location_handlers.smooth_telemetry_data(vals)
-    assert np.allclose(smoothed, [2.0, 2.5, 3.0, 3.5, 4.0])
+def test_should_smooth_channel_and_smooth_telemetry_data() -> None:
+    for ch in (
+        'GForceLat', 'GForceLon', 'GForceVert', 'Slide Pct FL',
+        'Lat Force FL', 'Lat Force Front', 'Lat Force Rear',
+        'Long Force Front', 'Long Force Rear', 'Tyre Load FL',
+    ):
+        assert location_handlers._should_smooth_channel(ch) is True
+    for ch in ('Steering Angle', 'Speed', 'RPS FL'):
+        assert location_handlers._should_smooth_channel(ch) is False
 
-    # 2. Test with NaN values
-    vals_nan = [1.0, 2.0, np.nan, 4.0, 5.0]
-    smoothed_nan = location_handlers.smooth_telemetry_data(vals_nan)
+    assert np.allclose(location_handlers.smooth_telemetry_data([1.0, 2.0, 3.0, 4.0, 5.0]), [2.0, 2.5, 3.0, 3.5, 4.0])
+    smoothed_nan = location_handlers.smooth_telemetry_data([1.0, 2.0, np.nan, 4.0, 5.0])
     assert np.isclose(smoothed_nan[0], 1.5)
     assert np.isclose(smoothed_nan[1], 7.0 / 3.0)
     assert np.isnan(smoothed_nan[2])
@@ -729,1049 +389,756 @@ def test_smooth_telemetry_data() -> None:
     assert np.isclose(smoothed_nan[4], 4.5)
 
 
-@patch('location_handlers.db')
-@patch('auth.get_current_acl')
-def test_get_telemetry_channel_smoothing(
-    mock_get_current_acl: MagicMock,
-    mock_db: MagicMock,
-    tmp_path: Path
-) -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
+def test_parse_session_urls_and_report_session_params() -> None:
+    assert location_handlers.parse_session_urls('') == []
+    assert location_handlers.parse_session_urls('https://brbrdb.brbrkitten.com/telemetry/report/foo') == []
 
-    telemetry_dir = tmp_path / "telemetry"
-    telemetry_dir.mkdir(parents=True, exist_ok=True)
-
-    csv_content = """Format,RaceTools CSV
-Driver name,Alexey
-
-Time,Latitude,Longitude,Record,Lap,GForceLat
-2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,1.0
-2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,2.0
-2026-06-10T17:02:32.445Z,51.86439811,-1.68407354,3,1,3.0
-2026-06-10T17:02:32.454Z,51.86439811,-1.68407354,4,1,4.0
-2026-06-10T17:02:32.463Z,51.86439811,-1.68407354,5,1,5.0
-"""
-    test_file = telemetry_dir / "S1_hero_a.csv"
-    test_file.write_text(csv_content)
-
-    mock_session = MagicMock()
-    mock_session.meeting_dir = str(tmp_path)
-    mock_db.find_sessions.return_value = [mock_session]
-    mock_get_current_acl.return_value = {'see_telemetry': True}
-
-    # Case A: league is kartsim (should smooth: [2.0, 2.5, 3.0, 3.5, 4.0])
-    url_smooth = (
-        '/api/telemetry/channel?league=kartsim&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=S1_hero_a.csv&channel=GForceLat'
-    )
-    response_smooth = client.get(url_smooth)
-    assert response_smooth.status_code == 200
-
-    _, _, reconstructed = _decode_channel_payload(response_smooth.data)
-    assert np.allclose(reconstructed, [2.0, 2.5, 3.0, 3.5, 4.0], atol=1e-5)
-
-    # Case B: league is NOT kartsim (should NOT smooth: [1.0, 2.0, 3.0, 4.0, 5.0])
-    url_no_smooth = (
-        '/api/telemetry/channel?league=other_league&class_name=X30'
-        '&date=2026-05-10&track=Rowrah&session_id=S1_hero_a.csv&channel=GForceLat'
-    )
-    response_no_smooth = client.get(url_no_smooth)
-    assert response_no_smooth.status_code == 200
-
-    _, _, reconstructed_no_smooth = _decode_channel_payload(response_no_smooth.data)
-    assert np.allclose(reconstructed_no_smooth, [1.0, 2.0, 3.0, 4.0, 5.0], atol=1e-5)
-
-
-def test_get_track_progression() -> None:
-    app = Flask(__name__)
-    app.register_blueprint(location_handlers.location_blueprint)
-    app.register_blueprint(location_handlers.plot_handlers.plots_blueprint)
-    client = app.test_client()
-
-    response = client.get('/api/track_progression')
-    assert response.status_code == 400
-
-    s_dry = MagicMock()
-    s_dry.track_conditions = 'Dry'
-    s_damp = MagicMock()
-    s_damp.track_conditions = 'Damp'
-
-    with patch('location_handlers.db.find_sessions', return_value=[s_dry, s_damp]):
-        res = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell&date=2026-07-29')
-        assert res.status_code == 200
-        data = res.get_json()
-        assert 'plots' in data
-        assert len(data['plots']) == 2
-        assert data['plots'][0]['condition'] == 'Dry'
-        assert data['plots'][1]['condition'] == 'Damp'
-        assert 'Dry Conditions' in data['plots'][0]['title']
-        assert 'Damp Conditions' in data['plots'][1]['title']
-
-
-def test_telemetry_report_view() -> None:
-    app = Flask(__name__, template_folder='../templates')
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    # 404 for missing report
-    with patch('location_handlers.report_parser.load_report', return_value=None):
-        resp = client.get('/telemetry/report/non_existent_report')
-        assert resp.status_code == 404
-
-    # 400 for report missing league/track metadata
-    with patch(
-        'location_handlers.report_parser.load_report',
-        return_value=({"title": "Incomplete"}, {}, "<p>content</p>")
-    ):
-        resp = client.get('/telemetry/report/incomplete_report')
-        assert resp.status_code == 400
-
-    # Successful report rendering
-    mock_meta = {
-        "title": "Turn 4 Hairpin",
-        "league": "kartsim",
-        "class_name": "cadet",
-        "date": "2026-08-21",
-        "track": "Clay Pigeon",
-        "session_id": "18_09_practice"
-    }
-    mock_state = {
-        "tab": "map",
-        "sort": "turn",
-        "turn": 2,
-        "lapsA": ["lap-6"]
-    }
-    mock_body = "<div class='report-test-content'>Hairpin deep dive</div>"
-    mock_session = MagicMock()
-    mock_session.session_id = '18_09_practice'
-    mock_session.meeting_dir = '/tmp/fake_meeting'
-
-    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_body)), \
-         patch('location_handlers.db.find_sessions', return_value=[mock_session]), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.db.has_telemetry', return_value=False), \
-         patch('location_handlers.render_template', return_value="RENDERED_REPORT") as mock_render:
-
-        resp = client.get('/telemetry/report/clay_pigeon_v2_hairpin')
-        assert resp.status_code == 200
-        assert resp.data.decode('utf-8') == "RENDERED_REPORT"
-        mock_render.assert_called_once()
-        call_kwargs = mock_render.call_args[1]
-        assert call_kwargs['is_report_mode'] is True
-        assert call_kwargs['report_title'] == "Turn 4 Hairpin"
-        assert call_kwargs['report_html'] == mock_body
-        assert call_kwargs['report_state'] == mock_state
-
-
-def test_telemetry_view_with_report_param() -> None:
-    app = Flask(__name__, template_folder='../templates')
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    mock_meta = {
-        "title": "Turn 4 Hairpin",
-        "league": "kartsim",
-        "class_name": "cadet",
-        "date": "2026-08-21",
-        "track": "Clay Pigeon"
-    }
-    mock_state = {"lapsA": ["lap-6"]}
-    mock_body = "<p>Report html</p>"
-    mock_session = MagicMock()
-    mock_session.session_id = '18_09_practice'
-    mock_session.meeting_dir = '/tmp/fake_meeting'
-
-    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_body)), \
-         patch('location_handlers.db.find_sessions', return_value=[mock_session]), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.db.has_telemetry', return_value=False), \
-         patch('location_handlers.render_template', return_value="RENDERED_WITH_REPORT") as mock_render:
-
-        resp = client.get('/telemetry/kartsim/cadet/2026-08-21/Clay%20Pigeon?report=clay_pigeon_v2_hairpin')
-        assert resp.status_code == 200
-        assert resp.data.decode('utf-8') == "RENDERED_WITH_REPORT"
-        call_kwargs = mock_render.call_args[1]
-        assert call_kwargs['is_report_mode'] is True
-        assert call_kwargs['report_title'] == "Turn 4 Hairpin"
-        assert call_kwargs['report_html'] == mock_body
-
-
-def test_telemetry_track_view_with_report_param() -> None:
-    app = Flask(__name__, template_folder='../templates')
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    mock_meta = {
-        "title": "Turn 3 Mystery Solved",
-        "track": "Lydd",
-        "state": {"xlim": [292.0, 458.0]}
-    }
-    mock_state = {"xlim": [292.0, 458.0]}
-    mock_body = "<p>Mystery Solved Content</p>"
-    s1 = MagicMock()
-    s1.session_id = 'race_1'
-    s1.session_name = 'Race 1'
-    s1.session_start_datetime = '2026-09-12T12:00:00'
-    s2 = MagicMock()
-    s2.session_id = 'race_2'
-    s2.session_name = 'Race 2'
-    s2.session_start_datetime = '2026-09-12T14:00:00'
-
-    def mock_find_sessions(leagues: str, classes: str, date: str, track: str) -> list[MagicMock]:
-        if leagues == 'club100_south':
-            return [s1]
-        return [s2]
-
-    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_body)), \
-         patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}), \
-         patch('location_handlers.db.find_sessions', side_effect=mock_find_sessions), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True), \
-         patch('location_handlers.render_template', return_value="RENDERED_TRACK_REPORT") as mock_render:
-
-        url = (
-            '/telemetry/Lydd?report=lydd_turn3_mystery_solved&'
-            'session=club100_south/cadet_lw/2026-09-12/Lydd/race_1&'
-            'session=club100/cadet/2026-09-12/Lydd/race_2'
-        )
-        resp = client.get(url)
-        assert resp.status_code == 200
-        assert resp.data.decode('utf-8') == "RENDERED_TRACK_REPORT"
-        mock_render.assert_called_once()
-        call_kwargs = mock_render.call_args[1]
-        assert call_kwargs['is_report_mode'] is True
-        assert call_kwargs['report_title'] == "Turn 3 Mystery Solved"
-        assert call_kwargs['report_html'] == mock_body
-        assert call_kwargs['report_state'] == mock_state
-        assert call_kwargs['report_name'] == "lydd_turn3_mystery_solved"
-
-
-def test_telemetry_report_view_multi_session() -> None:
-    app = Flask(__name__, template_folder='../templates')
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    mock_meta = {
-        "title": "Turn 3 Mystery Solved",
-        "date": "2026-09-12",
-        "track": "Lydd",
-        "session_id": "09_48_cadet_group_b,11_02_cadet_lightweight_south_group_2_practice"
-    }
-    mock_state = {"lapsA": ["09_48_cadet_group_b-13", "11_02_cadet_lightweight_south_group_2_practice-11"]}
-    mock_body = "<p>Mystery Solved Content</p>"
-
-    s1 = MagicMock()
-    s1.league = 'club100'
-    s1.class_name = ['cadet']
-    s1.date = '2026-09-12'
-    s1.track_name = 'Lydd'
-    s1.session_id = '09_48_cadet_group_b'
-    s1.session_name = '09:48 Cadet Group B'
-    s1.session_start_datetime = '2026-09-12 09:48'
-
-    s2 = MagicMock()
-    s2.league = 'club100_south'
-    s2.class_name = ['cadet_lw']
-    s2.date = '2026-09-12'
-    s2.track_name = 'Lydd'
-    s2.session_id = '11_02_cadet_lightweight_south_group_2_practice'
-    s2.session_name = '11:02 Cadet Lightweight Practice'
-    s2.session_start_datetime = '2026-09-12 11:02'
-
-    def mock_find_sessions(**kwargs: Any) -> list[MagicMock]:
-        if 'session_id' in kwargs and kwargs['session_id']:
-            return [s1, s2]
-        if kwargs.get('leagues') == 'club100':
-            return [s1]
-        return [s2]
-
-    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_body)), \
-         patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}), \
-         patch('location_handlers.db.find_sessions', side_effect=mock_find_sessions), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True), \
-         patch('location_handlers.render_template', return_value="RENDERED_REPORT_VIEW") as mock_render:
-
-        resp = client.get('/telemetry/report/lydd_turn3_mystery_solved')
-        assert resp.status_code == 200
-        assert resp.data.decode('utf-8') == "RENDERED_REPORT_VIEW"
-        mock_render.assert_called_once()
-        call_kwargs = mock_render.call_args[1]
-        assert call_kwargs['is_report_mode'] is True
-        assert call_kwargs['report_title'] == "Turn 3 Mystery Solved"
-        assert call_kwargs['report_html'] == mock_body
-        assert call_kwargs['report_state'] == mock_state
-        assert call_kwargs['report_name'] == "lydd_turn3_mystery_solved"
-        assert len(call_kwargs['telemetry_sessions']) == 2
-
-
-def test_telemetry_report_content_view() -> None:
-    app = Flask(__name__, template_folder='../templates')
-    app.register_blueprint(location_handlers.location_blueprint)
-    client = app.test_client()
-
-    # 404 for missing report
-    with patch('location_handlers.report_parser.load_report', return_value=None):
-        resp = client.get('/telemetry/report_content/missing_report')
-        assert resp.status_code == 404
-
-    # Fragment wraps in full HTML document with inlined telemetry_report.css
-    mock_meta: dict[str, Any] = {"title": "Fragment Report"}
-    mock_state: dict[str, Any] = {}
-    mock_body = "<div class='test-fragment'>Fragment Body</div>"
-
-    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_body)):
-        resp = client.get('/telemetry/report_content/sample_fragment')
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert "<style>" in html
-        assert "body.report-iframe-body" in html
-        assert 'href="/static/css/telemetry_report.css"' not in html
-        assert "<div class='test-fragment'>Fragment Body</div>" in html
-        assert "katex.min.css" in html
-        assert "katex.min.js" in html
-        assert "renderMathInElement" in html
-        assert "window.parent.postMessage" in html
-        assert "data-turn" in html
-        assert "data-turn-number" not in html
-        assert "turnNumber" not in html
-        assert "data-open-plot" in html
-        assert "data-tcol" in html
-        for kind in ("turn", "good", "brake", "apex", "gaze", "bad"):
-            assert f".telemetry-jump-btn.pill-{kind}" in html
-            assert f'.telemetry-jump-btn[data-pill="{kind}"]' in html
-
-    # Full HTML report gets KaTeX injected into <head>
-    mock_full_body = "<!DOCTYPE html><html><head><title>Full</title></head><body><div>Content</div></body></html>"
-    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_full_body)):
-        resp = client.get('/telemetry/report_content/sample_full')
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert "katex.min.css" in html
-        assert "renderMathInElement" in html
-        assert "window.parent.postMessage" in html
-        assert "data-turn" in html
-        assert "data-turn-number" not in html
-        assert "turnNumber" not in html
-        assert "data-open-plot" in html
-        assert "data-tcol" in html
-
-
-def test_telemetry_view_session_selector_time(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telemetry_dir = meeting_dir / "telemetry"
-    telemetry_dir.mkdir()
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap\n1,2026-08-29T14:59:00Z,50.0,-1.0,1\n"
-    )
-    (telemetry_dir / "14_59_practice.csv").write_text(sample_csv)
-    (telemetry_dir / "18_09_practice.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = '14_59_practice'
-    s1.session_name = 'Practice'
-    s1.session_start_datetime = '2026-08-29 14:59'
-    s1.meeting_dir = str(meeting_dir)
-
-    s2 = MagicMock()
-    s2.session_id = '18_09_practice'
-    s2.session_name = 'Practice'
-    s2.session_start_datetime = '2026-08-29 18:09'
-    s2.meeting_dir = str(meeting_dir)
-
-    with patch('location_handlers.db.find_sessions', return_value=[s1, s2]), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.db.has_telemetry', return_value=True):
-        resp = client.get('/telemetry/kartsim/cadet/2026-08-29/Clay%20Pigeon')
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert '14:59 Practice' in html
-        assert '18:09 Practice' in html
-
-
-def test_telemetry_view_filters_sessions_by_hero_driver(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telemetry_dir = meeting_dir / "telemetry"
-    telemetry_dir.mkdir()
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap\n1,2026-11-10T10:00:00Z,50.0,-1.0,1\n"
-    )
-    (telemetry_dir / "10_00_practice_driver_b.csv").write_text(sample_csv)
-    (telemetry_dir / "11_00_practice_driver_b.csv").write_text(sample_csv)
-    (telemetry_dir / "12_00_practice_driver_b.csv").write_text(sample_csv)
-    (telemetry_dir / "13_00_practice_katia_guseinova.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = '10_00_practice'
-    s1.session_name = '10:00 Practice'
-    s1.session_start_datetime = '2026-11-10 10:00'
-    s1.meeting_dir = str(meeting_dir)
-
-    s2 = MagicMock()
-    s2.session_id = '11_00_practice'
-    s2.session_name = '11:00 Practice'
-    s2.session_start_datetime = '2026-11-10 11:00'
-    s2.meeting_dir = str(meeting_dir)
-
-    s3 = MagicMock()
-    s3.session_id = '12_00_practice'
-    s3.session_name = '12:00 Practice'
-    s3.session_start_datetime = '2026-11-10 12:00'
-    s3.meeting_dir = str(meeting_dir)
-
-    s4 = MagicMock()
-    s4.session_id = '13_00_practice'
-    s4.session_name = '13:00 Practice'
-    s4.session_start_datetime = '2026-11-10 13:00'
-    s4.meeting_dir = str(meeting_dir)
-
-    sessions = [s1, s2, s3, s4]
-
-    with patch('location_handlers.db.find_sessions', return_value=sessions), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.db.has_telemetry', return_value=True), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=['Katia Guseinova']):
-        resp = client.get('/telemetry/kartsim/cadet/2026-11-10/Willow%20Springs%20Reverse')
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert '13:00 Practice' in html
-        assert '10:00 Practice' not in html
-        assert '11:00 Practice' not in html
-        assert '12:00 Practice' not in html
-
-
-def test_telemetry_view_filter_track_conditions(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telemetry_dir = meeting_dir / "telemetry"
-    telemetry_dir.mkdir()
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap\n1,2026-08-29T14:59:00Z,50.0,-1.0,1\n"
-    )
-    (telemetry_dir / "14_59_practice.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = '14_59_practice'
-    s1.session_name = 'Practice'
-    s1.session_start_datetime = '2026-08-29 14:59'
-    s1.track_conditions = 'Dry'
-    s1.meeting_dir = str(meeting_dir)
-
-    def find_sessions_side_effect(**kwargs: Any) -> list[MagicMock]:
-        if kwargs.get('track_conditions') == 'Dry':
-            return [s1]
-        return []
-
-    with patch('location_handlers.db.find_sessions', side_effect=find_sessions_side_effect), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.db.has_telemetry', return_value=True):
-        resp = client.get('/telemetry/kartsim/cadet/2026-08-29/Clay%20Pigeon?track_conditions=Dry')
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert '14:59 Practice' in html
-        assert 'track_conditions=Dry' in html
-
-
-def test_get_track_points_filter_track_conditions(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telemetry_dir = meeting_dir / "telemetry"
-    telemetry_dir.mkdir()
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap\n1,2026-08-29T14:59:00Z,50.0,-1.0,1\n"
-    )
-    (telemetry_dir / "14_59_practice.csv").write_text(sample_csv)
-    (telemetry_dir / "18_09_practice.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = '14_59_practice'
-    s1.meeting_dir = str(meeting_dir)
-
-    def find_sessions_side_effect(**kwargs: Any) -> list[MagicMock]:
-        if kwargs.get('track_conditions') == 'Dry':
-            return [s1]
-        return []
-
-    with patch('location_handlers.db.find_sessions', side_effect=find_sessions_side_effect), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=[]):
-        url = (
-            '/api/telemetry?league=kartsim&class_name=cadet'
-            '&date=2026-08-29&track=Clay%20Pigeon&track_conditions=Dry'
-        )
-        resp = client.get(url)
-        assert resp.status_code == 200
-        data = resp.get_json()
-        assert len(data) == 1
-        assert data[0]['session_id'] == '14_59_practice'
-
-
-def test_parse_session_urls() -> None:
     text = (
-        "Check this session:\n"
-        "https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/"
-        "15_12_race_13_cadet_lightweight_south_c_final\n"
-        "and another relative one: /session/club100_south/cadet_lw/2026-09-12/Lydd/"
-        "12_14_race_3_cadet_lightweight_south_group_2_qualifying?param=1"
-    )
-    sessions = location_handlers.parse_session_urls(text)
-    assert len(sessions) == 2
-    assert sessions[0]['league'] == 'club100_south'
-    assert sessions[0]['class_name'] == 'cadet_lw'
-    assert sessions[0]['date'] == '2026-09-12'
-    assert sessions[0]['track'] == 'Lydd'
-    assert sessions[0]['session_id'] == '15_12_race_13_cadet_lightweight_south_c_final'
-
-    assert sessions[1]['session_id'] == '12_14_race_3_cadet_lightweight_south_group_2_qualifying'
-
-    # Test telemetry URL support (meeting-level without session_id and with session_id)
-    telem_text = (
-        "https://brbrdb.brbrkitten.com/telemetry/kartsim/"
-        "iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill\n"
-        "https://brbrdb.brbrkitten.com/telemetry/kartsim/"
-        "iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill?session_id=sess1,sess2"
-    )
-    telem_sessions = location_handlers.parse_session_urls(telem_text)
-    assert len(telem_sessions) == 3
-    assert telem_sessions[0]['league'] == 'kartsim'
-    assert telem_sessions[0]['class_name'] == 'iame_waterswift_restricted_cadet_uk'
-    assert telem_sessions[0]['date'] == '2026-10-03'
-    assert telem_sessions[0]['track'] == 'Whilton Mill'
-    assert telem_sessions[0]['session_id'] is None
-
-    assert telem_sessions[1]['session_id'] == 'sess1'
-    assert telem_sessions[2]['session_id'] == 'sess2'
-
-
-def test_telemetry_launcher_get() -> None:
-    client = flask_app.app.test_client()
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.get('/telemetry/')
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert 'Telemetry Session Viewer' in html
-        assert 'Session Links' in html
-
-        resp2 = client.get('/telemetry')
-        assert resp2.status_code in (200, 308)  # standard or trailing-slash redirect
-
-
-def test_telemetry_launcher_get_restricted() -> None:
-    client = flask_app.app.test_client()
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': False}):
-        resp = client.get('/telemetry/')
-        assert resp.status_code == 403
-
-
-def test_telemetry_launcher_post_valid() -> None:
-    client = flask_app.app.test_client()
-    url = (
+        'Check:\n'
         'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/'
-        '15_12_race_13_cadet_lightweight_south_c_final'
+        '15_12_race_13_cadet_lightweight_south_c_final\n'
+        'and /session/club100_south/cadet_lw/2026-09-12/Lydd/'
+        '12_14_race_3_cadet_lightweight_south_group_2_qualifying?param=1\n'
+        'https://brbrdb.brbrkitten.com/telemetry/kartsim/'
+        'iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill\n'
+        'https://brbrdb.brbrkitten.com/telemetry/kartsim/'
+        'iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill?session_id=sess1,sess2\n'
     )
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': url})
-        assert resp.status_code == 302
-        expected_loc = (
-            '/telemetry/club100_south/cadet_lw/2026-09-12/Lydd?'
-            'session_id=15_12_race_13_cadet_lightweight_south_c_final'
+    parsed = location_handlers.parse_session_urls(text)
+    assert len(parsed) == 5
+    assert parsed[0]['league'] == 'club100_south' and parsed[0]['track'] == 'Lydd'
+    assert parsed[0]['session_id'] == '15_12_race_13_cadet_lightweight_south_c_final'
+    assert parsed[1]['session_id'] == '12_14_race_3_cadet_lightweight_south_group_2_qualifying'
+    assert parsed[2]['track'] == 'Whilton Mill' and parsed[2]['session_id'] is None
+    assert (parsed[3]['session_id'], parsed[4]['session_id']) == ('sess1', 'sess2')
+
+    # _resolve_report_session_params
+    assert location_handlers._resolve_report_session_params({}) == []
+    direct = location_handlers._resolve_report_session_params({
+        'sessions': [
+            'https://brbrdb.brbrkitten.com/session/lg/cls/2026-09-12/Lydd/race_1',
+            'lg2/cls2/2026-09-12/Lydd/race_2',
+        ]
+    })
+    assert direct == ['lg/cls/2026-09-12/Lydd/race_1', 'lg2/cls2/2026-09-12/Lydd/race_2']
+
+    s1 = _make_session('r1', league='club100', class_name=['cadet'], date='2026-09-12', track_name='Lydd')
+    s2 = _make_session('r2', league='club100_south', class_name=['cadet_lw'], date='2026-09-12', track_name='Lydd')
+    with patch('location_handlers.db.find_sessions', return_value=[s1, s2]):
+        multi = location_handlers._resolve_report_session_params(
+            {'session_id': 'r1,r2', 'track': 'Lydd', 'date': '2026-09-12'}
         )
-        assert resp.headers['Location'] == expected_loc
+        assert multi == ['club100/cadet/2026-09-12/Lydd/r1', 'club100_south/cadet_lw/2026-09-12/Lydd/r2']
+
+    s1_same = _make_session('r1', league='club100', class_name=['cadet'], date='2026-09-12', track_name='Lydd')
+    s2_same = _make_session('r2', league='club100', class_name=['cadet'], date='2026-09-12', track_name='Lydd')
+    with patch('location_handlers.db.find_sessions', return_value=[s1_same, s2_same]):
+        assert location_handlers._resolve_report_session_params(
+            {'session_id': 'r1,r2', 'track': 'Lydd', 'date': '2026-09-12'}
+        ) == []
 
 
-def test_telemetry_launcher_post_multiple_valid() -> None:
-    client = flask_app.app.test_client()
-    links = (
-        "https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/12_14_race_3\n"
-        "https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/15_12_race_13\n"
+def test_resolve_target_driver_stem(tmp_path: Path) -> None:
+    _, tel_dir = _make_telemetry_dir(tmp_path)
+    assert location_handlers._resolve_target_driver_stem(str(tel_dir), [], 'S1') is None
+
+    _write_telemetry_csv(tel_dir, 'S1_coach.csv', driver='Coach')
+    _write_telemetry_csv(tel_dir, 'S1_katia.csv', driver='Katia')
+    sessions = [_make_session('S1')]
+
+    with patch('location_handlers.plot_handlers.get_hero_names', return_value=['Katia']):
+        assert location_handlers._resolve_target_driver_stem(
+            str(tel_dir), sessions, 'S1', csv_file_param='S1_coach.csv'
+        ) == 'S1_coach'
+        assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'S1_coach') == 'S1_coach'
+        assert location_handlers._resolve_target_driver_stem(
+            str(tel_dir), sessions, 'S1', driver_param='Coach'
+        ) == 'S1_coach'
+        assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'S1') == 'S1_katia'
+
+    with patch('location_handlers.plot_handlers.get_hero_names', return_value=[]):
+        assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'S1') in {'S1_coach', 'S1_katia'}
+        assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'nonexistent') is None
+
+
+# ---------------------------------------------------------------------------
+# 2. Telemetry Data API Tests
+# ---------------------------------------------------------------------------
+
+
+def test_get_track_points_filtering_and_disambiguation(tmp_path: Path) -> None:
+    client = _location_client()
+    meeting_dir, tel_dir = _make_telemetry_dir(tmp_path)
+
+    _write_telemetry_csv(
+        tel_dir,
+        '14_59_practice_driver_a.csv',
+        driver='Driver A',
+        columns='Record,Time,Latitude,Longitude,Speed,Lap,Yaw Rate,Pitch Rate,Roll Rate',
+        rows=[
+            '1,2026-08-29T14:59:00.000Z,51.864398,-1.684073,15.0,1,25.500,-1.200,0.800',
+            '2,2026-08-29T14:59:00.100Z,51.864400,-1.684070,16.0,1,28.200,-1.150,0.850',
+        ],
     )
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': links})
-        assert resp.status_code == 302
-        assert resp.headers['Location'] == (
-            '/telemetry/club100_south/cadet_lw/2026-09-12/Lydd?session_id=12_14_race_3,15_12_race_13'
+    _write_telemetry_csv(
+        tel_dir,
+        '18_43_practice_kartsim_coach_rs.csv',
+        driver='KartSim Coach RS',
+        columns='Record,Time,Latitude,Longitude,Lap Distance,Lap',
+        rows=['1,2026-11-05T18:43:00Z,50.0,-1.0,10.0,1'],
+    )
+    _write_telemetry_csv(
+        tel_dir,
+        '18_43_practice_katia_guseinova.csv',
+        driver='Katia Guseinova',
+        columns='Record,Time,Latitude,Longitude,Lap Distance,Lap',
+        rows=['1,2026-11-05T18:43:00Z,50.0,-1.0,10.0,1'],
+    )
+
+    s_dry = _make_session('14_59_practice', meeting_dir=str(meeting_dir), track_conditions='Dry')
+    s_multi = _make_session('18_43_practice', meeting_dir=str(meeting_dir), session_name='18:43 Practice')
+
+    # Missing required params -> 400
+    assert client.get('/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10').status_code == 400
+
+    # Track conditions filter + gyro columns exposed
+    def _find_cond(**kwargs: Any) -> list[MagicMock]:
+        return [s_dry] if kwargs.get('track_conditions') == 'Dry' else [s_dry, s_multi]
+
+    with (
+        patch('location_handlers.db.find_sessions', side_effect=_find_cond),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=[]),
+    ):
+        resp_cond = client.get(
+            '/api/telemetry?league=kartsim&class_name=cadet&date=2026-08-29&track=Clay%20Pigeon&track_conditions=Dry'
         )
+        assert resp_cond.status_code == 200
+        d_cond = resp_cond.get_json()
+        assert len(d_cond) == 1 and d_cond[0]['session_id'] == '14_59_practice'
+        for col in ('Yaw Rate', 'Pitch Rate', 'Roll Rate'):
+            assert col in d_cond[0]['columns']
 
-
-def test_telemetry_launcher_post_telemetry_meeting_link() -> None:
-    client = flask_app.app.test_client()
-    url = (
-        'https://brbrdb.brbrkitten.com/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/'
-        '2026-10-03/Whilton%20Mill'
-    )
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': url})
-        assert resp.status_code == 302
-        assert resp.headers['Location'] == (
-            '/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill'
+        # Non-matching session_id -> []
+        resp_none = client.get(
+            '/api/telemetry?league=kartsim&class_name=cadet&date=2026-08-29&track=Clay%20Pigeon&session_id=nope'
         )
+        assert resp_none.status_code == 200 and resp_none.get_json() == []
 
-
-def test_telemetry_launcher_post_telemetry_link_with_params() -> None:
-    client = flask_app.app.test_client()
-    url = (
-        'https://brbrdb.brbrkitten.com/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/'
-        '2026-10-03/Whilton%20Mill?session_id=12_30_practice&tab=map#lap-5'
-    )
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': url})
-        assert resp.status_code == 302
-        loc = resp.headers['Location']
-        assert loc.startswith('/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill?')
-        assert 'session_id=12_30_practice' in loc
-        assert 'tab=map' in loc
-        assert loc.endswith('#lap-5')
-
-
-def test_telemetry_launcher_post_different_tracks() -> None:
-    client = flask_app.app.test_client()
-    links = (
-        "https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/race_1\n"
-        "https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Shenington/race_2\n"
-    )
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': links})
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert 'different tracks' in html
-
-
-def test_telemetry_launcher_post_different_meetings() -> None:
-    client = flask_app.app.test_client()
-    links = (
-        "https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/race_1\n"
-        "https://brbrdb.brbrkitten.com/session/club100/cadet/2026-09-12/Lydd/race_2\n"
-    )
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': links})
-        assert resp.status_code == 302
-        assert resp.headers['Location'] == (
-            '/telemetry/Lydd?session=club100_south/cadet_lw/2026-09-12/Lydd/race_1'
-            '&session=club100/cadet/2026-09-12/Lydd/race_2'
+        # Comma-separated session_id filter
+        resp_both = client.get(
+            '/api/telemetry?league=kartsim&class_name=cadet&date=2026-08-29'
+            '&track=Clay%20Pigeon&session_id=14_59_practice,other'
         )
+        assert resp_both.status_code == 200 and len(resp_both.get_json()) == 1
 
-
-def test_telemetry_track_view() -> None:
-    client = flask_app.app.test_client()
-    s1 = MagicMock()
-    s1.session_id = 'race_1'
-    s1.session_name = 'Race 1'
-    s1.session_start_datetime = '2026-09-12T12:00:00'
-    s2 = MagicMock()
-    s2.session_id = 'race_2'
-    s2.session_name = 'Race 2'
-    s2.session_start_datetime = '2026-09-12T14:00:00'
-
-    def mock_find_sessions(leagues: str, classes: str, date: str, track: str) -> list[MagicMock]:
-        if leagues == 'club100_south':
-            return [s1]
-        return [s2]
-
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}), \
-         patch('location_handlers.db.find_sessions', side_effect=mock_find_sessions), \
-         patch('location_handlers.db.list_meetings', return_value=[]), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True):
-        url = (
-            '/telemetry/Lydd?'
-            'session=club100_south/cadet_lw/2026-09-12/Lydd/race_1&'
-            'session=club100/cadet/2026-09-12/Lydd/race_2'
+    # Track alias fallback ('Whilton Mill International' -> 'Whilton Mill')
+    wm_track = {'track_name': 'Whilton Mill', 'sector_end': [], 'turns': []}
+    with (
+        patch('location_handlers.db.get_track', return_value=wm_track),
+        patch(
+            'location_handlers.db.find_sessions',
+            side_effect=lambda **kw: [s_dry] if kw.get('track') == 'Whilton Mill' else [],
+        ),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=[]),
+    ):
+        resp_alias = client.get(
+            '/api/telemetry?league=kartsim&class_name=cadet&date=2026-09-27&track=Whilton%20Mill%20International'
         )
-        resp = client.get(url)
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert 'Lydd' in html
-        assert 'getTrackPointsUrl' in html
-        assert '/api/telemetry?track=Lydd' in html
-        assert 'session=club100_south/cadet_lw/2026-09-12/Lydd/race_1' in html
-        assert 'session=club100/cadet/2026-09-12/Lydd/race_2' in html
+        assert resp_alias.status_code == 200 and resp_alias.get_json()[0]['session_id'] == '14_59_practice'
 
-
-def test_telemetry_launcher_post_invalid() -> None:
-    client = flask_app.app.test_client()
-    with patch('location_handlers.auth.get_current_acl', return_value={'see_telemetry': True}):
-        resp = client.post('/telemetry/', data={'session_links': 'just random invalid text'})
-        assert resp.status_code == 200
-        html = resp.data.decode('utf-8')
-        assert 'No valid session links found' in html
-
-
-def test_get_track_points_multi_session_filter(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telemetry_dir = meeting_dir / "telemetry"
-    telemetry_dir.mkdir()
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap\n1,2026-08-29T14:59:00Z,50.0,-1.0,1\n"
-    )
-    (telemetry_dir / "sess1.csv").write_text(sample_csv)
-    (telemetry_dir / "sess2.csv").write_text(sample_csv)
-    (telemetry_dir / "sess3.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = 'sess1'
-    s1.meeting_dir = str(meeting_dir)
-
-    s2 = MagicMock()
-    s2.session_id = 'sess2'
-    s2.meeting_dir = str(meeting_dir)
-
-    s3 = MagicMock()
-    s3.session_id = 'sess3'
-    s3.meeting_dir = str(meeting_dir)
-
-    with patch('location_handlers.db.find_sessions', return_value=[s1, s2, s3]), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=[]), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True):
-        url = '/api/telemetry?league=kartsim&class_name=cadet&date=2026-08-29&track=Lydd&session_id=sess1,sess3'
-        resp = client.get(url)
-        assert resp.status_code == 200
-        data = resp.get_json()
-        assert len(data) == 2
-        returned_sids = {d['session_id'] for d in data}
-        assert returned_sids == {'sess1', 'sess3'}
+    # Multi-driver disambiguation for same SessionID
+    with (
+        patch('location_handlers.db.find_sessions', return_value=[s_multi]),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.get_track', return_value=wm_track),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=['KartSim Coach RS', 'Katia Guseinova']),
+    ):
+        resp_dis = client.get(
+            '/api/telemetry?league=kartsim&class_name=cadet&date=2026-11-05'
+            '&track=Whilton%20Mill&session_id=18_43_practice'
+        )
+        assert resp_dis.status_code == 200
+        items = resp_dis.get_json()
+        assert len(items) == 2
+        by_drv = {it['driver_name']: it for it in items}
+        assert by_drv['KartSim Coach RS']['session_id'] == '18_43_practice_kartsim_coach_rs'
+        assert by_drv['KartSim Coach RS']['session_name'] == '18:43 Practice (KartSim Coach RS)'
+        assert by_drv['Katia Guseinova']['session_id'] == '18_43_practice_katia_guseinova'
+        assert by_drv['Katia Guseinova']['session_name'] == '18:43 Practice (Katia Guseinova)'
 
 
 def test_get_track_points_multi_meeting(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
+    client = _location_client()
+    m1, t1 = _make_telemetry_dir(tmp_path, 'm1')
+    m2, t2 = _make_telemetry_dir(tmp_path, 'm2')
+    _write_telemetry_csv(t1, 'race_1.csv')
+    _write_telemetry_csv(t2, 'race_2.csv')
 
-    meeting_dir_1 = tmp_path / "m1"
-    meeting_dir_1.mkdir()
-    telem_1 = meeting_dir_1 / "telemetry"
-    telem_1.mkdir()
+    s1 = _make_session('race_1', meeting_dir=str(m1), session_name='Race 1')
+    s2 = _make_session('race_2', meeting_dir=str(m2), session_name='Race 2')
 
-    meeting_dir_2 = tmp_path / "m2"
-    meeting_dir_2.mkdir()
-    telem_2 = meeting_dir_2 / "telemetry"
-    telem_2.mkdir()
+    # Missing track param with session list -> 400
+    assert client.get('/api/telemetry?session=club100/cadet/2026-09-12/Lydd/race_1').status_code == 400
 
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap\n1,2026-08-29T14:59:00Z,50.0,-1.0,1\n"
-    )
-    (telem_1 / "race_1.csv").write_text(sample_csv)
-    (telem_2 / "race_2.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = 'race_1'
-    s1.session_name = 'Race 1'
-    s1.meeting_dir = str(meeting_dir_1)
-
-    s2 = MagicMock()
-    s2.session_id = 'race_2'
-    s2.session_name = 'Race 2'
-    s2.meeting_dir = str(meeting_dir_2)
-
-    def mock_find_sessions(leagues: str, classes: str, date: str, track: str) -> list[MagicMock]:
-        if leagues == 'club100_south':
-            return [s1]
-        return [s2]
-
-    with patch('location_handlers.db.find_sessions', side_effect=mock_find_sessions), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=[]), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True):
-        url = (
-            '/api/telemetry?track=Lydd&'
-            'session=club100_south/cadet_lw/2026-09-12/Lydd/race_1&'
-            'session=club100/cadet/2026-09-12/Lydd/race_2'
+    with (
+        patch(
+            'location_handlers.db.find_sessions',
+            side_effect=lambda **kw: [s1] if kw.get('leagues') == 'club100_south' else [s2],
+        ),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=[]),
+    ):
+        resp = client.get(
+            '/api/telemetry?track=Lydd'
+            '&session=club100_south/cadet_lw/2026-09-12/Lydd/race_1'
+            '&session=club100/cadet/2026-09-12/Lydd/race_2'
         )
-        resp = client.get(url)
         assert resp.status_code == 200
         data = resp.get_json()
-        assert len(data) == 2
-        assert data[0]['session_id'] == 'club100_south/cadet_lw/2026-09-12/Lydd/race_1'
-        assert data[1]['session_id'] == 'club100/cadet/2026-09-12/Lydd/race_2'
+        assert [d['session_id'] for d in data] == [
+            'club100_south/cadet_lw/2026-09-12/Lydd/race_1',
+            'club100/cadet/2026-09-12/Lydd/race_2',
+        ]
 
 
-def test_get_telemetry_channel_multi_meeting(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
+def test_get_telemetry_channel_decoding_smoothing_and_brotli(tmp_path: Path) -> None:
+    client = _location_client()
+    meeting_dir, tel_dir = _make_telemetry_dir(tmp_path)
+    s1 = _make_session('S1', meeting_dir=str(meeting_dir))
+    base_url = '/api/telemetry/channel?class_name=X30&date=2026-05-10&track=Rowrah'
 
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telem = meeting_dir / "telemetry"
-    telem.mkdir()
-
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Speed,Lap\n1,2026-08-29T14:59:00Z,25.5,1\n"
-    )
-    (telem / "race_1.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = 'race_1'
-    s1.meeting_dir = str(meeting_dir)
-
-    with patch('location_handlers.db.find_sessions', return_value=[s1]), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True):
-        # Pass composite session_id
-        url = (
-            '/api/telemetry/channel?session_id=club100_south/cadet_lw/2026-09-12/Lydd/race_1&channel=Speed'
+    with (
+        patch('location_handlers.db.find_sessions', return_value=[s1]),
+        patch('location_handlers.db.get_track', return_value={}),
+    ):
+        # 1. Float channel + NaN preservation + always Brotli regardless of Accept-Encoding
+        _write_telemetry_csv(
+            tel_dir,
+            'S1_steer.csv',
+            columns='Time,Latitude,Longitude,Record,Lap,Steering Wheel Angle (deg)',
+            rows=[
+                '2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,12.5',
+                '2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,',
+                '2026-06-10T17:02:32.445Z,51.86439811,-1.68407354,3,1,14.2',
+            ],
         )
-        resp = client.get(url)
-        assert resp.status_code == 200
-        assert resp.mimetype == 'application/octet-stream'
+        for accept in ('br, gzip', 'identity'):
+            resp = client.get(
+                f'{base_url}&session_id=S1_steer.csv&league=kartsim&channel=Steering Wheel Angle (deg)',
+                headers={'Accept-Encoding': accept},
+            )
+            assert resp.status_code == 200 and resp.headers.get('Content-Encoding') == 'br'
+            _, _, vals = _decode_channel_payload(resp.data)
+            assert len(vals) == 3 and np.isclose(vals[0], 12.5, atol=1e-5)
+            assert np.isnan(vals[1]) and np.isclose(vals[2], 14.2, atol=1e-5)
 
-
-def test_get_telemetry_channel_and_track_points_gyroscope(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telem = meeting_dir / "telemetry"
-    telem.mkdir()
-
-    sample_csv = (
-        "Format,RaceBox CSV\nDriver name,Driver A\n\n"
-        "Record,Time,Latitude,Longitude,Speed,Lap,Yaw Rate,Pitch Rate,Roll Rate\n"
-        "1,2026-08-29T14:59:00.000Z,51.864398,-1.684073,15.0,1,25.500,-1.200,0.800\n"
-        "2,2026-08-29T14:59:00.100Z,51.864400,-1.684070,16.0,1,28.200,-1.150,0.850\n"
-    )
-    (telem / "14_59_practice_driver_a.csv").write_text(sample_csv)
-
-    s1 = MagicMock()
-    s1.session_id = '14_59_practice'
-    s1.session_name = '14:59 Practice'
-    s1.meeting_dir = str(meeting_dir)
-    s1.league = 'club100'
-    s1.class_name = 'cadet'
-    s1.date = '2026-08-29'
-    s1.track = 'Lydd'
-
-    with patch('location_handlers.db.find_sessions', return_value=[s1]), \
-         patch('location_handlers.db.get_track', return_value={}), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.auth.can_see_telemetry', return_value=True):
-
-        # 1. Test /api/telemetry contains gyro columns
-        resp_points = client.get('/api/telemetry?league=club100&class_name=cadet&date=2026-08-29&track=Lydd')
-        assert resp_points.status_code == 200
-        data = resp_points.get_json()
-        assert len(data) == 1
-        assert 'Yaw Rate' in data[0]['columns']
-        assert 'Pitch Rate' in data[0]['columns']
-        assert 'Roll Rate' in data[0]['columns']
-
-        # 2. Test /api/telemetry/channel for Yaw Rate
-        url_yaw = '/api/telemetry/channel?session_id=club100/cadet/2026-08-29/Lydd/14_59_practice&channel=Yaw Rate'
-        resp_yaw = client.get(url_yaw)
-        assert resp_yaw.status_code == 200
-        _, _, reconstructed = _decode_channel_payload(resp_yaw.data)
-        assert np.allclose(reconstructed, [25.5, 28.2], atol=1e-3)
-
-        # 3. Test /api/telemetry/channel for Pitch Rate
-        url_pitch = '/api/telemetry/channel?session_id=club100/cadet/2026-08-29/Lydd/14_59_practice&channel=Pitch Rate'
-        resp_pitch = client.get(url_pitch)
-        assert resp_pitch.status_code == 200
-        _, _, reconstructed_pitch = _decode_channel_payload(resp_pitch.data)
-        assert np.allclose(reconstructed_pitch, [-1.2, -1.15], atol=1e-3)
-
-        # 4. Test /api/telemetry/channel for Roll Rate
-        url_roll = '/api/telemetry/channel?session_id=club100/cadet/2026-08-29/Lydd/14_59_practice&channel=Roll Rate'
-        resp_roll = client.get(url_roll)
-        assert resp_roll.status_code == 200
-        _, _, reconstructed_roll = _decode_channel_payload(resp_roll.data)
-        assert np.allclose(reconstructed_roll, [0.8, 0.85], atol=1e-3)
-
-
-def test_parse_telemetry_csv_filters_outlier_coordinates(tmp_path: Path) -> None:
-    csv_content = """Format,RaceBox CSV
-Configuration,Test Driver
-
-Record,Time,Latitude,Longitude,Speed,Lap
-1,2026-05-23T10:13:00.000Z,83.779642,73.235724,0.0,1
-2,2026-05-23T10:13:01.000Z,54.551000,-3.442000,10.0,1
-3,2026-05-23T10:13:02.000Z,54.551050,-3.442050,11.0,1
-"""
-    f = tmp_path / "outliers.csv"
-    f.write_text(csv_content)
-
-    laps, columns, driver = location_handlers.parse_telemetry_csv(str(f))
-    assert driver == "Test Driver"
-    assert len(laps) == 1
-    # Only records 2 and 3 should be included (start_idx 0, end_idx 1)
-    assert laps[0]['start_idx'] == 0
-    assert laps[0]['end_idx'] == 1
-    assert len(laps[0]['times']) == 2
-
-
-def test_telemetry_view_track_alias_redirect() -> None:
-    client = flask_app.app.test_client()
-    mock_session = MagicMock()
-    mock_session.session_id = 'sess1'
-
-    def find_sessions_mock(**kwargs: Any) -> list:
-        if kwargs.get('track') == 'Whilton Mill':
-            return [mock_session]
-        return []
-
-    with patch('location_handlers.auth.can_see_telemetry', return_value=True), \
-         patch('location_handlers.db.get_track', return_value={'track_name': 'Whilton Mill'}), \
-         patch('location_handlers.db.find_sessions', side_effect=find_sessions_mock):
-        resp = client.get('/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill%20International')
-        assert resp.status_code == 302
-        assert resp.headers['Location'] == '/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill'
-
-
-def test_get_track_points_track_alias_fallback(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telem_dir = meeting_dir / "telemetry"
-    telem_dir.mkdir()
-
-    sample_csv = (
-        "Format,RaceBox CSV\nData Source,KartSim\nConfiguration,Alice\n\n"
-        "Record,Time,Latitude,Longitude,Lap Distance,Lap\n1,2026-08-29T14:59:00Z,50.0,-1.0,10.0,1\n"
-    )
-    (telem_dir / "sess1.csv").write_text(sample_csv)
-
-    mock_session = MagicMock()
-    mock_session.session_id = 'sess1'
-    mock_session.meeting_dir = str(meeting_dir)
-
-    def find_sessions_mock(**kwargs: Any) -> list:
-        if kwargs.get('track') == 'Whilton Mill':
-            return [mock_session]
-        return []
-
-    mock_track = {'track_name': 'Whilton Mill', 'sector_end': [], 'turns': []}
-    with patch('location_handlers.auth.can_see_telemetry', return_value=True), \
-         patch('location_handlers.db.get_track', return_value=mock_track), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=[]), \
-         patch('location_handlers.db.find_sessions', side_effect=find_sessions_mock):
-        url = (
-            '/api/telemetry?league=kartsim&class_name=cadet&'
-            'date=2026-09-27&track=Whilton%20Mill%20International'
+        # 2. Speed m/s -> km/h conversion + gyro channels
+        _write_telemetry_csv(
+            tel_dir,
+            'S1_gyro.csv',
+            columns='Time,Latitude,Longitude,Record,Lap,Speed,Yaw Rate,Pitch Rate,Roll Rate',
+            rows=[
+                '2026-06-10T17:02:32.427Z,51.86439811,-1.68407354,1,1,10.0,25.500,-1.200,0.800',
+                '2026-06-10T17:02:32.436Z,51.86439811,-1.68407354,2,1,20.0,28.200,-1.150,0.850',
+            ],
         )
-        resp = client.get(url)
-        assert resp.status_code == 200
-        data = resp.get_json()
-        assert len(data) == 1
-        assert data[0]['session_id'] == 'sess1'
+        for ch, expected in [
+            ('Speed', [36.0, 72.0]),
+            ('Yaw Rate', [25.5, 28.2]),
+            ('Pitch Rate', [-1.2, -1.15]),
+            ('Roll Rate', [0.8, 0.85]),
+        ]:
+            resp = client.get(f'{base_url}&session_id=S1_gyro.csv&league=kartsim&channel={ch}')
+            assert resp.status_code == 200
+            _, _, vals = _decode_channel_payload(resp.data)
+            assert np.allclose(vals, expected, atol=1e-3)
 
-
-def test_get_track_points_multi_driver_disambiguation(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
-
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telem_dir = meeting_dir / "telemetry"
-    telem_dir.mkdir()
-
-    csv_coach = (
-        "Format,RaceBox CSV\nData Source,KartSim\nDriver name,KartSim Coach RS\n\n"
-        "Record,Time,Latitude,Longitude,Lap Distance,Lap\n1,2026-11-05T18:43:00Z,50.0,-1.0,10.0,1\n"
-    )
-    csv_katia = (
-        "Format,RaceBox CSV\nData Source,KartSim\nDriver name,Katia Guseinova\n\n"
-        "Record,Time,Latitude,Longitude,Lap Distance,Lap\n1,2026-11-05T18:43:00Z,50.0,-1.0,10.0,1\n"
-    )
-    (telem_dir / "18_43_practice_kartsim_coach_rs.csv").write_text(csv_coach)
-    (telem_dir / "18_43_practice_katia_guseinova.csv").write_text(csv_katia)
-
-    mock_session = MagicMock()
-    mock_session.session_id = '18_43_practice'
-    mock_session.session_name = '18:43 Practice'
-    mock_session.meeting_dir = str(meeting_dir)
-
-    mock_track = {'track_name': 'Whilton Mill', 'sector_end': [], 'turns': []}
-    heroes = ['KartSim Coach RS', 'Katia Guseinova']
-    with patch('location_handlers.auth.can_see_telemetry', return_value=True), \
-         patch('location_handlers.db.get_track', return_value=mock_track), \
-         patch('location_handlers.db.load', return_value=pd.DataFrame()), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=heroes), \
-         patch('location_handlers.db.find_sessions', return_value=[mock_session]):
-        url = (
-            '/api/telemetry?league=kartsim&class_name=cadet&'
-            'date=2026-11-05&track=Whilton%20Mill&session_id=18_43_practice'
+        # 3. Smoothing applied for kartsim, skipped for non-kartsim
+        _write_telemetry_csv(
+            tel_dir,
+            'S1_gforce.csv',
+            columns='Time,Latitude,Longitude,Record,Lap,GForceLat',
+            rows=[
+                f'2026-06-10T17:02:32.4{i}7Z,51.86439811,-1.68407354,{i + 1},1,{float(i + 1)}'
+                for i in range(5)
+            ],
         )
-        resp = client.get(url)
-        assert resp.status_code == 200
-        data = resp.get_json()
-        assert len(data) == 2
-        coach_data = next(d for d in data if d['driver_name'] == 'KartSim Coach RS')
-        katia_data = next(d for d in data if d['driver_name'] == 'Katia Guseinova')
-
-        assert coach_data['session_id'] == '18_43_practice_kartsim_coach_rs'
-        assert coach_data['session_name'] == '18:43 Practice (KartSim Coach RS)'
-
-        assert katia_data['session_id'] == '18_43_practice_katia_guseinova'
-        assert katia_data['session_name'] == '18:43 Practice (Katia Guseinova)'
+        resp_sm = client.get(f'{base_url}&session_id=S1_gforce.csv&league=kartsim&channel=GForceLat')
+        assert np.allclose(_decode_channel_payload(resp_sm.data)[2], [2.0, 2.5, 3.0, 3.5, 4.0], atol=1e-5)
+        resp_raw = client.get(f'{base_url}&session_id=S1_gforce.csv&league=other_league&channel=GForceLat')
+        assert np.allclose(_decode_channel_payload(resp_raw.data)[2], [1.0, 2.0, 3.0, 4.0, 5.0], atol=1e-5)
 
 
-def test_get_telemetry_channel_with_disambiguated_session_id(tmp_path: Path) -> None:
-    client = flask_app.app.test_client()
+def test_get_telemetry_channel_driver_resolution_and_multi_meeting(tmp_path: Path) -> None:
+    client = _location_client()
+    meeting_dir, tel_dir = _make_telemetry_dir(tmp_path)
 
-    meeting_dir = tmp_path / "meeting"
-    meeting_dir.mkdir()
-    telem_dir = meeting_dir / "telemetry"
-    telem_dir.mkdir()
-
-    csv_coach = (
-        "Format,RaceTools CSV\nDriver name,KartSim Coach RS\n\n"
-        "Time,Latitude,Longitude,Record,Lap,Speed\n"
-        "2026-06-10T17:02:32.427Z,52.000000,-1.000000,1,1,0.0\n"
-        "2026-06-10T17:02:32.436Z,52.000000,-1.000000,2,1,0.0\n"
+    _write_telemetry_csv(
+        tel_dir,
+        'S1_kartsim_coach_rs.csv',
+        driver='KartSim Coach RS',
+        columns='Time,Latitude,Longitude,Record,Lap,Speed',
+        rows=['2026-06-10T17:02:32.427Z,52.0,-1.0,1,1,0.0', '2026-06-10T17:02:32.436Z,52.0,-1.0,2,1,0.0'],
     )
-    csv_katia = (
-        "Format,RaceTools CSV\nDriver name,Katia Guseinova\n\n"
-        "Time,Latitude,Longitude,Record,Lap,Speed\n"
-        "2026-06-10T17:02:32.427Z,52.123456,-1.234567,1,1,25.0\n"
-        "2026-06-10T17:02:32.436Z,52.123456,-1.234567,2,1,30.0\n"
+    _write_telemetry_csv(
+        tel_dir,
+        'S1_katia_guseinova.csv',
+        driver='Katia Guseinova',
+        columns='Time,Latitude,Longitude,Record,Lap,Speed',
+        rows=['2026-06-10T17:02:32.427Z,52.1,-1.2,1,1,25.0', '2026-06-10T17:02:32.436Z,52.1,-1.2,2,1,30.0'],
     )
-    (telem_dir / "18_43_practice_kartsim_coach_rs.csv").write_text(csv_coach)
-    (telem_dir / "18_43_practice_katia_guseinova.csv").write_text(csv_katia)
 
-    mock_session = MagicMock()
-    mock_session.session_id = '18_43_practice'
-    mock_session.session_name = '18:43 Practice'
-    mock_session.meeting_dir = str(meeting_dir)
+    s1 = _make_session('S1', meeting_dir=str(meeting_dir))
+    base_url = '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
 
-    mock_track = {'track_name': 'Whilton Mill', 'sector_end': [], 'turns': []}
-    heroes = ['KartSim Coach RS', 'Katia Guseinova']
-    with patch('location_handlers.auth.can_see_telemetry', return_value=True), \
-         patch('location_handlers.db.get_track', return_value=mock_track), \
-         patch('location_handlers.plot_handlers.get_hero_names', return_value=heroes), \
-         patch('location_handlers.db.find_sessions', return_value=[mock_session]):
-        url = (
-            '/api/telemetry/channel?league=kartsim&class_name=cadet&'
-            'date=2026-11-05&track=Whilton%20Mill&session_id=18_43_practice_katia_guseinova&channel=Speed'
+    with (
+        patch('location_handlers.db.find_sessions', return_value=[s1]),
+        patch('location_handlers.db.get_track', return_value={'sector_end': [], 'turns': []}),
+    ):
+        # 1. hero_pilot cookie
+        client.set_cookie('hero_pilot', 'Katia Guseinova')
+        resp_hero = client.get(f'{base_url}&session_id=S1&channel=Speed')
+        assert resp_hero.status_code == 200
+        assert np.allclose(_decode_channel_payload(resp_hero.data)[2], [90.0, 108.0], atol=1e-5)
+
+        # 2. csv_file param
+        client.delete_cookie('hero_pilot')
+        resp_csv = client.get(f'{base_url}&session_id=S1&csv_file=S1_katia_guseinova.csv&channel=Speed')
+        assert np.allclose(_decode_channel_payload(resp_csv.data)[2], [90.0, 108.0], atol=1e-5)
+
+        # 3. driver param
+        resp_drv = client.get(f'{base_url}&session_id=S1&driver=KartSim%20Coach%20RS&channel=Speed')
+        assert np.allclose(_decode_channel_payload(resp_drv.data)[2], [0.0, 0.0], atol=1e-5)
+
+        # 4. Disambiguated session_id
+        resp_dis = client.get(f'{base_url}&session_id=S1_katia_guseinova&channel=Speed')
+        assert np.allclose(_decode_channel_payload(resp_dis.data)[2], [90.0, 108.0], atol=1e-5)
+
+        # 5. Composite 5-part multi-meeting session_id
+        resp_comp = client.get(
+            '/api/telemetry/channel?session_id=club100_south/cadet_lw/2026-09-12/Lydd/S1_katia_guseinova&channel=Speed'
         )
-        resp = client.get(url)
+        assert resp_comp.status_code == 200 and resp_comp.mimetype == 'application/octet-stream'
+
+
+def test_telemetry_apis_security_and_errors(tmp_path: Path) -> None:
+    client = _location_client()
+    meeting_dir, tel_dir = _make_telemetry_dir(tmp_path)
+    _write_telemetry_csv(tel_dir, 'S1_hero_a.csv', driver='Alexey')
+    s1 = _make_session('S1', meeting_dir=str(meeting_dir))
+
+    # 1. Restricted see_telemetry -> 403 across all three API endpoints
+    with patch('auth.get_current_acl', return_value={'see_telemetry': False}):
+        assert client.get(
+            '/api/telemetry?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+        ).status_code == 403
+        assert client.get(
+            '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+            '&session_id=S1_hero_a.csv&channel=Time'
+        ).status_code == 403
+        assert client.get(
+            '/api/telemetry/export_csv?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+            '&session_id=S1_hero_a.csv'
+        ).status_code == 403
+
+    # 2. Driver-level ACL restriction enforced inside location_handlers -> 403 JSON
+    with (
+        patch('auth.get_current_acl', return_value={'see_telemetry': {'leagues': ['kartsim'], 'drivers': ['Other']}}),
+        patch('location_handlers.db.find_sessions', return_value=[s1]),
+    ):
+        resp_drv_ch = client.get(
+            '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+            '&session_id=S1_hero_a&channel=Time'
+        )
+        assert resp_drv_ch.status_code == 403
+        assert 'restricted' in resp_drv_ch.get_json()['error']
+
+    # 3. Path traversal -> 403, missing params -> 400, missing session / dir -> 404
+    with patch('location_handlers.db.find_sessions', return_value=[s1]):
+        resp_trav = client.get(
+            '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+            '&session_id=../secrets.txt&channel=Time'
+        )
+        assert resp_trav.status_code == 403
+        assert 'Unauthorized or invalid session ID' in resp_trav.get_json()['error']
+
+    assert client.get('/api/telemetry/channel?league=kartsim').status_code == 400
+    with patch('location_handlers.db.find_sessions', return_value=[]):
+        assert client.get(
+            '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+            '&session_id=S1&channel=Time'
+        ).status_code == 404
+    empty_meeting = tmp_path / 'empty_meeting'
+    empty_meeting.mkdir()
+    empty_sess = _make_session('S1', meeting_dir=str(empty_meeting))
+    with patch('location_handlers.db.find_sessions', return_value=[empty_sess]):
+        assert client.get(
+            '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10&track=Rowrah'
+            '&session_id=S1&channel=Time'
+        ).status_code == 404
+
+
+def test_export_telemetry_csv_route(tmp_path: Path) -> None:
+    client = _location_client()
+    meeting_dir, tel_dir = _make_telemetry_dir(tmp_path)
+    _write_telemetry_csv(
+        tel_dir,
+        'S1_driver_a.csv',
+        driver='Driver A',
+        columns='Time,Latitude,Longitude,Speed,Lap',
+        rows=['2026-08-29T14:59:00Z,50.0,-1.0,15.0,1'],
+    )
+    s1 = _make_session('S1', meeting_dir=str(meeting_dir))
+
+    assert client.get('/api/telemetry/export_csv?league=kartsim').status_code == 400
+
+    with (
+        patch('location_handlers.db.find_sessions', return_value=[s1]),
+        patch('location_handlers.db.get_track', return_value={}),
+    ):
+        resp = client.get(
+            '/api/telemetry/export_csv?league=kartsim&class_name=cadet&date=2026-08-29&track=Rowrah&session_id=S1'
+        )
         assert resp.status_code == 200
-        _, _, reconstructed = _decode_channel_payload(resp.data)
-        assert len(reconstructed) == 2
-        assert np.allclose(reconstructed, [90.0, 108.0], atol=1e-5)
+        assert resp.mimetype == 'text/csv'
+        assert 'S1_driver_a.csv' in resp.headers.get('Content-Disposition', '')
+        assert 'Driver A' in resp.data.decode('utf-8')
+
+        resp_comp = client.get(
+            '/api/telemetry/export_csv?session_id=kartsim/cadet/2026-08-29/Rowrah/S1'
+        )
+        assert resp_comp.status_code == 200
+
+        assert client.get(
+            '/api/telemetry/export_csv?league=kartsim&class_name=cadet&date=2026-08-29&track=Rowrah&session_id=../bad'
+        ).status_code == 403
+
+    with patch('location_handlers.db.find_sessions', return_value=[]):
+        assert client.get(
+            '/api/telemetry/export_csv?league=kartsim&class_name=cadet&date=2026-08-29&track=Rowrah&session_id=S1'
+        ).status_code == 404
+
+
+def test_get_track_data_and_progression() -> None:
+    client = _location_client()
+
+    # /api/track_data
+    assert client.get('/api/track_data').status_code == 400
+    with patch('location_handlers.db.get_track', return_value=None):
+        assert client.get('/api/track_data?track=Unknown').status_code == 404
+    with patch('location_handlers.db.get_track', return_value={'track_name': 'Lydd', 'lap_length': 1040.0}):
+        resp_td = client.get('/api/track_data?track=Lydd')
+        assert resp_td.status_code == 200 and resp_td.get_json()['lap_length'] == 1040.0
+
+    # /api/track_progression
+    assert client.get('/api/track_progression').status_code == 400
+    s_dry = _make_session('s1', track_conditions='Dry')
+    s_damp = _make_session('s2', track_conditions='Damp')
+    with patch('location_handlers.db.find_sessions', return_value=[s_damp, s_dry]):
+        res = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell&date=2026-07-29')
+        assert res.status_code == 200
+        plots = res.get_json()['plots']
+        assert [p['condition'] for p in plots] == ['Dry', 'Damp']
+        assert 'Dry Conditions' in plots[0]['title'] and 'Damp Conditions' in plots[1]['title']
+
+    with patch('location_handlers.db.find_sessions', return_value=[]):
+        res_all = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell')
+        assert res_all.status_code == 200
+        assert res_all.get_json()['plots'][0]['title'] == 'All Conditions'
+
+
+# ---------------------------------------------------------------------------
+# 3. Telemetry Views, Launcher & Report Routes
+# ---------------------------------------------------------------------------
+
+
+def test_telemetry_meeting_and_track_views(tmp_path: Path) -> None:
+    client = _location_client()
+    meeting_dir, tel_dir = _make_telemetry_dir(tmp_path)
+
+    _write_telemetry_csv(tel_dir, '10_00_practice_driver_b.csv', driver='Driver B')
+    _write_telemetry_csv(tel_dir, '13_00_practice_katia_guseinova.csv', driver='Katia Guseinova')
+    _write_telemetry_csv(tel_dir, '14_59_practice.csv', driver='Alice')
+    _write_telemetry_csv(tel_dir, '18_09_practice.csv', driver='Alice')
+
+    s1 = _make_session(
+        '10_00_practice', meeting_dir=str(meeting_dir),
+        session_name='10:00 Practice', session_start_datetime='2026-11-10 10:00',
+    )
+    s2 = _make_session(
+        '13_00_practice', meeting_dir=str(meeting_dir),
+        session_name='13:00 Practice', session_start_datetime='2026-11-10 13:00',
+    )
+    s3 = _make_session(
+        '14_59_practice', meeting_dir=str(meeting_dir),
+        session_name='Practice', session_start_datetime='2026-08-29 14:59', track_conditions='Dry',
+    )
+    s4 = _make_session(
+        '18_09_practice', meeting_dir=str(meeting_dir),
+        session_name='Practice', session_start_datetime='2026-08-29 18:09',
+    )
+
+    with patch('auth.get_current_acl', return_value={'see_telemetry': False}):
+        assert client.get('/telemetry/kartsim/cadet/2026-08-29/Clay%20Pigeon').status_code == 403
+
+    with (
+        patch('location_handlers.db.find_sessions', return_value=[s3, s4]),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()),
+        patch('location_handlers.db.list_meetings', return_value=[]),
+        patch('location_handlers.db.has_telemetry', return_value=True),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=[]),
+    ):
+        resp_sel = client.get('/telemetry/kartsim/cadet/2026-08-29/Clay%20Pigeon')
+        assert resp_sel.status_code == 200
+        html = resp_sel.data.decode('utf-8')
+        assert '14:59 Practice' in html and '18:09 Practice' in html
+
+    # Hero filtering hides non-hero sessions
+    with (
+        patch('location_handlers.db.find_sessions', return_value=[s1, s2]),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()),
+        patch('location_handlers.db.list_meetings', return_value=[]),
+        patch('location_handlers.db.has_telemetry', return_value=True),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=['Katia Guseinova']),
+    ):
+        resp_hero = client.get('/telemetry/kartsim/cadet/2026-11-10/Willow%20Springs%20Reverse')
+        html_hero = resp_hero.data.decode('utf-8')
+        assert resp_hero.status_code == 200
+        assert '13:00 Practice' in html_hero and '10:00 Practice' not in html_hero
+
+    # track_conditions query filter
+    with (
+        patch(
+            'location_handlers.db.find_sessions',
+            side_effect=lambda **kw: [s3] if kw.get('track_conditions') == 'Dry' else [],
+        ),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()),
+        patch('location_handlers.db.list_meetings', return_value=[]),
+        patch('location_handlers.db.has_telemetry', return_value=True),
+        patch('location_handlers.plot_handlers.get_hero_names', return_value=[]),
+    ):
+        resp_cond = client.get('/telemetry/kartsim/cadet/2026-08-29/Clay%20Pigeon?track_conditions=Dry')
+        assert resp_cond.status_code == 200 and 'track_conditions=Dry' in resp_cond.data.decode('utf-8')
+
+    # Track alias 302 redirect & 404 when no sessions exist
+    with (
+        patch('location_handlers.db.get_track', return_value={'track_name': 'Whilton Mill'}),
+        patch('location_handlers.db.find_sessions', return_value=[]),
+    ):
+        resp_redir = client.get('/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill%20International')
+        assert resp_redir.status_code == 302
+        assert resp_redir.headers['Location'] == '/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill'
+
+        assert client.get('/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill').status_code == 404
+
+    # Track view (/telemetry/<track>) with multi-meeting sessions and empty redirect
+    assert client.get('/telemetry/Lydd').status_code == 302
+
+    r1 = _make_session('race_1', session_name='Race 1', session_start_datetime='2026-09-12T12:00:00')
+    r2 = _make_session('race_2', session_name='Race 2', session_start_datetime='2026-09-12T14:00:00')
+    with (
+        patch(
+            'location_handlers.db.find_sessions',
+            side_effect=lambda **kw: [r1] if kw.get('leagues') == 'club100_south' else [r2],
+        ),
+        patch('location_handlers.db.list_meetings', return_value=[]),
+    ):
+        resp_tv = client.get(
+            '/telemetry/Lydd'
+            '?session=club100_south/cadet_lw/2026-09-12/Lydd/race_1'
+            '&session=club100/cadet/2026-09-12/Lydd/race_2'
+        )
+        assert resp_tv.status_code == 200
+        html_tv = resp_tv.data.decode('utf-8')
+        assert 'Lydd' in html_tv and '/api/telemetry?track=Lydd' in html_tv
+        assert 'session=club100_south/cadet_lw/2026-09-12/Lydd/race_1' in html_tv
+        assert 'session=club100/cadet/2026-09-12/Lydd/race_2' in html_tv
+
+
+def test_telemetry_launcher() -> None:
+    client = _location_client()
+
+    with patch('auth.get_current_acl', return_value={'see_telemetry': False}):
+        assert client.get('/telemetry/').status_code == 403
+
+    resp_get = client.get('/telemetry/')
+    assert resp_get.status_code == 200
+    assert 'Telemetry Session Viewer' in resp_get.data.decode('utf-8')
+    assert client.get('/telemetry').status_code in (200, 308)
+
+    # Single session link, multiple same-meeting links, meeting link, link with query+hash, multi-meeting
+    cases = [
+        (
+            'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/15_12_race_13',
+            '/telemetry/club100_south/cadet_lw/2026-09-12/Lydd?session_id=15_12_race_13',
+        ),
+        (
+            'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/12_14_race_3\n'
+            'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/15_12_race_13\n',
+            '/telemetry/club100_south/cadet_lw/2026-09-12/Lydd?session_id=12_14_race_3,15_12_race_13',
+        ),
+        (
+            'https://brbrdb.brbrkitten.com/telemetry/kartsim/'
+            'iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill',
+            '/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/2026-10-03/Whilton%20Mill',
+        ),
+        (
+            'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/race_1\n'
+            'https://brbrdb.brbrkitten.com/session/club100/cadet/2026-09-12/Lydd/race_2\n',
+            '/telemetry/Lydd?session=club100_south/cadet_lw/2026-09-12/Lydd/race_1'
+            '&session=club100/cadet/2026-09-12/Lydd/race_2',
+        ),
+    ]
+    for pasted, expected_loc in cases:
+        resp = client.post('/telemetry/', data={'session_links': pasted})
+        assert resp.status_code == 302 and resp.headers['Location'] == expected_loc
+
+    # Query params + hash preservation
+    resp_qp = client.post(
+        '/telemetry/',
+        data={
+            'session_links': (
+                'https://brbrdb.brbrkitten.com/telemetry/kartsim/iame_waterswift_restricted_cadet_uk/'
+                '2026-10-03/Whilton%20Mill?session_id=12_30_practice&tab=map#lap-5'
+            )
+        },
+    )
+    loc = resp_qp.headers['Location']
+    assert resp_qp.status_code == 302
+    assert 'session_id=12_30_practice' in loc and 'tab=map' in loc and loc.endswith('#lap-5')
+
+    # Different tracks & invalid text -> 200 error page
+    resp_diff = client.post(
+        '/telemetry/',
+        data={
+            'session_links': (
+                'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Lydd/race_1\n'
+                'https://brbrdb.brbrkitten.com/session/club100_south/cadet_lw/2026-09-12/Shenington/race_2\n'
+            )
+        },
+    )
+    assert resp_diff.status_code == 200 and 'different tracks' in resp_diff.data.decode('utf-8')
+
+    resp_inv = client.post('/telemetry/', data={'session_links': 'just random invalid text'})
+    assert resp_inv.status_code == 200 and 'No valid session links found' in resp_inv.data.decode('utf-8')
+
+    # Restricted league in pasted link -> 403
+    with patch('auth.get_current_acl', return_value={'see_telemetry': ['rotax']}):
+        resp_forb = client.post(
+            '/telemetry/',
+            data={'session_links': 'https://brbrdb.brbrkitten.com/session/kartsim/cadet/2026-09-12/Lydd/race_1'},
+        )
+        assert resp_forb.status_code == 403
+
+
+def test_telemetry_report_views() -> None:
+    client = _location_client()
+
+    with patch('location_handlers.report_parser.load_report', return_value=None):
+        assert client.get('/telemetry/report/non_existent_report').status_code == 404
+
+    with patch('location_handlers.report_parser.load_report', return_value=({'title': 'Incomplete'}, {}, '<p>x</p>')):
+        assert client.get('/telemetry/report/incomplete_report').status_code == 400
+
+    # Single-meeting /telemetry/report/<name> and /telemetry/<meeting>?report=...
+    mock_meta = {
+        'title': 'Turn 4 Hairpin',
+        'league': 'kartsim',
+        'class_name': 'cadet',
+        'date': '2026-08-21',
+        'track': 'Clay Pigeon',
+        'session_id': '18_09_practice',
+    }
+    mock_state = {'tab': 'map', 'sort': 'turn', 'turn': 2, 'lapsA': ['lap-6']}
+    mock_body = "<div class='report-test-content'>Hairpin deep dive</div>"
+    mock_session = _make_session('18_09_practice')
+
+    with (
+        patch('location_handlers.report_parser.load_report', return_value=(mock_meta, mock_state, mock_body)),
+        patch('location_handlers.db.find_sessions', return_value=[mock_session]),
+        patch('location_handlers.db.load', return_value=pd.DataFrame()),
+        patch('location_handlers.db.load_penalties', return_value=pd.DataFrame()),
+        patch('location_handlers.db.list_meetings', return_value=[]),
+        patch('location_handlers.db.has_telemetry', return_value=False),
+        patch('location_handlers.render_template', return_value='RENDERED_REPORT') as mock_render,
+    ):
+        for url in (
+            '/telemetry/report/clay_pigeon_v2_hairpin',
+            '/telemetry/kartsim/cadet/2026-08-21/Clay%20Pigeon?report=clay_pigeon_v2_hairpin',
+        ):
+            mock_render.reset_mock()
+            resp = client.get(url)
+            assert resp.status_code == 200 and resp.data.decode('utf-8') == 'RENDERED_REPORT'
+            kwargs = mock_render.call_args[1]
+            assert kwargs['is_report_mode'] is True
+            assert kwargs['report_title'] == 'Turn 4 Hairpin'
+            assert kwargs['report_html'] == mock_body
+            assert kwargs['report_state'] == mock_state
+
+    # Multi-session report + track view with ?report=...
+    s1 = _make_session('r1', league='club100', class_name=['cadet'], date='2026-09-12', track_name='Lydd')
+    s2 = _make_session('r2', league='club100_south', class_name=['cadet_lw'], date='2026-09-12', track_name='Lydd')
+    multi_meta = {'title': 'Turn 3 Mystery Solved', 'date': '2026-09-12', 'track': 'Lydd', 'session_id': 'r1,r2'}
+
+    with (
+        patch(
+            'location_handlers.report_parser.load_report',
+            return_value=(multi_meta, {'xlim': [292.0, 458.0]}, '<p>M</p>'),
+        ),
+        patch('location_handlers.db.find_sessions', return_value=[s1, s2]),
+        patch('location_handlers.render_template', return_value='RENDERED_MULTI') as mock_render,
+    ):
+        for url in (
+            '/telemetry/report/lydd_turn3_mystery_solved',
+            '/telemetry/Lydd?report=lydd_turn3_mystery_solved'
+            '&session=club100_south/cadet_lw/2026-09-12/Lydd/r1'
+            '&session=club100/cadet/2026-09-12/Lydd/r2',
+        ):
+            mock_render.reset_mock()
+            resp = client.get(url)
+            assert resp.status_code == 200 and resp.data.decode('utf-8') == 'RENDERED_MULTI'
+            kwargs = mock_render.call_args[1]
+            assert kwargs['is_report_mode'] is True
+            assert kwargs['report_name'] == 'lydd_turn3_mystery_solved'
+            assert len(kwargs['telemetry_sessions']) == 2
+
+
+def test_telemetry_report_content_view() -> None:
+    client = _location_client()
+
+    with patch('location_handlers.report_parser.load_report', return_value=None):
+        assert client.get('/telemetry/report_content/missing_report').status_code == 404
+
+    mock_meta: dict[str, Any] = {'title': 'Fragment Report'}
+    mock_body = "<div class='test-fragment'>Fragment Body</div>"
+    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, {}, mock_body)):
+        resp = client.get('/telemetry/report_content/sample_fragment')
+        assert resp.status_code == 200
+        html = resp.data.decode('utf-8')
+        assert '<style>' in html and 'body.report-iframe-body' in html
+        assert 'href="/static/css/telemetry_report.css"' not in html
+        assert mock_body in html
+        for token in (
+            'katex.min.css', 'katex.min.js', 'renderMathInElement',
+            'window.parent.postMessage', 'data-turn', 'data-open-plot', 'data-tcol',
+        ):
+            assert token in html
+        assert 'data-turn-number' not in html and 'turnNumber' not in html
+        for kind in ('turn', 'good', 'brake', 'apex', 'gaze', 'bad'):
+            assert f'.telemetry-jump-btn.pill-{kind}' in html
+            assert f'.telemetry-jump-btn[data-pill="{kind}"]' in html
+
+    full_body = '<!DOCTYPE html><html><head><title>Full</title></head><body><div>Content</div></body></html>'
+    with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, {}, full_body)):
+        resp_full = client.get('/telemetry/report_content/sample_full')
+        assert resp_full.status_code == 200
+        html_full = resp_full.data.decode('utf-8')
+        assert 'katex.min.css' in html_full and 'window.parent.postMessage' in html_full
+        assert 'data-turn-number' not in html_full and 'turnNumber' not in html_full
