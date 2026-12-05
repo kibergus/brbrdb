@@ -34,6 +34,19 @@ vi.mock('./url_sync.js', () => ({
     debouncedUpdateURL: vi.fn()
 }));
 
+const KARTSIM_BASE_COLUMNS = [
+    'Speed', 'Throttle', 'Brake', 'Steering Angle',
+    'RPS FL', 'GForceLon', 'Slide Pct FL', 'Tyre Load FL', 'Slip Angle Front', 'EEG'
+];
+
+function makeKartSimSession(extraColumns = []) {
+    return [{
+        session_id: 'ks_1',
+        columns: [...KARTSIM_BASE_COLUMNS, ...extraColumns],
+        laps: []
+    }];
+}
+
 function makeDomNode(tagName, idMap) {
     const el = {
         tagName: String(tagName || 'div').toUpperCase(),
@@ -65,36 +78,20 @@ function makeDomNode(tagName, idMap) {
         setAttribute(k, v) { this.attributes[k] = String(v); },
         getAttribute(k) { return this.attributes[k] ?? null; },
         removeAttribute(k) { delete this.attributes[k]; },
-        addEventListener(ev, fn) {
-            this.listeners[ev] = this.listeners[ev] || [];
-            this.listeners[ev].push(fn);
-        },
-        dispatchEvent(ev, payload = {}) {
-            const fns = this.listeners[ev] || [];
-            fns.forEach(fn => fn(payload));
-        },
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+        dispatchEvent(ev, payload = {}) { (this.listeners[ev] || []).forEach(fn => fn(payload)); },
         click() {
-            this.dispatchEvent('click', {
-                target: this,
-                stopPropagation: () => {},
-                preventDefault: () => {}
-            });
+            this.dispatchEvent('click', { target: this, stopPropagation: () => {}, preventDefault: () => {} });
         },
         appendChild(child) {
-            if (child.parentNode && child.parentNode !== this) {
-                child.remove();
-            }
+            if (child.parentNode && child.parentNode !== this) child.remove();
             child.parentNode = this;
-            if (!this.children.includes(child)) {
-                this.children.push(child);
-            }
+            if (!this.children.includes(child)) this.children.push(child);
             if (child.id && idMap) idMap.set(child.id, child);
             return child;
         },
         remove() {
-            if (this.id && idMap && idMap.get(this.id) === this) {
-                idMap.delete(this.id);
-            }
+            if (this.id && idMap && idMap.get(this.id) === this) idMap.delete(this.id);
             if (this.parentNode) {
                 const idx = this.parentNode.children.indexOf(this);
                 if (idx >= 0) this.parentNode.children.splice(idx, 1);
@@ -102,10 +99,8 @@ function makeDomNode(tagName, idMap) {
             }
         },
         contains(target) {
-            let cur = target;
-            while (cur) {
+            for (let cur = target; cur; cur = cur.parentNode) {
                 if (cur === this) return true;
-                cur = cur.parentNode;
             }
             return false;
         },
@@ -118,10 +113,9 @@ function makeDomNode(tagName, idMap) {
             return this.children.find(c => c.className === sel.replace(/^\./, '')) || null;
         },
         querySelectorAll(sel) {
-            if (sel === '.dynamic-plot-area') {
-                return this.children.filter(c => String(c.className).includes('dynamic-plot-area'));
-            }
-            return [];
+            return sel === '.dynamic-plot-area'
+                ? this.children.filter(c => String(c.className).includes('dynamic-plot-area'))
+                : [];
         },
         on: vi.fn()
     };
@@ -153,7 +147,6 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
         idMap.set('plot-content', plotContent);
         bodyEl.appendChild(plotContent);
 
-        // Populate static built-in buttons & plot areas matching templates/kartsim_meeting.html
         for (const g of BUILTIN_PLOT_GROUPS) {
             const btn = makeDomNode('button', idMap);
             btn.id = `tab-btn-${g.id}`;
@@ -183,10 +176,7 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
             getElementById: vi.fn((id) => idMap.get(id) || null),
             querySelector: vi.fn((sel) => (sel === '.plot-tabs' ? tabsContainer : null)),
             querySelectorAll: vi.fn(() => []),
-            addEventListener: vi.fn((ev, fn) => {
-                docListeners[ev] = docListeners[ev] || [];
-                docListeners[ev].push(fn);
-            })
+            addEventListener: vi.fn((ev, fn) => { (docListeners[ev] ||= []).push(fn); })
         });
 
         const plotlyMock = {
@@ -215,7 +205,8 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
         });
         vi.stubGlobal('fetch', vi.fn(async () => ({
             ok: true,
-            json: async () => ({ values: [] })
+            json: async () => ({ values: [] }),
+            arrayBuffer: async () => new ArrayBuffer(0)
         })));
         vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
         vi.stubGlobal('cancelAnimationFrame', vi.fn());
@@ -236,33 +227,25 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
     afterEach(() => {
         closePlotFolderPopover();
         vi.unstubAllGlobals();
+        state.customChannels = new Map();
+        state.customPlotGroups = new Map();
+        state.customPlotLayout = null;
+        state.customChannelPayloads = new Map();
+        state.activePlotChannels = new Set();
+        state.allSessionsData = [];
     });
 
     it('places Slip Angle top-level, collapses remaining KartSim tyre channels into Tyres, unwraps single ECG, groups ECG+EMG into Bio Sensors, and demotes G-Force/RPS/EEG into •••', () => {
-        // KartSim + Spiker:bit EEG (no ECG/EMG)
-        state.allSessionsData = [
-            {
-                session_id: 'ks_1',
-                columns: [
-                    'Speed', 'Throttle', 'Brake', 'Steering Angle',
-                    'RPS FL', 'GForceLon', 'GForceLat',
-                    'Slide Pct FL', 'Lat Patch Vel FL', 'Lat Force FL',
-                    'Tyre Load FL', 'Slip Angle Front', 'EEG'
-                ],
-                laps: []
-            }
-        ];
+        state.allSessionsData = makeKartSimSession(['GForceLat', 'Lat Patch Vel FL', 'Lat Force FL']);
 
         initPlotToolbar();
         updateTabAvailability();
 
-        const topSummary = tabsContainer.children.map(el => ({
+        expect(tabsContainer.children.map(el => ({
             tab: el.getAttribute('data-tab'),
             folder: el.getAttribute('data-folder'),
             text: el.textContent
-        }));
-
-        expect(topSummary).toEqual([
+        }))).toEqual([
             { tab: 'pedals', folder: null, text: 'Pedals' },
             { tab: 'steering', folder: null, text: 'Steering' },
             { tab: 'slip_angle', folder: null, text: 'Slip Angle' },
@@ -270,30 +253,16 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
             { tab: null, folder: 'more', text: '•••' }
         ]);
 
-        // Adding ECG alone unwraps Bio Sensors to a top-level ECG button
         state.allSessionsData[0].columns.push('ECG');
         updateTabAvailability();
-
         expect(tabsContainer.children.map(el => el.textContent)).toEqual([
-            'Pedals',
-            'Steering',
-            'Slip Angle',
-            'Tyres ▾',
-            'ECG',
-            '•••'
+            'Pedals', 'Steering', 'Slip Angle', 'Tyres ▾', 'ECG', '•••'
         ]);
 
-        // Adding EMG causes ECG + EMG to group into Bio Sensors ▾
         state.allSessionsData[0].columns.push('EMG');
         updateTabAvailability();
-
         expect(tabsContainer.children.map(el => el.textContent)).toEqual([
-            'Pedals',
-            'Steering',
-            'Slip Angle',
-            'Tyres ▾',
-            'Bio Sensors ▾',
-            '•••'
+            'Pedals', 'Steering', 'Slip Angle', 'Tyres ▾', 'Bio Sensors ▾', '•••'
         ]);
     });
 
@@ -311,7 +280,6 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
             { id: 'cognition', label: 'Cognition', folder: 'neuro', folder_label: 'EEG & Load', isCustom: true }
         ];
 
-        // 1. Mode A: no custom layout -> shorthand "neuro" folder + standalone "eog_blinks" placed at "*"
         const modeA = resolvePlotToolbar(available, null);
         expect(modeA.map(x => (x.type === 'tab' ? `tab:${x.id}` : `folder:${x.folder}(${x.items.map(i => i.id).join(',')})`))).toEqual([
             'tab:pedals',
@@ -323,66 +291,39 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
             'folder:more(gforce,eeg)'
         ]);
 
-        // Single item inside overflow:true never unwraps!
         const singleOverflow = resolvePlotToolbar([{ id: 'g_force', label: 'G-Force' }], null);
         expect(singleOverflow).toHaveLength(1);
-        expect(singleOverflow[0].type).toBe('folder');
-        expect(singleOverflow[0].folder).toBe('more');
+        expect(singleOverflow[0]).toMatchObject({ type: 'folder', folder: 'more' });
 
-        // 2. unwrap_single: false keeps a 1-item non-overflow folder wrapped
         const forcedSingleFolder = resolvePlotToolbar(
             [{ id: 'eeg_bands', label: 'EEG Bands' }],
             [{ folder: 'neuro', label: 'EEG & Load', unwrap_single: false, items: ['eeg_bands'] }]
         );
         expect(forcedSingleFolder).toHaveLength(1);
-        expect(forcedSingleFolder[0].type).toBe('folder');
-        expect(forcedSingleFolder[0].folder).toBe('neuro');
+        expect(forcedSingleFolder[0]).toMatchObject({ type: 'folder', folder: 'neuro' });
 
-        // 3. Mode B with "*" inside "more"
         const modeB = resolvePlotToolbar(available, [
             'pedals',
             'eog_blinks',
             { folder: 'neuro', label: 'EEG & Load', items: ['eeg_bands', 'cognition'] },
             { folder: 'more', label: '•••', overflow: true, items: ['gforce', 'eeg', '*'] }
         ]);
-        expect(modeB.map(x => (x.type === 'tab' ? x.id : x.folder))).toEqual([
-            'pedals',
-            'eog_blinks',
-            'neuro',
-            'more'
-        ]);
-        const moreIds = modeB[3].items.map(g => g.id);
-        expect(moreIds).toEqual(['gforce', 'eeg', 'steering', 'slip_angle', 'tyre_load', 'slide']);
+        expect(modeB.map(x => (x.type === 'tab' ? x.id : x.folder))).toEqual(['pedals', 'eog_blinks', 'neuro', 'more']);
+        expect(modeB[3].items.map(g => g.id)).toEqual(['gforce', 'eeg', 'steering', 'slip_angle', 'tyre_load', 'slide']);
 
-        // 4. Safety net: custom layout omits "*" and omits "more" -> zero dropped groups!
         const noWildcard = resolvePlotToolbar(available, ['pedals', 'eog_blinks']);
-        expect(noWildcard.map(x => (x.type === 'tab' ? x.id : x.folder))).toEqual([
-            'pedals',
-            'eog_blinks',
-            'more'
-        ]);
-        const rescuedIds = noWildcard[2].items.map(g => g.id);
-        expect(rescuedIds).toEqual([
+        expect(noWildcard.map(x => (x.type === 'tab' ? x.id : x.folder))).toEqual(['pedals', 'eog_blinks', 'more']);
+        expect(noWildcard[2].items.map(g => g.id)).toEqual([
             'steering', 'slip_angle', 'tyre_load', 'slide', 'eeg', 'gforce', 'eeg_bands', 'cognition'
         ]);
 
-        // 5. Alias normalization check
         expect(normalizePlotGroupId('g_force')).toBe('gforce');
         expect(normalizePlotGroupId('lat_force')).toBe('force');
         expect(normalizePlotGroupId('long_patch_vel')).toBe('patch_vel');
     });
 
     it('spills trailing tabs and folders into ••• on narrow ResizeObserver width and restores them when widened', () => {
-        state.allSessionsData = [
-            {
-                session_id: 'ks_1',
-                columns: [
-                    'Speed', 'Throttle', 'Brake', 'Steering Angle',
-                    'RPS FL', 'GForceLon', 'Slide Pct FL', 'Tyre Load FL', 'Slip Angle Front', 'EEG'
-                ],
-                laps: []
-            }
-        ];
+        state.allSessionsData = makeKartSimSession();
 
         initPlotToolbar();
         updateTabAvailability();
@@ -390,38 +331,25 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
             'Pedals', 'Steering', 'Slip Angle', 'Tyres ▾', '•••'
         ]);
 
-        // Shrink container via ResizeObserver so only Pedals + Steering + ••• fit
         tabsContainer.clientWidth = 240;
         expect(resizeObserverCallbacks.length).toBeGreaterThan(0);
         resizeObserverCallbacks[0]([{ contentRect: { width: 240 } }]);
+        expect(tabsContainer.children.map(c => c.textContent)).toEqual(['Pedals', 'Steering', '•••']);
 
-        const narrowLabels = tabsContainer.children.map(c => c.textContent);
-        expect(narrowLabels).toEqual(['Pedals', 'Steering', '•••']);
-
-        // Open ••• popover -> spilled Slip Angle + Tyres folder sub-section + divider + G-Force/RPS/EEG
-        const moreBtn = idMap.get('folder-btn-more');
-        moreBtn.click();
+        idMap.get('folder-btn-more').click();
         const popover = idMap.get('plot-folder-popover');
         expect(popover).toBeDefined();
+        expect(popover.children.filter(c => c.className === 'plot-folder-section-header').map(c => c.textContent)).toContain('Tyres');
+        expect(popover.children.filter(c => c.getAttribute('data-tab')).map(c => c.getAttribute('data-tab'))).toEqual([
+            'slip_angle', 'tyre_load', 'slide', 'gforce', 'rps', 'eeg'
+        ]);
 
-        const headerLabels = popover.children
-            .filter(c => c.className === 'plot-folder-section-header')
-            .map(c => c.textContent);
-        expect(headerLabels).toContain('Tyres');
-
-        const popoverItemIds = popover.children
-            .filter(c => c.getAttribute('data-tab'))
-            .map(c => c.getAttribute('data-tab'));
-        expect(popoverItemIds).toEqual(['slip_angle', 'tyre_load', 'slide', 'gforce', 'rps', 'eeg']);
-
-        // Widen container back to 900px -> Slip Angle and Tyres ▾ restore to top-level!
         tabsContainer.clientWidth = 900;
         resizeObserverCallbacks[0]([{ contentRect: { width: 900 } }]);
         expect(tabsContainer.children.map(c => c.textContent)).toEqual([
             'Pedals', 'Steering', 'Slip Angle', 'Tyres ▾', '•••'
         ]);
 
-        // Direct unit check on computeResponsiveToolbarItems
         const dummyResolved = resolvePlotToolbar([
             { id: 'pedals', label: 'Pedals' },
             { id: 'steering', label: 'Steering' }
@@ -431,16 +359,7 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
     });
 
     it('propagates active count badges (Tyres · 2 ▾, ••• · 2), supports multi-toggle without closing, clamps to viewport, and closes on Esc / outside click', () => {
-        state.allSessionsData = [
-            {
-                session_id: 'ks_1',
-                columns: [
-                    'Speed', 'Throttle', 'Brake', 'Steering Angle',
-                    'RPS FL', 'GForceLon', 'Slide Pct FL', 'Tyre Load FL', 'Slip Angle Front', 'EEG'
-                ],
-                laps: []
-            }
-        ];
+        state.allSessionsData = makeKartSimSession();
 
         initPlotToolbar();
         updateTabAvailability();
@@ -450,13 +369,10 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
         expect(tyresBtn.textContent).toBe('Tyres ▾');
         expect(tyresBtn.classList.contains('active')).toBe(false);
 
-        // Open Tyres popover and toggle 2 child plots in one visit
         tyresBtn.click();
-        let popover = idMap.get('plot-folder-popover');
-        expect(popover).toBeDefined();
+        expect(idMap.get('plot-folder-popover')).toBeDefined();
 
         idMap.get('folder-item-tyre_load').click();
-        // Popover stays open after first toggle!
         expect(idMap.get('plot-folder-popover')).toBeDefined();
         expect(state.activePlotChannels.has('tyre_load')).toBe(true);
         expect(idMap.get('plot-area-tyre_load').style.display).toBe('block');
@@ -469,21 +385,18 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
         expect(idMap.get('folder-item-tyre_load').getAttribute('aria-checked')).toBe('true');
         expect(idMap.get('folder-item-slide').getAttribute('aria-checked')).toBe('true');
 
-        // Pressing Escape closes the popover while keeping plots open
         (docListeners.keydown || []).forEach(fn => fn({ key: 'Escape' }));
         expect(document.getElementById('plot-folder-popover')).toBeNull();
         expect(tyresBtn.textContent).toBe('Tyres · 2 ▾');
 
-        // Position clamping near right edge on ••• button
         moreBtn._rect = { left: 980, right: 1020, top: 700, bottom: 732, width: 40, height: 32 };
         moreBtn.click();
-        popover = idMap.get('plot-folder-popover');
+        const popover = idMap.get('plot-folder-popover');
         expect(popover).toBeDefined();
         const leftPx = parseInt(popover.style.left, 10);
         expect(leftPx).toBeGreaterThanOrEqual(8);
         expect(leftPx).toBeLessThanOrEqual(1024 - 40);
 
-        // Toggle G-Force and EEG inside ••• -> badge becomes ••• · 2 with active underline
         idMap.get('folder-item-gforce').click();
         expect(moreBtn.textContent).toBe('••• · 1');
         expect(moreBtn.classList.contains('active')).toBe(true);
@@ -493,7 +406,6 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
         expect(moreBtn.textContent).toBe('••• · 2');
         expect(idMap.get('plot-area-eeg').style.display).toBe('block');
 
-        // Outside click closes the popover
         const outsideNode = makeDomNode('div', idMap);
         bodyEl.appendChild(outsideNode);
         (docListeners.click || []).forEach(fn => fn({ target: outsideNode }));
@@ -501,21 +413,11 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
     });
 
     it('hot-reloads Companion plot_groups/plot_layout while preserving open plots and supports programmatic handleReportTriggerAction', () => {
-        state.allSessionsData = [
-            {
-                session_id: 'ks_1',
-                columns: [
-                    'Speed', 'Throttle', 'Brake', 'Steering Angle',
-                    'RPS FL', 'GForceLon', 'Slide Pct FL', 'Tyre Load FL', 'Slip Angle Front', 'EEG'
-                ],
-                laps: []
-            }
-        ];
+        state.allSessionsData = makeKartSimSession();
 
         initPlotToolbar();
         updateTabAvailability();
 
-        // Programmatic activation via handleReportTriggerAction works for top-level, folder, and ••• plots
         handleReportTriggerAction({ plots: ['speed', 'slip_angle', 'tyre_load', 'g_force'] });
         expect(state.speedPlotVisible).toBe(true);
         expect(state.activePlotChannels.has('slip_angle')).toBe(true);
@@ -534,7 +436,6 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
         expect(state.activePlotChannels.has('tyre_load')).toBe(false);
         expect(idMap.get('folder-btn-tyres').textContent).toBe('Tyres · 1 ▾');
 
-        // Companion hot-reload with custom folder groups & custom layout preserves active plots!
         syncCustomChannelsManifest(
             [
                 { channel_id: 'eeg_alpha', label: 'Alpha', group: 'eeg_bands', mtime: 1 },
@@ -542,25 +443,9 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
                 { channel_id: 'blink_rate', label: 'Blinks', group: 'eog_blinks', mtime: 1 }
             ],
             [
-                {
-                    id: 'eog_blinks',
-                    label: 'EOG & Blinks',
-                    channels: [{ channel_id: 'blink_rate' }]
-                },
-                {
-                    id: 'eeg_bands',
-                    label: 'EEG Bands',
-                    folder: 'neuro',
-                    folder_label: 'EEG & Load',
-                    channels: [{ channel_id: 'eeg_alpha' }]
-                },
-                {
-                    id: 'cognition',
-                    label: 'Cognition',
-                    folder: 'neuro',
-                    folder_label: 'EEG & Load',
-                    channels: [{ channel_id: 'theta_beta' }]
-                }
+                { id: 'eog_blinks', label: 'EOG & Blinks', channels: [{ channel_id: 'blink_rate' }] },
+                { id: 'eeg_bands', label: 'EEG Bands', folder: 'neuro', folder_label: 'EEG & Load', channels: [{ channel_id: 'eeg_alpha' }] },
+                { id: 'cognition', label: 'Cognition', folder: 'neuro', folder_label: 'EEG & Load', channels: [{ channel_id: 'theta_beta' }] }
             ],
             [
                 'pedals',
@@ -573,27 +458,18 @@ describe('plot_toolbar.js 2-level toolbar organization & responsive overflow', (
             ]
         );
 
-        // Active plots ('slip_angle', 'slide', and 'gforce') remain open and reflected in badges after hot-reload
         expect(state.activePlotChannels.has('slip_angle')).toBe(true);
         expect(state.activePlotChannels.has('slide')).toBe(true);
         expect(state.activePlotChannels.has('gforce')).toBe(true);
         expect(tabsContainer.children.map(c => c.textContent)).toEqual([
-            'Pedals',
-            'Steering',
-            'Slip Angle',
-            'EOG & Blinks',
-            'EEG & Load ▾',
-            'Tyres · 1 ▾',
-            '••• · 1'
+            'Pedals', 'Steering', 'Slip Angle', 'EOG & Blinks', 'EEG & Load ▾', 'Tyres · 1 ▾', '••• · 1'
         ]);
 
-        // Programmatically open custom plot inside "EEG & Load ▾" folder
         handleReportTriggerAction({ openPlot: 'eeg_bands' });
         expect(state.activePlotChannels.has('eeg_bands')).toBe(true);
         expect(idMap.get('plot-area-eeg_bands').style.display).toBe('block');
         expect(idMap.get('folder-btn-neuro').textContent).toBe('EEG & Load · 1 ▾');
 
-        // Clearing custom study unmounts custom folder & deactivates custom group while keeping built-ins
         syncCustomChannelsManifest([], [], null);
         renderPlotToolbar();
         updateExpandablePlotsVisibility();

@@ -24,14 +24,15 @@ import {
     ensureCustomPlotGroupLoaded,
     customChannelFieldKey
 } from './custom_channels.js';
-import { loadedChannels, renderSingleChannelPlot } from './plots_sync.js';
+import { loadedChannels, renderSingleChannelPlot, isChannelAvailable } from './plots_sync.js';
+import { collectAvailablePlotGroups } from './plot_toolbar.js';
 
 vi.mock('./url_sync.js', () => ({
     debouncedUpdateURL: vi.fn()
 }));
 
 function makeElement(tagName, idMap) {
-    const el = {
+    return {
         tagName: String(tagName || 'div').toUpperCase(),
         id: '',
         className: '',
@@ -58,10 +59,7 @@ function makeElement(tagName, idMap) {
         },
         setAttribute(k, v) { this.attributes[k] = String(v); },
         getAttribute(k) { return this.attributes[k] ?? null; },
-        addEventListener(ev, fn) {
-            this.listeners[ev] = this.listeners[ev] || [];
-            this.listeners[ev].push(fn);
-        },
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
         appendChild(child) {
             child.parentNode = this;
             this.children.push(child);
@@ -69,9 +67,7 @@ function makeElement(tagName, idMap) {
             return child;
         },
         remove() {
-            if (this.id && idMap && idMap.get(this.id) === this) {
-                idMap.delete(this.id);
-            }
+            if (this.id && idMap && idMap.get(this.id) === this) idMap.delete(this.id);
             if (this.parentNode) {
                 const idx = this.parentNode.children.indexOf(this);
                 if (idx >= 0) this.parentNode.children.splice(idx, 1);
@@ -79,23 +75,34 @@ function makeElement(tagName, idMap) {
             }
         },
         querySelector(sel) {
-            if (sel === '.custom-plot-legend') {
-                return this.children.find(c => c.className === 'custom-plot-legend') || null;
-            }
-            return null;
+            return sel === '.custom-plot-legend'
+                ? (this.children.find(c => c.className === 'custom-plot-legend') || null)
+                : null;
         },
         querySelectorAll(sel) {
-            if (sel === '.dynamic-plot-tab') {
-                return this.children.filter(c => String(c.className).includes('dynamic-plot-tab'));
-            }
-            if (sel === '.dynamic-plot-area') {
-                return this.children.filter(c => String(c.className).includes('dynamic-plot-area'));
+            if (sel === '.dynamic-plot-tab' || sel === '.dynamic-plot-area') {
+                const cls = sel.slice(1);
+                return this.children.filter(c => String(c.className).includes(cls));
             }
             return [];
         },
         on: vi.fn()
     };
-    return el;
+}
+
+function resetCustomChannelState() {
+    loadedChannels.clear();
+    state.customChannels = new Map();
+    state.customPlotGroups = new Map();
+    state.customChannelPayloads = new Map();
+    state.customPlotLayout = null;
+    state.customPlotActiveComponents = {};
+    state.activePlotChannels = new Set();
+    state.deltaPlotVisible = false;
+    state.speedPlotVisible = false;
+    state.allSessionsData = [];
+    state.lapDataLookup = {};
+    state.groupSelectionsMap = { A: new Set(), B: new Set() };
 }
 
 describe('custom_channels.js & custom plot groups', () => {
@@ -107,7 +114,7 @@ describe('custom_channels.js & custom plot groups', () => {
     beforeEach(() => {
         idMap = new Map();
         plotlyReactCalls = [];
-        loadedChannels.clear();
+        resetCustomChannelState();
 
         tabsContainer = makeElement('div', idMap);
         tabsContainer.className = 'plot-tabs';
@@ -116,96 +123,70 @@ describe('custom_channels.js & custom plot groups', () => {
         plotContent.id = 'plot-content';
         idMap.set('plot-content', plotContent);
 
-        const headEl = makeElement('head', idMap);
-
         vi.stubGlobal('document', {
-            head: headEl,
+            head: makeElement('head', idMap),
             createElement: vi.fn((tag) => makeElement(tag, idMap)),
             getElementById: vi.fn((id) => idMap.get(id) || null),
             querySelector: vi.fn((sel) => (sel === '.plot-tabs' ? tabsContainer : null)),
-            querySelectorAll: vi.fn((sel) => {
-                if (sel === '.plot-tab[data-tab]') {
-                    return tabsContainer.children;
-                }
-                return [];
-            })
+            querySelectorAll: vi.fn((sel) => (sel === '.plot-tab[data-tab]' ? tabsContainer.children : []))
         });
 
         const plotlyMock = {
-            react: vi.fn((el, data, layout) => {
-                plotlyReactCalls.push({ el, data, layout });
-            }),
+            react: vi.fn((el, data, layout) => plotlyReactCalls.push({ el, data, layout })),
             purge: vi.fn(),
             relayout: vi.fn(),
             restyle: vi.fn(),
             Plots: { resize: vi.fn() }
         };
         vi.stubGlobal('Plotly', plotlyMock);
-        vi.stubGlobal('window', {
-            Plotly: plotlyMock,
-            location: { search: '' }
-        });
+        vi.stubGlobal('window', { Plotly: plotlyMock, location: { search: '' } });
         vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
         vi.stubGlobal('cancelAnimationFrame', vi.fn());
 
-        state.customChannels = new Map();
-        state.customPlotGroups = new Map();
-        state.customChannelPayloads = new Map();
-        state.customPlotActiveComponents = {};
-        state.activePlotChannels = new Set();
-        state.deltaPlotVisible = false;
-        state.speedPlotVisible = false;
         state.globalTelemetryXRange = [0, 100];
         state.trackData = { lap_length: 100, turns: [] };
-
-        const lap14Pts = [
-            { dist: 0, time: 10.0, speed: 60 },
-            { dist: 25, time: 11.5, speed: 65 },
-            { dist: 50, time: 13.0, speed: 70 },
-            { dist: 100, time: 16.0, speed: 80 }
-        ];
-        const lap18Pts = [
-            { dist: 0, time: 50.0, speed: 58 },
-            { dist: 50, time: 53.2, speed: 68 },
-            { dist: 100, time: 56.5, speed: 79 }
-        ];
-
-        state.allSessionsData = [
-            {
-                session_id: 'sess_1',
-                driver_name: 'kibergus',
-                columns: ['Speed', 'Throttle', 'Brake'],
-                laps: [
-                    { lap_num: 14, lap_time: '0:46.000' },
-                    { lap_num: 18, lap_time: '0:46.500' }
-                ]
-            }
-        ];
+        state.allSessionsData = [{
+            session_id: 'sess_1',
+            driver_name: 'kibergus',
+            columns: ['Speed', 'Throttle', 'Brake'],
+            laps: [
+                { lap_num: 14, lap_time: '0:46.000' },
+                { lap_num: 18, lap_time: '0:46.500' }
+            ]
+        }];
         state.lapDataLookup = {
             'sess_1-14': {
                 session_id: 'sess_1',
                 lap_num: 14,
                 lap_time: '0:46.000',
-                points: lap14Pts
+                points: [
+                    { dist: 0, time: 10.0, speed: 60 },
+                    { dist: 25, time: 11.5, speed: 65 },
+                    { dist: 50, time: 13.0, speed: 70 },
+                    { dist: 100, time: 16.0, speed: 80 }
+                ]
             },
             'sess_1-18': {
                 session_id: 'sess_1',
                 lap_num: 18,
                 lap_time: '0:46.500',
-                points: lap18Pts
+                points: [
+                    { dist: 0, time: 50.0, speed: 58 },
+                    { dist: 50, time: 53.2, speed: 68 },
+                    { dist: 100, time: 56.5, speed: 79 }
+                ]
             }
         };
         state.groups = ['A', 'B'];
         state.groupEnabled = { A: true, B: true };
         state.groupVisibilityMap = { A: true, B: true };
-        state.groupSelectionsMap = {
-            A: new Set(['sess_1-14']),
-            B: new Set(['sess_1-18'])
-        };
+        state.groupSelectionsMap = { A: new Set(['sess_1-14']), B: new Set(['sess_1-18']) };
     });
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        resetCustomChannelState();
     });
 
     it('interpolates distance-aligned and session-time-aligned series accurately', () => {
@@ -213,17 +194,14 @@ describe('custom_channels.js & custom plot groups', () => {
         expect(interpolateLinearSeries([0, 50, 100], [10, 20, 40], 75)).toBeCloseTo(30.0);
         expect(interpolateLinearSeries([10, 20], [5, 15], 5, 0)).toBeNull();
 
-        // Session-time-aligned series across entire session (omitting lap_num)
         applyCustomChannelPayloadToLaps({
             channel_id: 'heart_rate',
-            series: [
-                {
-                    session_id: 'sess_1',
-                    align: 'time',
-                    x: [10.0, 16.0, 50.0, 56.5],
-                    y: [150.0, 162.0, 165.0, 178.0]
-                }
-            ]
+            series: [{
+                session_id: 'sess_1',
+                align: 'time',
+                x: [10.0, 16.0, 50.0, 56.5],
+                y: [150.0, 162.0, 165.0, 178.0]
+            }]
         });
 
         const field = customChannelFieldKey('heart_rate');
@@ -263,67 +241,38 @@ describe('custom_channels.js & custom plot groups', () => {
         vi.stubGlobal('fetch', fetchMock);
 
         const manifestChannels = (mtime) => [
-            {
-                channel_id: 'eeg_alpha',
-                label: 'Alpha (8-13 Hz)',
-                unit: 'uV^2',
-                color: '#a855f7',
-                group: 'eeg_bands',
-                url: 'http://127.0.0.1:38472/files/study_eeg/channels/eeg.json',
-                mtime
-            },
-            {
-                channel_id: 'eeg_theta',
-                label: 'Theta (4-8 Hz)',
-                unit: 'uV^2',
-                color: '#06b6d4',
-                group: 'eeg_bands',
-                url: 'http://127.0.0.1:38472/files/study_eeg/channels/eeg.json',
-                mtime
-            }
+            { channel_id: 'eeg_alpha', label: 'Alpha (8-13 Hz)', unit: 'uV^2', color: '#a855f7', group: 'eeg_bands', url: 'http://127.0.0.1:38472/files/study_eeg/channels/eeg.json', mtime },
+            { channel_id: 'eeg_theta', label: 'Theta (4-8 Hz)', unit: 'uV^2', color: '#06b6d4', group: 'eeg_bands', url: 'http://127.0.0.1:38472/files/study_eeg/channels/eeg.json', mtime }
         ];
-        const manifestGroups = [
-            {
-                id: 'eeg_bands',
-                label: 'EEG Bands',
-                y_label: 'Band Power (uV^2)',
-                color_mode: 'channel',
-                channels: [
-                    { channel_id: 'eeg_alpha', label: 'Alpha (8-13 Hz)', unit: 'uV^2', color: '#a855f7' },
-                    { channel_id: 'eeg_theta', label: 'Theta (4-8 Hz)', unit: 'uV^2', color: '#06b6d4' }
-                ]
-            }
-        ];
+        const manifestGroups = [{
+            id: 'eeg_bands',
+            label: 'EEG Bands',
+            y_label: 'Band Power (uV^2)',
+            color_mode: 'channel',
+            channels: [
+                { channel_id: 'eeg_alpha', label: 'Alpha (8-13 Hz)', unit: 'uV^2', color: '#a855f7' },
+                { channel_id: 'eeg_theta', label: 'Theta (4-8 Hz)', unit: 'uV^2', color: '#06b6d4' }
+            ]
+        }];
 
         syncCustomChannelsManifest(manifestChannels(1.0), manifestGroups);
-
-        // Dynamic button and plot area mounted
-        expect(idMap.get('tab-btn-eeg_bands')).toBeDefined();
-        expect(idMap.get('tab-btn-eeg_bands').textContent).toBe('EEG Bands');
+        expect(idMap.get('tab-btn-eeg_bands')?.textContent).toBe('EEG Bands');
         expect(idMap.get('plot-area-eeg_bands')).toBeDefined();
 
-        // Load and render EEG Bands plot
         state.activePlotChannels.add('eeg_bands');
         await ensureCustomPlotGroupLoaded('eeg_bands');
         loadedChannels.add('eeg_bands');
         renderSingleChannelPlot('eeg_bands');
 
-        // Multi-channel file fetched only once for both channels
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(state.lapDataLookup['sess_1-14'].points[1][customChannelFieldKey('eeg_alpha')]).toBeCloseTo(15.0);
 
-        expect(plotlyReactCalls.length).toBeGreaterThan(0);
         const lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
-        // 2 laps (Group A solid, Group B dash) x 2 channels (Alpha, Theta) = 4 traces
         expect(lastCall.data).toHaveLength(4);
         expect(lastCall.layout.yaxis.title).toBe('Band Power (uV^2)');
+        expect(lastCall.data.filter(t => t.line.dash === 'solid')).toHaveLength(2);
+        expect(lastCall.data.filter(t => t.line.dash === 'dash')).toHaveLength(2);
 
-        const groupATraces = lastCall.data.filter(t => t.line.dash === 'solid');
-        const groupBTraces = lastCall.data.filter(t => t.line.dash === 'dash');
-        expect(groupATraces).toHaveLength(2);
-        expect(groupBTraces).toHaveLength(2);
-
-        // Updating mtime invalidates cache and reloads new values
         alphaPeak = 40.0;
         syncCustomChannelsManifest(manifestChannels(2.0), manifestGroups);
         expect(loadedChannels.has('eeg_bands')).toBe(false);
@@ -332,34 +281,25 @@ describe('custom_channels.js & custom plot groups', () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(state.lapDataLookup['sess_1-14'].points[1][customChannelFieldKey('eeg_alpha')]).toBeCloseTo(25.0);
 
-        // Switching to an empty study unmounts the EEG Bands tab and plot area cleanly
         syncCustomChannelsManifest([], []);
         expect(idMap.get('tab-btn-eeg_bands')).toBeUndefined();
         expect(idMap.get('plot-area-eeg_bands')).toBeUndefined();
         expect(state.activePlotChannels.has('eeg_bands')).toBe(false);
     });
 
-    it('supports native EEG/ECG/EMG columns, places EEG in •••, and cleanly restores static built-in #tab-btn-ecg after custom override unmount', async () => {
-        const { isChannelAvailable } = await import('./plots_sync.js');
-        const { collectAvailablePlotGroups } = await import('./plot_toolbar.js');
-
-        // Without EEG/ECG columns, built-in eeg and ecg are unavailable
+    it('supports native EEG/ECG/EMG columns, places EEG in •••, and cleanly restores static built-in #tab-btn-ecg after custom override unmount', () => {
         state.allSessionsData = [{ session_id: 'sess_1', columns: ['Speed', 'Throttle'], laps: [] }];
         expect(isChannelAvailable('eeg')).toBe(false);
         expect(isChannelAvailable('ecg')).toBe(false);
 
-        // With native EEG and ECG columns from Spiker:bit, both become available
-        state.allSessionsData = [
-            {
-                session_id: 'sess_1',
-                columns: ['Speed', 'Throttle', 'EEG', 'ECG'],
-                laps: [{ lap_num: 14, start_idx: 0, is_valid: true }]
-            }
-        ];
+        state.allSessionsData = [{
+            session_id: 'sess_1',
+            columns: ['Speed', 'Throttle', 'EEG', 'ECG'],
+            laps: [{ lap_num: 14, start_idx: 0, is_valid: true }]
+        }];
         expect(isChannelAvailable('eeg')).toBe(true);
         expect(isChannelAvailable('ecg')).toBe(true);
 
-        // Simulate static #tab-btn-ecg and #plot-area-ecg from kartsim_meeting.html
         const staticEcgBtn = document.createElement('button');
         staticEcgBtn.id = 'tab-btn-ecg';
         staticEcgBtn.className = 'plot-tab';
@@ -372,44 +312,20 @@ describe('custom_channels.js & custom plot groups', () => {
         staticEcgArea.className = 'plot-area';
         plotContent.appendChild(staticEcgArea);
 
-        // Mount custom overrides for both ecg (top-level unwrapped Bio Sensors) and eeg (inside •••)
         syncCustomChannelsManifest(
             [
-                {
-                    channel_id: 'ecg_hr',
-                    label: 'Heart Rate',
-                    unit: 'bpm',
-                    group: 'ecg',
-                    url: 'http://127.0.0.1:38472/files/study/channels/ecg.json',
-                    mtime: 1.0
-                },
-                {
-                    channel_id: 'eeg_alpha',
-                    label: 'Alpha',
-                    unit: 'uV^2',
-                    group: 'eeg',
-                    url: 'http://127.0.0.1:38472/files/study/channels/eeg.json',
-                    mtime: 1.0
-                }
+                { channel_id: 'ecg_hr', label: 'Heart Rate', unit: 'bpm', group: 'ecg', url: 'http://127.0.0.1:38472/files/study/channels/ecg.json', mtime: 1.0 },
+                { channel_id: 'eeg_alpha', label: 'Alpha', unit: 'uV^2', group: 'eeg', url: 'http://127.0.0.1:38472/files/study/channels/eeg.json', mtime: 1.0 }
             ],
             [
-                {
-                    id: 'ecg',
-                    label: 'Heart Rate (BPM)',
-                    channels: [{ channel_id: 'ecg_hr', label: 'Heart Rate' }]
-                },
-                {
-                    id: 'eeg',
-                    label: 'EEG Bands',
-                    channels: [{ channel_id: 'eeg_alpha', label: 'Alpha' }]
-                }
+                { id: 'ecg', label: 'Heart Rate (BPM)', channels: [{ channel_id: 'ecg_hr', label: 'Heart Rate' }] },
+                { id: 'eeg', label: 'EEG Bands', channels: [{ channel_id: 'eeg_alpha', label: 'Alpha' }] }
             ]
         );
         expect(staticEcgBtn.textContent).toBe('Heart Rate (BPM)');
         expect(idMap.get('folder-btn-more')).toBeDefined();
         expect(collectAvailablePlotGroups(tabsContainer).find(g => g.id === 'eeg')?.label).toBe('EEG Bands');
 
-        // Unmount custom study -> static #tab-btn-ecg stays in DOM, restores label "ECG", and native EEG stays in ••• with label "EEG"
         syncCustomChannelsManifest([], []);
         expect(idMap.get('tab-btn-ecg')).toBe(staticEcgBtn);
         expect(staticEcgBtn.textContent).toBe('ECG');
@@ -424,24 +340,9 @@ describe('custom_channels.js & custom plot groups', () => {
         const coachPts = [{ dist: 0, time: 0, speed: 65 }, { dist: 50, time: 2.8, speed: 75 }];
 
         state.allSessionsData = [
-            {
-                session_id: '18_16_practice',
-                csv_file: '18_16_practice_katia_guseinova.csv',
-                driver_name: 'Katia Guseinova',
-                laps: [{ lap_num: 13 }]
-            },
-            {
-                session_id: '18_43_practice_katia_guseinova',
-                csv_file: '18_43_practice_katia_guseinova.csv',
-                driver_name: 'Katia Guseinova',
-                laps: [{ lap_num: 36 }]
-            },
-            {
-                session_id: '18_43_practice_kartsim_coach_rs',
-                csv_file: '18_43_practice_kartsim_coach_rs.csv',
-                driver_name: 'KartSim Coach RS',
-                laps: [{ lap_num: 25 }]
-            }
+            { session_id: '18_16_practice', csv_file: '18_16_practice_katia_guseinova.csv', driver_name: 'Katia Guseinova', laps: [{ lap_num: 13 }] },
+            { session_id: '18_43_practice_katia_guseinova', csv_file: '18_43_practice_katia_guseinova.csv', driver_name: 'Katia Guseinova', laps: [{ lap_num: 36 }] },
+            { session_id: '18_43_practice_kartsim_coach_rs', csv_file: '18_43_practice_kartsim_coach_rs.csv', driver_name: 'KartSim Coach RS', laps: [{ lap_num: 25 }] }
         ];
         state.lapDataLookup = {
             '18_16_practice-13': { session_id: '18_16_practice', lap_num: 13, points: singlePts },
@@ -449,7 +350,6 @@ describe('custom_channels.js & custom plot groups', () => {
             '18_43_practice_kartsim_coach_rs-25': { session_id: '18_43_practice_kartsim_coach_rs', lap_num: 25, points: coachPts }
         };
 
-        // 1. Driver-suffixed session_id (with and without .csv) resolves bare single-driver session via csv_file
         applyCustomChannelPayloadToLaps({
             channel_id: 'brake_bar',
             series: [
@@ -463,7 +363,6 @@ describe('custom_channels.js & custom plot groups', () => {
         expect(katiaPts[0][fk]).toBeCloseTo(30, 5);
         expect(coachPts[0][fk]).toBeUndefined();
 
-        // 2. Bare session_id + driver must enforce driver as an AND condition on multiplayer sessions
         applyCustomChannelPayloadToLaps({
             channel_id: 'brake_bar',
             series: [
@@ -475,4 +374,3 @@ describe('custom_channels.js & custom plot groups', () => {
         expect(coachPts[0][fk]).toBeUndefined();
     });
 });
-

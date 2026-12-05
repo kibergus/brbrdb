@@ -16,42 +16,52 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { findSegmentIndex, getPointAtDistance, getPointsAtDistancesMonotonic, getSpeedAtDistance, precalculateLapData, getMinSpeedInRange, fetchTelemetryChannel } from './telemetry.js';
+import {
+    findSegmentIndex,
+    getPointAtDistance,
+    getPointsAtDistancesMonotonic,
+    precalculateLapData,
+    getMinSpeedInRange,
+    fetchTelemetryChannel
+} from './telemetry.js';
 import { getSteeringTicks, addTrace, renderSpeedPlot, renderDeltaPlot, renderSingleChannelPlot } from './plots_sync.js';
 import { state } from './state.js';
 
+function makeDeltaBuffer(blocks) {
+    const totalBytes = blocks.reduce((sum, b) => sum + 20 + b.deltas.length * 2, 0);
+    const buffer = new ArrayBuffer(totalBytes);
+    const view = new DataView(buffer);
+    let pos = 0;
+    for (const { offset, scale, deltas } of blocks) {
+        view.setFloat64(pos, offset, true);
+        view.setFloat64(pos + 8, scale, true);
+        view.setUint32(pos + 16, deltas.length, true);
+        new Int16Array(buffer, pos + 20, deltas.length).set(deltas);
+        pos += 20 + deltas.length * 2;
+    }
+    return buffer;
+}
+
 describe('telemetry.js', () => {
-    describe('findSegmentIndex', () => {
-        const points = [
-            { dist: 0 },
-            { dist: 10 },
-            { dist: 20 },
-            { dist: 30 }
-        ];
-
-        it('finds correct segment for middle value', () => {
-            expect(findSegmentIndex(points, 15)).toBe(1);
-        });
-
-        it('finds segment at start boundary', () => {
-            expect(findSegmentIndex(points, 0)).toBe(0);
-        });
-
-        it('finds segment at end boundary', () => {
-            expect(findSegmentIndex(points, 30)).toBe(2);
-        });
-
-        it('returns -1 for out of range value', () => {
-            expect(findSegmentIndex(points, 35)).toBe(-1);
-            expect(findSegmentIndex(points, -5)).toBe(-1);
-        });
-
-        it('handles empty points array', () => {
-            expect(findSegmentIndex([], 10)).toBe(-1);
-        });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        state.plotTraceVisibility = {};
+        state.allSessionsData = [];
+        state.lapDataLookup = {};
+        state.groupSelectionsMap = { A: new Set(), B: new Set() };
     });
 
-    describe('getPointAtDistance', () => {
+    it('finds segment indices for interior, boundaries, out-of-range, and empty arrays', () => {
+        const points = [{ dist: 0 }, { dist: 10 }, { dist: 20 }, { dist: 30 }];
+        expect(findSegmentIndex(points, 15)).toBe(1);
+        expect(findSegmentIndex(points, 0)).toBe(0);
+        expect(findSegmentIndex(points, 30)).toBe(2);
+        expect(findSegmentIndex(points, 35)).toBe(-1);
+        expect(findSegmentIndex(points, -5)).toBe(-1);
+        expect(findSegmentIndex([], 10)).toBe(-1);
+    });
+
+    it('interpolates single and monotonic distances and clamps out-of-range inputs', () => {
         const lap = {
             points: [
                 { dist: 0, speed: 50, time: 0 },
@@ -60,111 +70,55 @@ describe('telemetry.js', () => {
             ]
         };
 
-        it('interpolates values correctly', () => {
-            const p = getPointAtDistance(lap, 5);
-            expect(p.speed).toBe(60);
-            expect(p.time).toBe(0.5);
-        });
+        expect(getPointAtDistance(lap, 5)).toMatchObject({ speed: 60, time: 0.5 });
+        expect(getPointAtDistance(lap, 10)).toMatchObject({ speed: 70, time: 1 });
+        expect(getPointAtDistance(lap, -5)).toMatchObject({ dist: 0, speed: 50 });
+        expect(getPointAtDistance(lap, 25)).toMatchObject({ dist: 20, speed: 90 });
 
-        it('returns exact point if distance matches', () => {
-            const p = getPointAtDistance(lap, 10);
-            expect(p.speed).toBe(70);
-            expect(p.time).toBe(1);
-        });
+        const mono = getPointsAtDistancesMonotonic(lap, [5, 10, 15], ['speed', 'time']);
+        expect(mono).toHaveLength(3);
+        expect(mono[0]).toMatchObject({ speed: 60, time: 0.5 });
+        expect(mono[1]).toMatchObject({ speed: 70, time: 1 });
+        expect(mono[2]).toMatchObject({ speed: 80, time: 1.5 });
 
-        it('handles distance below range', () => {
-            const p = getPointAtDistance(lap, -5);
-            expect(p.dist).toBe(0);
-            expect(p.speed).toBe(50);
-        });
-
-        it('handles distance above range', () => {
-            const p = getPointAtDistance(lap, 25);
-            expect(p.dist).toBe(20);
-            expect(p.speed).toBe(90);
-        });
+        const clamped = getPointsAtDistancesMonotonic(lap, [-5, 25], ['speed']);
+        expect(clamped.map(p => p.speed)).toEqual([50, 90]);
+        expect(getPointsAtDistancesMonotonic({ points: [] }, [5])).toEqual([]);
     });
 
-    describe('getPointsAtDistancesMonotonic', () => {
-        const lap = {
+    it('precalculates braking onsets (>5 threshold) and forward/central/backward acceleration', () => {
+        const brakeLap = {
             points: [
-                { dist: 0, speed: 50, time: 0 },
-                { dist: 10, speed: 70, time: 1 },
-                { dist: 20, speed: 90, time: 2 }
+                { dist: 0, brake: 0 },
+                { dist: 10, brake: 10 },
+                { dist: 20, brake: 20 },
+                { dist: 30, brake: 0 },
+                { dist: 40, brake: 60 }
             ]
         };
+        precalculateLapData(brakeLap);
+        expect(brakeLap.brakingPoints).toEqual([10, 40]);
 
-        it('interpolates multiple monotonic points correctly', () => {
-            const results = getPointsAtDistancesMonotonic(lap, [5, 10, 15], ['speed', 'time']);
-            expect(results.length).toBe(3);
-            expect(results[0].speed).toBe(60);
-            expect(results[0].time).toBe(0.5);
-            expect(results[1].speed).toBe(70);
-            expect(results[1].time).toBe(1);
-            expect(results[2].speed).toBe(80);
-            expect(results[2].time).toBe(1.5);
-        });
+        const subThresholdLap = {
+            points: [{ dist: 0, brake: 0 }, { dist: 10, brake: 4 }, { dist: 20, brake: 3 }]
+        };
+        precalculateLapData(subThresholdLap);
+        expect(subThresholdLap.brakingPoints).toEqual([]);
 
-        it('handles boundary and out of range inputs', () => {
-            const results = getPointsAtDistancesMonotonic(lap, [-5, 25], ['speed']);
-            expect(results.length).toBe(2);
-            expect(results[0].speed).toBe(50);
-            expect(results[1].speed).toBe(90);
-        });
-
-        it('returns empty array for empty inputs', () => {
-            expect(getPointsAtDistancesMonotonic({ points: [] }, [5])).toEqual([]);
-        });
+        const accelLap = {
+            points: [
+                { time: 0, speed: 36 },
+                { time: 1, speed: 72 },
+                { time: 2, speed: 108 }
+            ]
+        };
+        precalculateLapData(accelLap);
+        expect(accelLap.points[0].acceleration).toBeCloseTo(10);
+        expect(accelLap.points[1].acceleration).toBeCloseTo(10);
+        expect(accelLap.points[2].acceleration).toBeCloseTo(10);
     });
 
-    describe('precalculateLapData', () => {
-        it('identifies braking points', () => {
-            const lap = {
-                points: [
-                    { dist: 0, brake: 0 },
-                    { dist: 10, brake: 10 }, // onset
-                    { dist: 20, brake: 20 },
-                    { dist: 30, brake: 0 },
-                    { dist: 40, brake: 60 } // onset
-                ]
-            };
-            precalculateLapData(lap);
-            expect(lap.brakingPoints).toEqual([10, 40]);
-        });
-
-        it('ignores brake values <= 5', () => {
-            const lap = {
-                points: [
-                    { dist: 0, brake: 0 },
-                    { dist: 10, brake: 4 },
-                    { dist: 20, brake: 3 }
-                ]
-            };
-            precalculateLapData(lap);
-            expect(lap.brakingPoints).toEqual([]);
-        });
-
-        it('calculates acceleration correctly for all points', () => {
-            // Speeds: 36 km/h (10 m/s), 72 km/h (20 m/s), 108 km/h (30 m/s)
-            // Times: 0s, 1s, 2s
-            const lap = {
-                points: [
-                    { time: 0, speed: 36 },
-                    { time: 1, speed: 72 },
-                    { time: 2, speed: 108 }
-                ]
-            };
-            precalculateLapData(lap);
-            // Point 0 (forward diff): (20 - 10) / 1 = 10 m/s^2
-            expect(lap.points[0].acceleration).toBeCloseTo(10);
-            // Point 1 (central diff): (30 - 10) / 2 = 10 m/s^2
-            expect(lap.points[1].acceleration).toBeCloseTo(10);
-            // Point 2 (backward diff): (30 - 20) / 1 = 10 m/s^2
-            expect(lap.points[2].acceleration).toBeCloseTo(10);
-        });
-    });
-
-    describe('getMinSpeedInRange', () => {
+    it('computes minimum speed in normal, fallbackApex, wrap-around, and empty ranges', () => {
         const lap = {
             points: [
                 { dist: 0, speed: 80 },
@@ -176,204 +130,80 @@ describe('telemetry.js', () => {
             ]
         };
 
-        it('finds minimum speed in a normal range', () => {
-            expect(getMinSpeedInRange(lap, 15, 45)).toBe(60);
-        });
-
-        it('returns null if start/end parameters are missing and no fallback is given', () => {
-            expect(getMinSpeedInRange(lap, null, null)).toBeNull();
-        });
-
-        it('uses fallback apex when start/end are missing', () => {
-            // fallbackApex = 30. range is [5, 55], which covers points at 10, 20, 30, 40, 50
-            expect(getMinSpeedInRange(lap, null, null, 30)).toBe(60);
-        });
-
-        it('handles wrap-around corners (start > end)', () => {
-            // start = 40, end = 15. covers points at 40, 50, 0, 10.
-            // speeds: 70, 85, 80, 75. min is 70.
-            expect(getMinSpeedInRange(lap, 40, 15)).toBe(70);
-        });
-
-        it('handles empty points or invalid lap data', () => {
-            expect(getMinSpeedInRange({ points: [] }, 0, 50)).toBeNull();
-            expect(getMinSpeedInRange({}, 0, 50)).toBeNull();
-        });
+        expect(getMinSpeedInRange(lap, 15, 45)).toBe(60);
+        expect(getMinSpeedInRange(lap, null, null)).toBeNull();
+        expect(getMinSpeedInRange(lap, null, null, 30)).toBe(60);
+        expect(getMinSpeedInRange(lap, 40, 15)).toBe(70);
+        expect(getMinSpeedInRange({ points: [] }, 0, 50)).toBeNull();
+        expect(getMinSpeedInRange({}, 0, 50)).toBeNull();
     });
 
-    describe('fetchTelemetryChannel', () => {
-        beforeEach(() => {
-            global.window = {
-                location: { origin: 'http://localhost' },
-                KART_CONFIG: { getTrackPointsUrl: 'http://localhost/api/telemetry' }
-            };
+    it('fetches and decodes single-block, multi-block, short, and csv_file-parameterized binary channels', async () => {
+        vi.stubGlobal('window', {
+            location: { origin: 'http://localhost' },
+            KART_CONFIG: { getTrackPointsUrl: 'http://localhost/api/telemetry' }
         });
 
-        afterEach(() => {
-            delete global.window;
-        });
+        const singleBuf = makeDeltaBuffer([{ offset: 10.5, scale: 0.02, deltas: [100, -50, -32768, 20] }]);
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, arrayBuffer: () => Promise.resolve(singleBuf) }));
+        expect(await fetchTelemetryChannel('session1', 'Speed')).toEqual([12.5, 11.5, null, 11.9]);
 
-        it('fetches and decodes single-block binary channel data correctly', async () => {
-            const offset = 10.5;
-            const scale = 0.02;
-            const deltas = new Int16Array([100, -50, -32768, 20]);
+        const multiBuf = makeDeltaBuffer([
+            { offset: 36000.0, scale: 0.0001, deltas: [0, 100, 100] },
+            { offset: 36600.5, scale: 0.0005, deltas: [0, -32768, 20] }
+        ]);
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, arrayBuffer: () => Promise.resolve(multiBuf) }));
+        const multiRes = await fetchTelemetryChannel('session1', 'Time');
+        expect(multiRes).toHaveLength(6);
+        expect(multiRes[0]).toBeCloseTo(36000.0, 6);
+        expect(multiRes[1]).toBeCloseTo(36000.01, 6);
+        expect(multiRes[2]).toBeCloseTo(36000.02, 6);
+        expect(multiRes[3]).toBeCloseTo(36600.5, 6);
+        expect(multiRes[4]).toBeNull();
+        expect(multiRes[5]).toBeCloseTo(36600.51, 6);
 
-            const buffer = new ArrayBuffer(20 + deltas.byteLength);
-            const view = new DataView(buffer);
-            view.setFloat64(0, offset, true);
-            view.setFloat64(8, scale, true);
-            view.setUint32(16, deltas.length, true);
-            const deltaDest = new Int16Array(buffer, 20, deltas.length);
-            deltaDest.set(deltas);
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(16)) }));
+        expect(await fetchTelemetryChannel('session1', 'Speed')).toEqual([]);
 
-            global.fetch = vi.fn().mockResolvedValue({
-                ok: true,
-                arrayBuffer: () => Promise.resolve(buffer)
-            });
-
-            const result = await fetchTelemetryChannel('session1', 'Speed');
-            expect(result).toEqual([12.5, 11.5, null, 11.9]);
-        });
-
-        it('fetches and decodes multi-block binary channel data with large step jumps', async () => {
-            // Block 1: offset=36000.0, scale=0.0001, deltas=[0, 100, 100] -> [36000.0, 36000.01, 36000.02]
-            // Block 2 (after pit pause): offset=36600.5, scale=0.0005, deltas=[0, -32768, 20] -> [36600.5, null, 36600.51]
-            const d1 = new Int16Array([0, 100, 100]);
-            const d2 = new Int16Array([0, -32768, 20]);
-            const b1Len = 20 + d1.byteLength;
-            const b2Len = 20 + d2.byteLength;
-            const buffer = new ArrayBuffer(b1Len + b2Len);
-            const view = new DataView(buffer);
-
-            view.setFloat64(0, 36000.0, true);
-            view.setFloat64(8, 0.0001, true);
-            view.setUint32(16, d1.length, true);
-            new Int16Array(buffer, 20, d1.length).set(d1);
-
-            view.setFloat64(b1Len, 36600.5, true);
-            view.setFloat64(b1Len + 8, 0.0005, true);
-            view.setUint32(b1Len + 16, d2.length, true);
-            new Int16Array(buffer, b1Len + 20, d2.length).set(d2);
-
-            global.fetch = vi.fn().mockResolvedValue({
-                ok: true,
-                arrayBuffer: () => Promise.resolve(buffer)
-            });
-
-            const result = await fetchTelemetryChannel('session1', 'Time');
-            expect(result.length).toBe(6);
-            expect(result[0]).toBeCloseTo(36000.0, 6);
-            expect(result[1]).toBeCloseTo(36000.01, 6);
-            expect(result[2]).toBeCloseTo(36000.02, 6);
-            expect(result[3]).toBeCloseTo(36600.5, 6);
-            expect(result[4]).toBeNull();
-            expect(result[5]).toBeCloseTo(36600.51, 6);
-        });
-
-        it('returns empty array if arrayBuffer is too short', async () => {
-            const buffer = new ArrayBuffer(16);
-            global.fetch = vi.fn().mockResolvedValue({
-                ok: true,
-                arrayBuffer: () => Promise.resolve(buffer)
-            });
-
-            const result = await fetchTelemetryChannel('session1', 'Speed');
-            expect(result).toEqual([]);
-        });
-
-        it('includes csv_file in query parameters when passed', async () => {
-            const buffer = new ArrayBuffer(0);
-            global.fetch = vi.fn().mockResolvedValue({
-                ok: true,
-                arrayBuffer: () => Promise.resolve(buffer)
-            });
-
-            await fetchTelemetryChannel('session1', 'Speed', 'session1_driver.csv');
-            expect(global.fetch).toHaveBeenCalled();
-            const calledUrl = global.fetch.mock.calls[0][0];
-            expect(calledUrl).toContain('csv_file=session1_driver.csv');
-            expect(calledUrl).toContain('session_id=session1');
-        });
+        const fetchSpy = vi.fn().mockResolvedValue({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) });
+        vi.stubGlobal('fetch', fetchSpy);
+        await fetchTelemetryChannel('session1', 'Speed', 'session1_driver.csv');
+        expect(fetchSpy.mock.calls[0][0]).toContain('csv_file=session1_driver.csv');
+        expect(fetchSpy.mock.calls[0][0]).toContain('session_id=session1');
     });
 
-    describe('getSteeringTicks', () => {
-        it('formats negative ticks with R and positive ticks with L using absolute values', () => {
-            const { tickvals, ticktext } = getSteeringTicks(-30, 30);
-            expect(tickvals).toEqual([-30, -20, -10, 0, 10, 20, 30]);
-            expect(ticktext).toEqual(['30 R', '20 R', '10 R', '0', '10 L', '20 L', '30 L']);
+    it('re-exports getSteeringTicks and preserves addTrace legendonly visibility across Group B suffix', () => {
+        expect(getSteeringTicks(-30, 30)).toEqual({
+            tickvals: [-30, -20, -10, 0, 10, 20, 30],
+            ticktext: ['30 R', '20 R', '10 R', '0', '10 L', '20 L', '30 L']
         });
+        const asym = getSteeringTicks(-15, 45);
+        expect(asym.ticktext[asym.tickvals.indexOf(-20)]).toBe('20 R');
+        expect(asym.ticktext[asym.tickvals.indexOf(0)]).toBe('0');
+        expect(asym.ticktext[asym.tickvals.indexOf(50)]).toBe('50 L');
+        expect(getSteeringTicks(Infinity, -Infinity).ticktext).toEqual(expect.arrayContaining(['0', '45 R', '45 L']));
 
-        it('handles asymmetric bounds and step selection correctly', () => {
-            const { tickvals, ticktext } = getSteeringTicks(-15, 45);
-            expect(tickvals.includes(0)).toBe(true);
-            expect(tickvals.includes(-20)).toBe(true);
-            expect(tickvals.includes(50)).toBe(true);
-            const idxNeg = tickvals.indexOf(-20);
-            const idxZero = tickvals.indexOf(0);
-            const idxPos = tickvals.indexOf(50);
-            expect(ticktext[idxNeg]).toBe('20 R');
-            expect(ticktext[idxZero]).toBe('0');
-            expect(ticktext[idxPos]).toBe('50 L');
-        });
-
-        it('handles non-finite inputs with default range', () => {
-            const { tickvals, ticktext } = getSteeringTicks(Infinity, -Infinity);
-            expect(tickvals.length).toBeGreaterThan(0);
-            expect(ticktext).toContain('0');
-            expect(ticktext).toContain('45 R');
-            expect(ticktext).toContain('45 L');
-        });
-    });
-
-    describe('addTrace visibility preservation', () => {
         const lap = {
             id: 'lap1',
             lap_num: 1,
-            points: [
-                { dist: 0, sp_fl: 5, sp_rl: 2 },
-                { dist: 10, sp_fl: 6, sp_rl: 3 }
-            ]
+            points: [{ dist: 0, sp_fl: 5, sp_rl: 2 }, { dist: 10, sp_fl: 6, sp_rl: 3 }]
         };
+        state.currentActivePlotTab = 'slide';
 
-        beforeEach(() => {
-            state.plotTraceVisibility = {};
-            state.currentActivePlotTab = 'slide';
-        });
+        state.plotTraceVisibility = {};
+        const dDefault = [];
+        addTrace(dDefault, lap, 'sp_fl', 'blue', 2, 'solid', 'FL');
+        expect(dDefault[0].visible).toBe(true);
 
-        it('defaults trace visibility to true when not configured', () => {
-            const data = [];
-            addTrace(data, lap, 'sp_fl', 'blue', 2, 'solid', 'FL');
-            expect(data.length).toBe(1);
-            expect(data[0].visible).toBe(true);
-        });
-
-        it('applies legendonly visibility when configured in state.plotTraceVisibility', () => {
-            state.plotTraceVisibility = {
-                slide: {
-                    FL: 'legendonly',
-                    RL: true
-                }
-            };
-            const data = [];
-            addTrace(data, lap, 'sp_fl', 'blue', 2, 'solid', 'FL');
-            addTrace(data, lap, 'sp_rl', 'red', 2, 'solid', 'RL');
-            expect(data[0].visible).toBe('legendonly');
-            expect(data[1].visible).toBe(true);
-        });
-
-        it('strips Group B suffix (B) to match base trace visibility', () => {
-            state.plotTraceVisibility = {
-                slide: {
-                    FL: 'legendonly'
-                }
-            };
-            const data = [];
-            addTrace(data, lap, 'sp_fl', 'blue', 1.5, 'dash', 'FL (B)');
-            expect(data[0].visible).toBe('legendonly');
-        });
+        state.plotTraceVisibility = { slide: { FL: 'legendonly', RL: true } };
+        const dConfigured = [];
+        addTrace(dConfigured, lap, 'sp_fl', 'blue', 2, 'solid', 'FL');
+        addTrace(dConfigured, lap, 'sp_rl', 'red', 2, 'solid', 'RL');
+        addTrace(dConfigured, lap, 'sp_fl', 'blue', 1.5, 'dash', 'FL (B)');
+        expect(dConfigured.map(t => t.visible)).toEqual(['legendonly', true, 'legendonly']);
     });
 
-    describe('renderSpeedPlot and renderDeltaPlot group visibility and styling', () => {
+    describe('renderSpeedPlot and renderDeltaPlot group visibility and heatmap switching', () => {
         let speedEl;
         let deltaEl;
         let mockNewPlot;
@@ -384,33 +214,19 @@ describe('telemetry.js', () => {
             lapId: 'lapA1',
             lap_num: 1,
             lap_time: '1:00.000',
-            points: [
-                { dist: 0, speed: 60, time: 0 },
-                { dist: 100, speed: 70, time: 5 },
-                { dist: 200, speed: 80, time: 10 }
-            ]
+            points: [{ dist: 0, speed: 60, time: 0 }, { dist: 100, speed: 70, time: 5 }, { dist: 200, speed: 80, time: 10 }]
         };
-
         const lapA2 = {
             lapId: 'lapA2',
             lap_num: 2,
             lap_time: '1:01.000',
-            points: [
-                { dist: 0, speed: 58, time: 0 },
-                { dist: 100, speed: 68, time: 5.2 },
-                { dist: 200, speed: 78, time: 10.3 }
-            ]
+            points: [{ dist: 0, speed: 58, time: 0 }, { dist: 100, speed: 68, time: 5.2 }, { dist: 200, speed: 78, time: 10.3 }]
         };
-
         const lapB1 = {
             lapId: 'lapB1',
             lap_num: 3,
             lap_time: '1:02.000',
-            points: [
-                { dist: 0, speed: 55, time: 0 },
-                { dist: 100, speed: 65, time: 5.5 },
-                { dist: 200, speed: 75, time: 10.8 }
-            ]
+            points: [{ dist: 0, speed: 55, time: 0 }, { dist: 100, speed: 65, time: 5.5 }, { dist: 200, speed: 75, time: 10.8 }]
         };
 
         beforeEach(() => {
@@ -429,28 +245,14 @@ describe('telemetry.js', () => {
             mockNewPlot = vi.fn().mockResolvedValue(speedEl);
             mockReact = vi.fn();
             mockPurge = vi.fn();
-            global.Plotly = {
-                newPlot: mockNewPlot,
-                react: mockReact,
-                purge: mockPurge
-            };
+            vi.stubGlobal('Plotly', { newPlot: mockNewPlot, react: mockReact, purge: mockPurge });
 
             state.activeTab = 'map';
-            state.groupSelectionsMap = {
-                A: new Set(['lapA1', 'lapA2']),
-                B: new Set(['lapB1'])
-            };
-            state.groupSelectionsStats = {
-                A: new Set(),
-                B: new Set()
-            };
+            state.groupSelectionsMap = { A: new Set(['lapA1', 'lapA2']), B: new Set(['lapB1']) };
+            state.groupSelectionsStats = { A: new Set(), B: new Set() };
             state.groupASelection = state.groupSelectionsMap.A;
             state.groupBSelection = state.groupSelectionsMap.B;
-            state.lapDataLookup = {
-                lapA1,
-                lapA2,
-                lapB1
-            };
+            state.lapDataLookup = { lapA1, lapA2, lapB1 };
             state.fastestGroupALap = lapA1;
             state.fastestGroupALapId = 'lapA1';
             state.fastestSelectedLap = lapA1;
@@ -463,110 +265,68 @@ describe('telemetry.js', () => {
             state.sortMode = 'lap';
         });
 
-        afterEach(() => {
-            delete global.Plotly;
-            vi.unstubAllGlobals();
-        });
-
-        it('renderSpeedPlot renders Group A in orange and Group B in blue with solid lines', () => {
+        it('renderSpeedPlot styles Group A/B traces and respects groupAVisibleMap/groupBVisibleMap flags', () => {
             renderSpeedPlot();
-            expect(mockNewPlot).toHaveBeenCalled();
-            const data = mockNewPlot.mock.calls[0][1];
-            expect(data.length).toBe(3);
-
-            // Group A traces (orange, width 2)
-            const traceA1 = data.find(t => t.name === 'Lap 1');
-            const traceA2 = data.find(t => t.name === 'Lap 2');
-            expect(traceA1).toBeDefined();
-            expect(traceA1.line.color).toContain('251, 146, 60');
-            expect(traceA1.line.width).toBe(2);
-
-            expect(traceA2).toBeDefined();
-            expect(traceA2.line.color).toContain('251, 146, 60');
-
-            // Group B trace (blue, width 2, dash: 'solid')
-            const traceB1 = data.find(t => t.name === 'Lap 3 (B)');
-            expect(traceB1).toBeDefined();
+            const bothData = mockNewPlot.mock.calls[0][1];
+            expect(bothData).toHaveLength(3);
+            expect(bothData.find(t => t.name === 'Lap 1').line.color).toContain('251, 146, 60');
+            expect(bothData.find(t => t.name === 'Lap 1').line.width).toBe(2);
+            expect(bothData.find(t => t.name === 'Lap 2').line.color).toContain('251, 146, 60');
+            const traceB1 = bothData.find(t => t.name === 'Lap 3 (B)');
+            expect(traceB1.line).toMatchObject({ width: 2, dash: 'solid' });
             expect(traceB1.line.color).toContain('56, 189, 248');
-            expect(traceB1.line.width).toBe(2);
-            expect(traceB1.line.dash).toBe('solid');
+            expect(state.bottomPlotIndices['plot-area-speed'].lapA1).toBeDefined();
+            expect(state.bottomPlotIndices['plot-area-speed'].lapB1).toBeDefined();
 
-            // Check indices recorded for both groups
-            expect(state.bottomPlotIndices['plot-area-speed']['lapA1']).toBeDefined();
-            expect(state.bottomPlotIndices['plot-area-speed']['lapB1']).toBeDefined();
-        });
-
-        it('renderSpeedPlot hides Group B when groupBVisibleMap is false', () => {
+            mockNewPlot.mockClear();
+            state.speedPlotInitialized = false;
             state.groupBVisibleMap = false;
             renderSpeedPlot();
-            expect(mockNewPlot).toHaveBeenCalled();
-            const data = mockNewPlot.mock.calls[0][1];
-            expect(data.length).toBe(2);
-            expect(data.some(t => t.name.includes('(B)'))).toBe(false);
-        });
+            expect(mockNewPlot.mock.calls[0][1]).toHaveLength(2);
+            expect(mockNewPlot.mock.calls[0][1].some(t => t.name.includes('(B)'))).toBe(false);
 
-        it('renderSpeedPlot hides Group A when groupAVisibleMap is false', () => {
+            mockNewPlot.mockClear();
+            state.speedPlotInitialized = false;
+            state.groupBVisibleMap = true;
             state.groupAVisibleMap = false;
             renderSpeedPlot();
-            expect(mockNewPlot).toHaveBeenCalled();
-            const data = mockNewPlot.mock.calls[0][1];
-            expect(data.length).toBe(1);
-            expect(data[0].name).toBe('Lap 3 (B)');
-            expect(data[0].line.color).toContain('56, 189, 248');
-        });
+            expect(mockNewPlot.mock.calls[0][1].map(t => t.name)).toEqual(['Lap 3 (B)']);
 
-        it('renderSpeedPlot purges when both groups are hidden', () => {
-            state.groupAVisibleMap = false;
+            mockNewPlot.mockClear();
+            state.speedPlotInitialized = false;
             state.groupBVisibleMap = false;
             renderSpeedPlot();
             expect(mockPurge).toHaveBeenCalledWith(speedEl);
             expect(mockNewPlot).not.toHaveBeenCalled();
         });
 
-        it('renderDeltaPlot renders Group A in orange and Group B in blue relative to reference lap', () => {
+        it('renderDeltaPlot styles Group A/B relative to ref lap and respects group visibility flags', () => {
             renderDeltaPlot();
-            expect(mockNewPlot).toHaveBeenCalled();
-            const data = mockNewPlot.mock.calls[0][1];
-            // lapA1 is refLap, so delta traces are lapA2 and lapB1
-            expect(data.length).toBe(2);
-
-            const traceA2 = data.find(t => t.name === 'Lap 2');
-            expect(traceA2).toBeDefined();
-            expect(traceA2.line.color).toContain('251, 146, 60');
-            expect(traceA2.line.width).toBe(2);
-
-            const traceB1 = data.find(t => t.name === 'Lap 3 (B)');
-            expect(traceB1).toBeDefined();
+            const bothData = mockNewPlot.mock.calls[0][1];
+            expect(bothData).toHaveLength(2);
+            expect(bothData.find(t => t.name === 'Lap 2').line.color).toContain('251, 146, 60');
+            expect(bothData.find(t => t.name === 'Lap 2').line.width).toBe(2);
+            const traceB1 = bothData.find(t => t.name === 'Lap 3 (B)');
+            expect(traceB1.line).toMatchObject({ width: 2, dash: 'solid' });
             expect(traceB1.line.color).toContain('56, 189, 248');
-            expect(traceB1.line.width).toBe(2);
-            expect(traceB1.line.dash).toBe('solid');
+            expect(state.bottomPlotIndices['plot-area-delta'].lapA2).toBeDefined();
+            expect(state.bottomPlotIndices['plot-area-delta'].lapB1).toBeDefined();
 
-            // Check indices recorded for both groups
-            expect(state.bottomPlotIndices['plot-area-delta']['lapA2']).toBeDefined();
-            expect(state.bottomPlotIndices['plot-area-delta']['lapB1']).toBeDefined();
-        });
-
-        it('renderDeltaPlot hides Group B when groupBVisibleMap is false', () => {
+            mockNewPlot.mockClear();
+            state.deltaPlotInitialized = false;
             state.groupBVisibleMap = false;
             renderDeltaPlot();
-            expect(mockNewPlot).toHaveBeenCalled();
-            const data = mockNewPlot.mock.calls[0][1];
-            expect(data.length).toBe(1);
-            expect(data[0].name).toBe('Lap 2');
-        });
+            expect(mockNewPlot.mock.calls[0][1].map(t => t.name)).toEqual(['Lap 2']);
 
-        it('renderDeltaPlot hides Group A when groupAVisibleMap is false and only plots Group B against ref lap', () => {
+            mockNewPlot.mockClear();
+            state.deltaPlotInitialized = false;
+            state.groupBVisibleMap = true;
             state.groupAVisibleMap = false;
             renderDeltaPlot();
-            expect(mockNewPlot).toHaveBeenCalled();
-            const data = mockNewPlot.mock.calls[0][1];
-            expect(data.length).toBe(1);
-            expect(data[0].name).toBe('Lap 3 (B)');
-            expect(data[0].line.color).toContain('56, 189, 248');
-        });
+            expect(mockNewPlot.mock.calls[0][1].map(t => t.name)).toEqual(['Lap 3 (B)']);
 
-        it('renderDeltaPlot purges when both groups are hidden', () => {
-            state.groupAVisibleMap = false;
+            mockNewPlot.mockClear();
+            state.deltaPlotInitialized = false;
             state.groupBVisibleMap = false;
             renderDeltaPlot();
             expect(mockPurge).toHaveBeenCalledWith(deltaEl);
@@ -596,15 +356,13 @@ describe('telemetry.js', () => {
 
             state.allSessionsData = [{ session_id: 's1', columns: ['speed', 'throttle', 'brake'] }];
             state.lapDataLookup = {};
-            for (let k = 1; k <= 12; k++) {
-                state.lapDataLookup[`lap${k}`] = mkLap(k, k - 1);
-            }
+            for (let k = 1; k <= 12; k++) state.lapDataLookup[`lap${k}`] = mkLap(k, k - 1);
             state.fastestGroupALap = state.lapDataLookup.lap1;
             state.fastestGroupALapId = 'lap1';
             state.fastestSelectedLap = state.lapDataLookup.lap1;
             state.fastestSelectedLapId = 'lap1';
 
-            // Case 1: Group A has 4 laps, Group B has 4 laps (both <= 4) -> all individual line traces, even though total = 8
+            // Case 1: both <= 4 (8 total) -> all individual line traces
             state.groupSelectionsMap = {
                 A: new Set(['lap1', 'lap2', 'lap3', 'lap4']),
                 B: new Set(['lap5', 'lap6', 'lap7', 'lap8'])
@@ -615,14 +373,12 @@ describe('telemetry.js', () => {
             renderSpeedPlot();
             renderDeltaPlot();
             renderSingleChannelPlot('pedals');
-
             expect(speedEl._heatmapState).toBeUndefined();
             expect(deltaEl._heatmapState).toBeUndefined();
             expect(pedalsEl._heatmapState).toBeUndefined();
-            // 8 laps * 2 channels (Throttle + Brake) = 16 line traces
-            expect(mockReact.mock.calls[0][1].length).toBe(16);
+            expect(mockReact.mock.calls[0][1]).toHaveLength(16);
 
-            // Case 2: Hybrid — Group A has 2 laps (<= 4, lines) and Group B has 6 laps (>= 5, heatmap)
+            // Case 2: Hybrid — Group A <= 4 (lines), Group B >= 5 (heatmap)
             state.groupSelectionsMap = {
                 A: new Set(['lap1', 'lap2']),
                 B: new Set(['lap5', 'lap6', 'lap7', 'lap8', 'lap9', 'lap10'])
@@ -635,38 +391,25 @@ describe('telemetry.js', () => {
             renderDeltaPlot();
             renderSingleChannelPlot('pedals');
 
-            // Speed: 2 individual orange traces for Group A + 1 sky-blue heatmap series (6 laps) for Group B
-            const speedDataHybrid = mockReact.mock.calls[0][1];
-            expect(speedDataHybrid.length).toBe(2);
-            expect(speedDataHybrid.map(t => t.name)).toEqual(['Lap 1', 'Lap 2']);
-            expect(speedEl._heatmapState).toBeDefined();
-            expect(speedEl._heatmapState.series.length).toBe(1);
+            expect(mockReact.mock.calls[0][1].map(t => t.name)).toEqual(['Lap 1', 'Lap 2']);
+            expect(speedEl._heatmapState.series).toHaveLength(1);
             expect(speedEl._heatmapState.series[0].label).toBe('Speed (B)');
-            expect(speedEl._heatmapState.series[0].curves.length).toBe(6);
+            expect(speedEl._heatmapState.series[0].curves).toHaveLength(6);
 
-            // Delta: 1 individual orange trace (Lap 2 vs Lap 1 ref) for Group A + 1 sky-blue heatmap series (6 laps) for Group B
-            const deltaDataHybrid = mockReact.mock.calls[1][1];
-            expect(deltaDataHybrid.length).toBe(1);
-            expect(deltaDataHybrid[0].name).toBe('Lap 2');
-            expect(deltaEl._heatmapState).toBeDefined();
-            expect(deltaEl._heatmapState.series.length).toBe(1);
+            expect(mockReact.mock.calls[1][1].map(t => t.name)).toEqual(['Lap 2']);
+            expect(deltaEl._heatmapState.series).toHaveLength(1);
             expect(deltaEl._heatmapState.series[0].label).toBe('Δt (B)');
-            expect(deltaEl._heatmapState.series[0].curves.length).toBe(6);
+            expect(deltaEl._heatmapState.series[0].curves).toHaveLength(6);
 
-            // Pedals: 4 individual traces for Group A (2 laps * 2 channels) + 2 heatmap series (Throttle (B), Brake (B)) for Group B
-            const pedalsDataHybrid = mockReact.mock.calls[2][1];
-            expect(pedalsDataHybrid.length).toBe(4);
-            expect(pedalsEl._heatmapState).toBeDefined();
-            expect(pedalsEl._heatmapState.series.length).toBe(2);
-            expect(pedalsEl._heatmapState.series[0].label).toBe('Throttle (B)');
-            expect(pedalsEl._heatmapState.series[0].rgb).toEqual([34, 197, 94]);
-            expect(pedalsEl._heatmapState.series[0].curves.length).toBe(6);
+            expect(mockReact.mock.calls[2][1]).toHaveLength(4);
+            expect(pedalsEl._heatmapState.series).toHaveLength(2);
+            expect(pedalsEl._heatmapState.series[0]).toMatchObject({ label: 'Throttle (B)', rgb: [34, 197, 94] });
+            expect(pedalsEl._heatmapState.series[0].curves).toHaveLength(6);
             expect(pedalsEl._heatmapState.series[0].maxBrightness).toBeCloseTo(0.72, 2);
-            expect(pedalsEl._heatmapState.series[1].label).toBe('Brake (B)');
-            expect(pedalsEl._heatmapState.series[1].rgb).toEqual([239, 68, 68]);
-            expect(pedalsEl._heatmapState.series[1].curves.length).toBe(6);
+            expect(pedalsEl._heatmapState.series[1]).toMatchObject({ label: 'Brake (B)', rgb: [239, 68, 68] });
+            expect(pedalsEl._heatmapState.series[1].curves).toHaveLength(6);
 
-            // Case 3: Both Group A (5 laps) and Group B (6 laps) have >= 5 laps -> both render as heatmaps
+            // Case 3: Both Group A (5 laps) and Group B (6 laps) >= 5 -> both heatmaps
             state.groupSelectionsMap = {
                 A: new Set(['lap1', 'lap2', 'lap3', 'lap4', 'lap11']),
                 B: new Set(['lap5', 'lap6', 'lap7', 'lap8', 'lap9', 'lap10'])
@@ -679,17 +422,13 @@ describe('telemetry.js', () => {
             renderDeltaPlot();
             renderSingleChannelPlot('pedals');
 
-            expect(speedEl._heatmapState.series.length).toBe(2);
-            expect(speedEl._heatmapState.series[0].curves.length).toBe(5);
-            expect(speedEl._heatmapState.series[1].curves.length).toBe(6);
-            expect(deltaEl._heatmapState.series.length).toBe(2);
-            expect(deltaEl._heatmapState.series[0].curves.length).toBe(5);
-            expect(deltaEl._heatmapState.series[1].curves.length).toBe(6);
-            expect(pedalsEl._heatmapState.series.length).toBe(2);
+            expect(speedEl._heatmapState.series.map(s => s.curves.length)).toEqual([5, 6]);
+            expect(deltaEl._heatmapState.series.map(s => s.curves.length)).toEqual([5, 6]);
+            expect(pedalsEl._heatmapState.series).toHaveLength(2);
             expect(pedalsEl._heatmapState.series[0].label).toBe('Throttle');
-            expect(pedalsEl._heatmapState.series[0].curves.length).toBe(11);
+            expect(pedalsEl._heatmapState.series[0].curves).toHaveLength(11);
 
-            // Case 4: Dropping both groups back to <= 4 laps clears heatmap state cleanly
+            // Case 4: Dropping back <= 4 clears heatmap state cleanly
             state.groupSelectionsMap = {
                 A: new Set(['lap1', 'lap2']),
                 B: new Set(['lap5', 'lap6', 'lap7'])
@@ -700,11 +439,9 @@ describe('telemetry.js', () => {
             renderSpeedPlot();
             renderDeltaPlot();
             renderSingleChannelPlot('pedals');
-
             expect(speedEl._heatmapState).toBeUndefined();
             expect(deltaEl._heatmapState).toBeUndefined();
             expect(pedalsEl._heatmapState).toBeUndefined();
         });
     });
 });
-
