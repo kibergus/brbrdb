@@ -99,6 +99,7 @@ export function interpCurveAt(xs, ys, x) {
     }
     const x0 = xs[lo];
     const x1 = xs[hi];
+    if (ys[lo] === null || ys[lo] === undefined || ys[hi] === null || ys[hi] === undefined) return null;
     const y0 = Number(ys[lo]);
     const y1 = Number(ys[hi]);
     if (Number.isNaN(y0) || Number.isNaN(y1)) return null;

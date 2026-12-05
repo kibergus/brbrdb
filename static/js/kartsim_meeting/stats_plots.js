@@ -47,12 +47,18 @@ function attachTurnClickHandlers(gd) {
       if (target && typeof target.closest === 'function') {
         const tickEl = target.closest('.xtick, .xtick text, .xtick tspan, .xaxislayer-above text, .xaxislayer-above g');
         if (tickEl) {
-          const text = tickEl.textContent || '';
+          const firstTspan = typeof tickEl.querySelector === 'function' ? tickEl.querySelector('tspan') : null;
+          const text = ((firstTspan ? firstTspan.textContent : tickEl.textContent) || '').trim();
+          let bestLen = -1;
           for (let i = 0; i < turns.length; i++) {
             const name = turns[i].name || `Turn ${i + 1}`;
-            if (text.startsWith(name) || text.includes(name)) {
+            if (text === name) {
               foundIdx = i;
               break;
+            }
+            if ((text.startsWith(name) || text.includes(name)) && name.length > bestLen) {
+              foundIdx = i;
+              bestLen = name.length;
             }
           }
 

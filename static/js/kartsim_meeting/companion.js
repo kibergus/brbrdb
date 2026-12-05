@@ -42,22 +42,44 @@ export function isCompanionMode(search = undefined) {
            params.has('ws_port');
 }
 
-function deriveHttpBaseFromWsUrl(wsUrl, fallbackPort = '38472') {
-    if (typeof wsUrl === 'string' && wsUrl.trim()) {
-        try {
-            const parsed = new URL(wsUrl);
-            const proto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
-            return `${proto}//${parsed.host}`;
-        } catch {
-            // Fall back to port-based URL
+function isLoopbackHost(hostname) {
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
+}
+
+function sanitizeLoopbackPort(rawPort, fallback = '38472') {
+    const str = String(rawPort || '').trim();
+    if (!/^\d+$/.test(str)) return fallback;
+    const num = Number(str);
+    return num >= 1 && num <= 65535 ? str : fallback;
+}
+
+function sanitizeLoopbackUrl(rawUrl, allowedProtocols) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+    try {
+        const parsed = new URL(rawUrl.trim());
+        if (!allowedProtocols.includes(parsed.protocol) || !isLoopbackHost(parsed.hostname)) {
+            return null;
         }
+        return parsed.toString();
+    } catch {
+        return null;
     }
-    return `http://127.0.0.1:${fallbackPort || '38472'}`;
+}
+
+function deriveHttpBaseFromWsUrl(wsUrl, fallbackPort = '38472') {
+    const validWsUrl = sanitizeLoopbackUrl(wsUrl, ['ws:', 'wss:']);
+    if (validWsUrl) {
+        const parsed = new URL(validWsUrl);
+        const proto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+        return `${proto}//${parsed.host}`;
+    }
+    return `http://127.0.0.1:${sanitizeLoopbackPort(fallbackPort)}`;
 }
 
 function resolveCompanionHttpBase() {
-    if (typeof state.companionHttpBase === 'string' && state.companionHttpBase.trim()) {
-        return state.companionHttpBase.trim().replace(/\/+$/, '');
+    const validHttpBase = sanitizeLoopbackUrl(state.companionHttpBase, ['http:', 'https:']);
+    if (validHttpBase) {
+        return validHttpBase.replace(/\/+$/, '');
     }
     if (isCompanionMode()) {
         const rawSearch = (typeof window !== 'undefined' && window.location && typeof window.location.search === 'string')
@@ -168,8 +190,9 @@ export async function switchWorkspaceStudy(studyId) {
 export function handleCompanionCommand(data) {
     if (!data || typeof data !== 'object') return;
 
-    if (data.httpBase && typeof data.httpBase === 'string') {
-        state.companionHttpBase = data.httpBase.replace(/\/+$/, '');
+    const validHttpBase = sanitizeLoopbackUrl(data.httpBase, ['http:', 'https:']);
+    if (validHttpBase) {
+        state.companionHttpBase = validHttpBase.replace(/\/+$/, '');
     }
 
     const msgType = typeof data.type === 'string' ? data.type : '';
@@ -221,13 +244,22 @@ export function initCompanionControl() {
         collapseSidePanel(false);
     }
 
-    const wsPort = params.get('ws_port') || '38472';
-    const wsUrl = params.get('ws_url') || `ws://127.0.0.1:${wsPort}/ws`;
-    state.companionHttpBase = deriveHttpBaseFromWsUrl(params.get('ws_url'), wsPort);
+    const wsPort = sanitizeLoopbackPort(params.get('ws_port'));
+    const wsUrl = sanitizeLoopbackUrl(params.get('ws_url'), ['ws:', 'wss:']) || `ws://127.0.0.1:${wsPort}/ws`;
+    state.companionHttpBase = deriveHttpBaseFromWsUrl(wsUrl, wsPort);
 
     let ws = null;
     let reconnectTimeout = null;
     let isDestroyed = false;
+
+    function scheduleReconnect() {
+        if (isDestroyed) return;
+        if (reconnectTimeout) {
+            clearTimeout(reconnectTimeout);
+            reconnectTimeout = null;
+        }
+        reconnectTimeout = setTimeout(connect, 3000);
+    }
 
     function connect() {
         if (isDestroyed) return;
@@ -248,9 +280,7 @@ export function initCompanionControl() {
             };
 
             ws.onclose = () => {
-                if (!isDestroyed) {
-                    reconnectTimeout = setTimeout(connect, 3000);
-                }
+                scheduleReconnect();
             };
 
             ws.onerror = () => {
@@ -265,9 +295,7 @@ export function initCompanionControl() {
             };
         } catch (e) {
             console.warn('[Companion] WebSocket init failed:', e);
-            if (!isDestroyed) {
-                reconnectTimeout = setTimeout(connect, 3000);
-            }
+            scheduleReconnect();
         }
     }
 

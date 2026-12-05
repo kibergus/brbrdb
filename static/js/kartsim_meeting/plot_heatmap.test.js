@@ -48,6 +48,8 @@ describe('plot_heatmap.js', () => {
         expect(interpCurveAt([0, 10, 20], [100, 120, 160], 15)).toBeCloseTo(140);
         expect(interpCurveAt([0, 10, 20], [100, 120, 160], 25)).toBeNull();
         expect(interpCurveAt([0, 10], [100, NaN], 5)).toBeNull();
+        expect(interpCurveAt([0, 10], [100, null], 5)).toBeNull();
+        expect(interpCurveAt([0, 10], [null, 100], 5)).toBeNull();
 
         expect(computeSeriesXBinBounds([])).toBeNull();
         const binBounds = computeSeriesXBinBounds([

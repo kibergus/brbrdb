@@ -25,12 +25,17 @@ import {
     renderStatsPlots
 } from './stats_plots.js';
 import { state } from './state.js';
+import { selectTurnAndSwitchToMap } from './lap_selection.js';
 
 vi.mock('plotly.js-dist-min', () => ({
     default: {
         react: vi.fn(),
         Plots: { resize: vi.fn() }
     }
+}));
+
+vi.mock('./lap_selection.js', () => ({
+    selectTurnAndSwitchToMap: vi.fn()
 }));
 
 describe('stats_plots.js', () => {
@@ -181,5 +186,53 @@ describe('stats_plots.js', () => {
         expect([mockLoading.style.display, mockNoData.style.display, mockContainer.style.display]).toEqual([
             'none', 'block', 'none'
         ]);
+    });
+
+    it('matches exact or first-tspan turn names before substrings when clicking turn labels', () => {
+        let clickHandler = null;
+        const mockContainer = {
+            id: 'stats-plot-turn-gaps',
+            addEventListener: vi.fn((ev, cb) => {
+                if (ev === 'click') clickHandler = cb;
+            })
+        };
+        global.Plotly = { react: vi.fn(), Plots: { resize: vi.fn() } };
+        vi.stubGlobal('document', {
+            getElementById: (id) => (id === 'stats-plot-turn-gaps' ? mockContainer : null)
+        });
+
+        state.trackData = {
+            turns: Array.from({ length: 10 }, (_, i) => ({
+                name: `Turn ${i + 1}`,
+                start: i * 100,
+                end: i * 100 + 50
+            }))
+        };
+        renderTurnGapsPlot([
+            { group: 'A', is_valid: true, turn_times: Array(10).fill(10.0), lapId: 'l1', lap_num: 1 }
+        ]);
+        expect(clickHandler).toBeTypeOf('function');
+
+        selectTurnAndSwitchToMap.mockClear();
+        clickHandler({
+            target: {
+                closest: () => ({
+                    textContent: 'Turn 10',
+                    querySelector: () => null
+                })
+            }
+        });
+        expect(selectTurnAndSwitchToMap).toHaveBeenCalledWith(9);
+
+        selectTurnAndSwitchToMap.mockClear();
+        clickHandler({
+            target: {
+                closest: () => ({
+                    textContent: 'Turn 10.12 s',
+                    querySelector: () => ({ textContent: 'Turn 1' })
+                })
+            }
+        });
+        expect(selectTurnAndSwitchToMap).toHaveBeenCalledWith(0);
     });
 });

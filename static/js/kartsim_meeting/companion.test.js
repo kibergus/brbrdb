@@ -96,7 +96,8 @@ describe('companion.js', () => {
         for (const [search, expectedUrl] of [
             ['?ws=1', 'ws://127.0.0.1:38472/ws'],
             ['?companion=1&ws_port=49152', 'ws://127.0.0.1:49152/ws'],
-            ['?ws_url=ws://localhost:9000/custom', 'ws://localhost:9000/custom']
+            ['?ws_url=ws://localhost:9000/custom', 'ws://localhost:9000/custom'],
+            ['?ws_url=ws://evil.example/ws&ws_port=99999', 'ws://127.0.0.1:38472/ws']
         ]) {
             const ctl = (() => {
                 stubSearch(search);
@@ -122,6 +123,7 @@ describe('companion.js', () => {
         socket.onmessage({ data: JSON.stringify(payload) });
         expect(lapSelection.handleReportTriggerAction).toHaveBeenCalledWith(payload);
 
+        createdSockets[0].onclose();
         createdSockets[0].onclose();
         vi.advanceTimersByTime(3000);
         expect(createdSockets).toHaveLength(2);
@@ -193,9 +195,14 @@ describe('companion.js', () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
 
         state.companionHttpBase = null;
-        stubSearch('?companion=1&tab=map');
-        const manifest = await refreshWorkspaceManifest();
-        expect(manifest).not.toBeNull();
+        handleCompanionCommand({
+            type: 'workspace_sync',
+            httpBase: 'https://evil.example',
+            study: '2026-04-12_buckmore_eeg',
+            activeOverlays: []
+        });
+        await Promise.resolve();
+        expect(fetchMock).toHaveBeenCalledTimes(3);
         expect(fetchMock.mock.calls[2][0]).toContain('http://127.0.0.1:38472/api/workspace/manifest');
     });
 
