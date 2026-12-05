@@ -13,12 +13,20 @@
 # limitations under the License.
 # ==============================================================================
 
+"""Integration and unit tests for gallery navigation, media serving, and helpers."""
+
+from collections.abc import Iterator
+import io
 import json
 import os
-from typing import Generator, Any
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
-import pytest
+
+from PIL import Image as PILImage
 import psycopg2
+import pytest
+
 import app
 import database
 import gallery_handlers
@@ -26,26 +34,25 @@ from gallery_handlers import _sort_albums_chronologically
 import race_db
 from race_db import RaceMetadata
 
+REMOTE_ENV: dict[str, str] = {'REMOTE_ADDR': '192.168.1.100'}
+LOCAL_ENV: dict[str, str] = {'REMOTE_ADDR': '127.0.0.1'}
+
 
 @pytest.fixture
-def populated_db_conn(ephemeral_postgres: dict) -> Generator:
-    # Close old database connection if any
+def populated_db_conn(ephemeral_postgres: dict[str, Any]) -> Iterator[None]:
     try:
         database.db.close()
     except Exception:
         pass
 
     testdata_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'testdata', 'race_db'))
-    # Initialize a new RaceDB pointing to the ephemeral database
     new_db = race_db.RaceDB(base_dir=testdata_dir, db_config=ephemeral_postgres)
     database.db = new_db
     app.db = new_db
     gallery_handlers.db = new_db
 
-    # Connect to insert mock meetings/photos/videos to check list logic
     conn = psycopg2.connect(**ephemeral_postgres)
     with conn.cursor() as cur:
-        # Testdata has bar/2026_05_24_radiator_springs in piston_cup league
         cur.execute("""
             INSERT INTO photos (meeting_id, filename, taken_at, album)
             VALUES ('bar/2026_05_24_radiator_springs', 'photo1.jpg', '2026-05-24 10:00:00+00', 'album1')
@@ -54,8 +61,6 @@ def populated_db_conn(ephemeral_postgres: dict) -> Generator:
             INSERT INTO videos (meeting_id, filename, start_time, end_time)
             VALUES ('bar/2026_05_24_radiator_springs', 'video1.mp4', '2026-05-24 10:00:00+00', '2026-05-24 10:10:00+00')
         """)
-
-        # Mock meeting in 'rotax'
         cur.execute("""
             INSERT INTO meetings (id, league, meeting_name, meeting_dir, date, track_name)
             VALUES ('mock_rotax_meeting', 'rotax', 'Rotax Meeting 1', 'mock_rotax_meeting', '2026-03-15', 'Llandow')
@@ -64,8 +69,6 @@ def populated_db_conn(ephemeral_postgres: dict) -> Generator:
             INSERT INTO photos (meeting_id, filename, taken_at, album)
             VALUES ('mock_rotax_meeting', 'photo2.jpg', '2026-03-15 11:00:00+00', 'album2')
         """)
-
-        # Mock meeting in 'kartsim'
         cur.execute("""
             INSERT INTO meetings (id, league, meeting_name, meeting_dir, date, track_name)
             VALUES (
@@ -82,365 +85,230 @@ def populated_db_conn(ephemeral_postgres: dict) -> Generator:
     yield
 
 
-def test_gallery_root_view(populated_db_conn: Any) -> None:
+def test_gallery_root_and_league_views(populated_db_conn: Any) -> None:
     client = app.app.test_client()
     mock_keys = {
-        'test_key_with_gallery': {
-            'see_gallery': True,
-        },
-        'test_key_no_gallery': {
-            'see_gallery': False,
-        }
+        'with_gal': {'see_gallery': True},
+        'no_gal': {'see_gallery': False},
     }
     with patch('auth.load_keys', return_value=mock_keys):
-        # 1. Access root gallery WITH see_gallery access
-        client.set_cookie('auth_key', 'test_key_with_gallery')
-        response = client.get('/gallery', environ_base={'REMOTE_ADDR': '192.168.1.100'})
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        assert 'Piston Cup' in html or 'piston_cup' in html
-        assert 'Rotax' in html or 'rotax' in html
-        assert 'KartSim' in html or 'kartsim' in html
-        assert '/gallery?league=piston_cup' in html
-        assert '/gallery?league=rotax' in html
-        assert '/gallery?league=kartsim' in html
+        client.set_cookie('auth_key', 'with_gal')
+        resp_root = client.get('/gallery', environ_base=REMOTE_ENV)
+        assert resp_root.status_code == 200
+        html_root = resp_root.get_data(as_text=True)
+        for league_id in ('piston_cup', 'rotax', 'kartsim'):
+            assert f'/gallery?league={league_id}' in html_root
 
-        # 2. Access root gallery WITHOUT see_gallery access -> 403
-        client.set_cookie('auth_key', 'test_key_no_gallery')
-        response = client.get('/gallery', environ_base={'REMOTE_ADDR': '192.168.1.100'})
-        assert response.status_code == 403
-
-
-def test_gallery_league_view(populated_db_conn: Any) -> None:
-    client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-        }
-    }
-    with patch('auth.load_keys', return_value=mock_keys):
-        client.set_cookie('auth_key', 'test_key')
-
-        # 1. Access a league page to list meetings
-        response = client.get('/gallery?league=piston_cup', environ_base={'REMOTE_ADDR': '192.168.1.100'})
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        assert 'Radiator Springs' in html
-        # Both formats are acceptable depending on url_for query parameter encoding
+        resp_league = client.get('/gallery?league=piston_cup', environ_base=REMOTE_ENV)
+        assert resp_league.status_code == 200
+        html_league = resp_league.get_data(as_text=True)
+        assert 'Radiator Springs' in html_league
         assert (
-            '/gallery?league=piston_cup&amp;meeting=2026-05-24' in html
-            or '/gallery?league=piston_cup&meeting=2026-05-24' in html
+            '/gallery?league=piston_cup&amp;meeting=2026-05-24' in html_league
+            or '/gallery?league=piston_cup&meeting=2026-05-24' in html_league
         )
 
-        # 2. Access invalid league
-        response_invalid = client.get('/gallery?league=invalid_league', environ_base={'REMOTE_ADDR': '192.168.1.100'})
-        assert response_invalid.status_code == 404
+        assert client.get('/gallery?league=invalid_league', environ_base=REMOTE_ENV).status_code == 404
 
-        # 3. Access without see_gallery permission -> 403
-        mock_keys_no_gal = {'test_key': {'see_gallery': False}}
-        with patch('auth.load_keys', return_value=mock_keys_no_gal):
-            response_gal = client.get('/gallery?league=kartsim', environ_base={'REMOTE_ADDR': '192.168.1.100'})
-            assert response_gal.status_code == 403
+        client.set_cookie('auth_key', 'no_gal')
+        assert client.get('/gallery', environ_base=REMOTE_ENV).status_code == 403
+        assert client.get('/gallery?league=kartsim', environ_base=REMOTE_ENV).status_code == 403
 
 
-def test_gallery_meeting_breadcrumbs(populated_db_conn: Any) -> None:
+def test_gallery_meeting_navigation_and_direct_media_urls(populated_db_conn: Any) -> None:
     client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_leagues': ['*'],
-        }
-    }
+    mock_keys = {'test_key': {'see_gallery': True, 'see_leagues': ['*']}}
     with patch('auth.load_keys', return_value=mock_keys):
         client.set_cookie('auth_key', 'test_key')
 
-        # Access specific meeting gallery
-        response = client.get(
-            '/gallery?league=piston_cup&meeting=2026-05-24',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        # Meeting breadcrumbs + video data-url
+        resp = client.get('/gallery?league=piston_cup&meeting=2026-05-24', environ_base=REMOTE_ENV)
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        for token in (
+            '/gallery', 'league=piston_cup', 'Meeting', '/meeting/piston_cup/',
+            'data-url="/video_file/piston_cup/2026_05_24_radiator_springs/video1.mp4"',
+        ):
+            assert token in html
+
+        # Direct ?photo=... URL
+        resp_photo = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&photo=photo1.jpg',
+            environ_base=REMOTE_ENV,
         )
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        assert '/gallery' in html
-        assert 'league=piston_cup' in html
-        assert 'Meeting' in html
-        assert '/meeting/piston_cup/' in html
-        assert 'data-url="/video_file/piston_cup/2026_05_24_radiator_springs/video1.mp4"' in html
+        assert resp_photo.status_code == 200
+        html_photo = resp_photo.get_data(as_text=True)
+        assert 'data-filename="photo1.jpg"' in html_photo and 'initMediaFromUrl' in html_photo
+        assert '<title>BrBrGallery: photo1.jpg - 2026-05-24 - Radiator Springs</title>' in html_photo
+
+        # Direct ?video=... URL (exact filename and relative album/path resolving to basename)
+        for video_arg in ('video1.mp4', 'SomeAlbum%2Fvideo1.mp4'):
+            resp_video = client.get(
+                f'/gallery?league=piston_cup&meeting=2026-05-24&video={video_arg}',
+                environ_base=REMOTE_ENV,
+            )
+            assert resp_video.status_code == 200
+            html_video = resp_video.get_data(as_text=True)
+            assert 'data-filename="video1.mp4"' in html_video
+            assert '<title>BrBrGallery: video1.mp4 - 2026-05-24 - Radiator Springs</title>' in html_video
+
+        # Wrong album query param still resolves to photo1.jpg's actual album
+        resp_wrong_alb = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&album=nonexistent_album&photo=photo1.jpg',
+            environ_base=REMOTE_ENV,
+        )
+        assert resp_wrong_alb.status_code == 200
+        assert 'data-filename="photo1.jpg"' in resp_wrong_alb.get_data(as_text=True)
 
 
 def test_gallery_hamburger_menu_session_link(populated_db_conn: Any) -> None:
     client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_leagues': ['*'],
-        }
-    }
-    with patch('auth.load_keys', return_value=mock_keys):
+    mock_keys = {'test_key': {'see_gallery': True, 'see_leagues': ['*']}}
+    mock_session = RaceMetadata(
+        league='piston_cup',
+        class_name=['cadet'],
+        track_name='Radiator Springs',
+        session_name='Cadet Heat 1',
+        meeting_name='Radiator Springs',
+        meeting_dir='bar/2026_05_24_radiator_springs',
+        meeting_folder='2026_05_24_radiator_springs',
+        session_id='session_123',
+        session_start_datetime='2026-05-24 10:20:00',
+    )
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('database.db.find_sessions', return_value=[mock_session]),
+    ):
         client.set_cookie('auth_key', 'test_key')
 
-        # Mock sessions returned by db.find_sessions
-        mock_session = RaceMetadata(
-            league='piston_cup',
-            class_name=['cadet'],
-            track_name='Radiator Springs',
-            session_name='Cadet Heat 1',
-            meeting_name='Radiator Springs',
-            meeting_dir='bar/2026_05_24_radiator_springs',
-            meeting_folder='2026_05_24_radiator_springs',
-            session_id='session_123',
-            session_start_datetime='2026-05-24 10:20:00',
+        resp = client.get('/gallery?league=piston_cup&meeting=2026-05-24', environ_base=REMOTE_ENV)
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert '/meeting/piston_cup/' in html and 'Meeting results' in html
+        assert 'Session results' not in html and 'nav-dropdown-divider' in html
+
+        resp_album = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&album=Cadet+Heat+1',
+            environ_base=REMOTE_ENV,
         )
-
-        with patch('database.db.find_sessions', return_value=[mock_session]):
-            # 1. No album selected -> meeting link present, session link absent
-            resp = client.get(
-                '/gallery?league=piston_cup&meeting=2026-05-24',
-                environ_base={'REMOTE_ADDR': '192.168.1.100'}
-            )
-            assert resp.status_code == 200
-            html = resp.get_data(as_text=True)
-            assert '/meeting/piston_cup/' in html
-            assert 'Meeting results' in html
-            assert 'Session results' not in html
-            assert 'nav-dropdown-divider' in html
-
-            # 2. Album corresponding to session selected -> both meeting and session link present
-            resp_album = client.get(
-                '/gallery?league=piston_cup&meeting=2026-05-24&album=Cadet+Heat+1',
-                environ_base={'REMOTE_ADDR': '192.168.1.100'}
-            )
-            assert resp_album.status_code == 200
-            html_album = resp_album.get_data(as_text=True)
-            assert '/meeting/piston_cup/' in html_album
-            assert 'Meeting results' in html_album
-            assert '/session/piston_cup/' in html_album
-            assert 'Session results' in html_album
-            assert 'nav-dropdown-divider' in html_album
+        assert resp_album.status_code == 200
+        html_album = resp_album.get_data(as_text=True)
+        assert '/meeting/piston_cup/' in html_album and 'Meeting results' in html_album
+        assert '/session/piston_cup/' in html_album and 'Session results' in html_album
+        assert 'nav-dropdown-divider' in html_album
 
 
-def test_context_aware_gallery_link(populated_db_conn: Any) -> None:
+def test_context_aware_gallery_link_and_helpers(populated_db_conn: Any) -> None:
     client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_leagues': ['*'],
-        }
-    }
+    mock_keys = {'test_key': {'see_gallery': True, 'see_leagues': ['*']}}
     with patch('auth.load_keys', return_value=mock_keys):
         client.set_cookie('auth_key', 'test_key')
-
-        # 1. Access meeting page where photos exist (mock_rotax_meeting on 2026-03-15 in rotax league)
-        response = client.get(
-            '/meeting/rotax/cadet/2026-03-15/Llandow',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
+        response = client.get('/meeting/rotax/cadet/2026-03-15/Llandow', environ_base=REMOTE_ENV)
         assert response.status_code == 200
         html = response.get_data(as_text=True)
-        # Gallery link should point specifically to the meeting's gallery page
-        expected_amp = 'href="/gallery?league=rotax&amp;meeting=2026-03-15"'
-        expected_raw = 'href="/gallery?league=rotax&meeting=2026-03-15"'
-        assert expected_amp in html or expected_raw in html
+        assert (
+            'href="/gallery?league=rotax&amp;meeting=2026-03-15"' in html
+            or 'href="/gallery?league=rotax&meeting=2026-03-15"' in html
+        )
+
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        app.app.test_request_context('/', headers={'X-API-Key': 'test_key'}, environ_base=REMOTE_ENV),
+    ):
+        assert gallery_handlers.has_meeting_gallery('rotax', '2026-03-15') is True
+        assert gallery_handlers.has_meeting_gallery('rotax', '1999-01-01') is False
+        assert gallery_handlers.has_league_gallery('rotax') is True
+        assert gallery_handlers.has_league_gallery('nonexistent') is False
 
 
-def test_about_page() -> None:
+def test_gallery_helpers_and_about_page() -> None:
     client = app.app.test_client()
-    response = client.get('/about', environ_base={'REMOTE_ADDR': '127.0.0.1'})
+    response = client.get('/about', environ_base=LOCAL_ENV)
     assert response.status_code == 200
     html = response.get_data(as_text=True)
-    assert 'Why' in html
-    assert 'Terms of use' in html
-    assert 'Privacy' in html
-    assert 'Gallery' in html
+    for token in ('Why', 'Terms of use', 'Privacy', 'Gallery'):
+        assert token in html
 
-
-def test_chronological_album_sorting() -> None:
-    # Mock sessions
     sessions = [
-        RaceMetadata(
-            league='club100',
-            session_name='Cadet Heat 1',
-            session_id='s1',
-            session_start_datetime='2026-02-21 10:00',
-        ),
-        RaceMetadata(
-            league='club100',
-            session_name='Cadet Heat 2',
-            session_id='s2',
-            session_start_datetime='2026-02-21 11:30',
-        ),
+        RaceMetadata(league='club100', session_name='Cadet Heat 1', session_id='s1', session_start_datetime='2026-02-21 10:00'),  # noqa: E501
+        RaceMetadata(league='club100', session_name='Cadet Heat 2', session_id='s2', session_start_datetime='2026-02-21 11:30'),  # noqa: E501
     ]
-
-    albums = {'Podium', 'Cadet Heat 2', 'Cadet Heat 1', 'Paddock'}
-
-    sorted_albums = _sort_albums_chronologically(
-        albums,
-        sessions,
-    )
-
-    # Expected order: Cadet Heat 1, Cadet Heat 2, followed by non-session albums alphabetically (Paddock, Podium)
-    assert sorted_albums == ['Cadet Heat 1', 'Cadet Heat 2', 'Paddock', 'Podium']
+    assert _sort_albums_chronologically({'Podium', 'Cadet Heat 2', 'Cadet Heat 1', 'Paddock'}, sessions) == [
+        'Cadet Heat 1', 'Cadet Heat 2', 'Paddock', 'Podium',
+    ]
+    assert gallery_handlers._clean_session_name('Race 1: Cadet / Final') == 'Cadet Final'
+    assert gallery_handlers._determine_video_album('AlbumA/clip.mp4', []) == 'AlbumA'
+    assert gallery_handlers._determine_video_album('clip.mp4', sessions[:1]) == 'Cadet Heat 1'
+    assert gallery_handlers._determine_video_album('clip.mp4', []) == 'saturday'
 
 
-def test_serve_photo_dir_traversal_protection() -> None:
+def test_media_file_serving_crop_and_traversal_protection(tmp_path: Path) -> None:
     client = app.app.test_client()
-    # Path traversal in meeting_folder parameter
-    res1 = client.get('/photo_file/club100/..%2F..%2Fetc/test.jpg', environ_base={'REMOTE_ADDR': '127.0.0.1'})
-    assert res1.status_code == 400
+    for bad_path in (
+        '/photo_file/club100/..%2F..%2Fetc/test.jpg',
+        '/photo_file/..%2Fclub100/meeting_1/test.jpg',
+        '/video_file/club100/..%2F..%2Fetc/test.mp4',
+        '/video_file/..%2Fclub100/meeting_1/test.mp4',
+    ):
+        assert client.get(bad_path, environ_base=LOCAL_ENV).status_code == 400
 
-    # Path traversal in league parameter
-    res2 = client.get('/photo_file/..%2Fclub100/meeting_1/test.jpg', environ_base={'REMOTE_ADDR': '127.0.0.1'})
-    assert res2.status_code == 400
-
-
-def test_serve_video_dir_traversal_protection() -> None:
-    client = app.app.test_client()
-    # Path traversal in meeting_folder parameter
-    res1 = client.get('/video_file/club100/..%2F..%2Fetc/test.mp4', environ_base={'REMOTE_ADDR': '127.0.0.1'})
-    assert res1.status_code == 400
-
-    # Path traversal in league parameter
-    res2 = client.get('/video_file/..%2Fclub100/meeting_1/test.mp4', environ_base={'REMOTE_ADDR': '127.0.0.1'})
-    assert res2.status_code == 400
-
-
-def test_serve_video_serving(tmp_path: Any) -> None:
-    client = app.app.test_client()
-    media_dir = tmp_path / "media"
-    video_dir = media_dir / "club100" / "2026_05_24_whilton" / "video"
+    media_dir = tmp_path / 'media'
+    meeting_media = media_dir / 'club100' / '2026_05_24_whilton'
+    video_dir = meeting_media / 'video'
+    photo_sub = meeting_media / 'photo' / 'Heat 1'
     video_dir.mkdir(parents=True)
-    video_file = video_dir / "race.mp4"
-    video_file.write_bytes(b"dummy video content")
+    photo_sub.mkdir(parents=True)
 
-    mock_keys_with_video = {
-        'test_key': {
-            'see_videos': True,
-            'see_leagues': ['*'],
-        }
-    }
-    mock_keys_no_video = {
-        'test_key_no_vid': {
-            'see_videos': False,
-            'see_leagues': ['*'],
-        }
-    }
+    (video_dir / 'race.mp4').write_bytes(b'dummy video content')
+    PILImage.new('RGB', (80, 40), color='red').save(photo_sub / 'pic.jpg', 'JPEG')
 
+    keys = {
+        'denied': {'see_videos': False, 'see_photos': False, 'see_leagues': ['*']},
+        'allowed': {'see_videos': True, 'see_photos': True, 'see_leagues': ['*']},
+    }
     with patch.dict(database.config, {'media_dir': str(media_dir)}):
-        # 1. Access without see_videos permission -> 403
-        with patch('auth.load_keys', return_value=mock_keys_no_video):
-            client.set_cookie('auth_key', 'test_key_no_vid')
-            res_403 = client.get(
-                '/video_file/club100/2026_05_24_whilton/race.mp4',
-                environ_base={'REMOTE_ADDR': '192.168.1.100'}
+        with patch('auth.load_keys', return_value=keys):
+            client.set_cookie('auth_key', 'denied')
+            assert client.get('/video_file/club100/2026_05_24_whilton/race.mp4', environ_base=REMOTE_ENV).status_code == 403  # noqa: E501
+            assert client.get('/photo_file/club100/2026_05_24_whilton/pic.jpg', environ_base=REMOTE_ENV).status_code == 403  # noqa: E501
+            assert client.get(
+                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg',
+                environ_base=REMOTE_ENV,
+            ).status_code == 403
+
+            client.set_cookie('auth_key', 'allowed')
+            res_vid = client.get('/video_file/club100/2026_05_24_whilton/race.mp4', environ_base=REMOTE_ENV)
+            assert res_vid.status_code == 200 and res_vid.data == b'dummy video content'
+            assert client.get('/video_file/club100/2026_05_24_whilton/missing.mp4', environ_base=REMOTE_ENV).status_code == 404  # noqa: E501
+
+            res_photo = client.get('/photo_file/club100/2026_05_24_whilton/pic.jpg', environ_base=REMOTE_ENV)
+            assert res_photo.status_code == 200 and len(res_photo.data) > 0
+            assert client.get('/photo_file/club100/2026_05_24_whilton/missing.jpg', environ_base=REMOTE_ENV).status_code == 404  # noqa: E501
+
+            # photo_crop validation and JPEG output dimensions
+            assert client.get('/photo_crop?league=club100', environ_base=REMOTE_ENV).status_code == 400
+            assert client.get(
+                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&x=bad',
+                environ_base=REMOTE_ENV,
+            ).status_code == 400
+            assert client.get(
+                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=missing.jpg',
+                environ_base=REMOTE_ENV,
+            ).status_code == 404
+
+            res_crop = client.get(
+                '/photo_crop?league=club100&meeting_folder=2026_05_24_whilton&filename=pic.jpg&x=0.1&y=0.2&w=0.5&h=0.5',
+                environ_base=REMOTE_ENV,
             )
-            assert res_403.status_code == 403
-
-        # 2. Access with see_videos permission -> 200 and correct content
-        with patch('auth.load_keys', return_value=mock_keys_with_video):
-            client.set_cookie('auth_key', 'test_key')
-            res_200 = client.get(
-                '/video_file/club100/2026_05_24_whilton/race.mp4',
-                environ_base={'REMOTE_ADDR': '192.168.1.100'}
-            )
-            assert res_200.status_code == 200
-            assert res_200.data == b"dummy video content"
-
-            # 3. Nonexistent video -> 404
-            res_404 = client.get(
-                '/video_file/club100/2026_05_24_whilton/nonexistent.mp4',
-                environ_base={'REMOTE_ADDR': '192.168.1.100'}
-            )
-            assert res_404.status_code == 404
+            assert res_crop.status_code == 200 and res_crop.mimetype == 'image/jpeg'
+            with PILImage.open(io.BytesIO(res_crop.data)) as cropped:
+                assert cropped.size == (40, 20)
 
 
-def test_gallery_media_direct_url_photo(populated_db_conn: Any) -> None:
+def test_gallery_spherical_video_support(populated_db_conn: Any, tmp_path: Path) -> None:
     client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_leagues': ['*'],
-        }
-    }
-    with patch('auth.load_keys', return_value=mock_keys):
-        client.set_cookie('auth_key', 'test_key')
+    mock_keys = {'test_key': {'see_gallery': True, 'see_videos': True, 'see_leagues': ['*']}}
 
-        # 1. Access meeting with photo query parameter
-        response = client.get(
-            '/gallery?league=piston_cup&meeting=2026-05-24&photo=photo1.jpg',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        assert 'data-filename="photo1.jpg"' in html
-        assert 'initMediaFromUrl' in html
-        assert '<title>BrBrGallery: photo1.jpg - 2026-05-24 - Radiator Springs</title>' in html
-
-
-def test_gallery_media_direct_url_video(populated_db_conn: Any) -> None:
-    client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_leagues': ['*'],
-        }
-    }
-    with patch('auth.load_keys', return_value=mock_keys):
-        client.set_cookie('auth_key', 'test_key')
-
-        # 1. Access meeting with video query parameter
-        response = client.get(
-            '/gallery?league=piston_cup&meeting=2026-05-24&video=video1.mp4',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        assert 'data-filename="video1.mp4"' in html
-        assert '<title>BrBrGallery: video1.mp4 - 2026-05-24 - Radiator Springs</title>' in html
-
-        # 2. Access meeting with full relative path in video query parameter -> resolves to basename
-        response_path = client.get(
-            '/gallery?league=piston_cup&meeting=2026-05-24&video=SomeAlbum%2Fvideo1.mp4',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
-        assert response_path.status_code == 200
-        html_path = response_path.get_data(as_text=True)
-        assert 'data-filename="video1.mp4"' in html_path
-        assert '<title>BrBrGallery: video1.mp4 - 2026-05-24 - Radiator Springs</title>' in html_path
-
-
-def test_gallery_media_url_wrong_album_auto_resolves(populated_db_conn: Any) -> None:
-    client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_leagues': ['*'],
-        }
-    }
-    with patch('auth.load_keys', return_value=mock_keys):
-        client.set_cookie('auth_key', 'test_key')
-
-        # photo1.jpg belongs to 'album1'. Access with mismatched album query param.
-        response = client.get(
-            '/gallery?league=piston_cup&meeting=2026-05-24&album=nonexistent_album&photo=photo1.jpg',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
-        assert response.status_code == 200
-        html = response.get_data(as_text=True)
-        # Should auto-resolve album to album1 so photo1.jpg is present
-        assert 'data-filename="photo1.jpg"' in html
-
-
-def test_gallery_spherical_video_support(populated_db_conn: Any, tmp_path: Any) -> None:
-    client = app.app.test_client()
-    mock_keys = {
-        'test_key': {
-            'see_gallery': True,
-            'see_videos': True,
-            'see_leagues': ['*'],
-        }
-    }
-
-    # Insert a 360 video into DB
     with database.db.conn.cursor() as cur:
         cur.execute("""
             INSERT INTO videos (meeting_id, filename, start_time, end_time)
@@ -449,29 +317,27 @@ def test_gallery_spherical_video_support(populated_db_conn: Any, tmp_path: Any) 
         """)
     database.db.conn.commit()
 
-    # Mock video.json in media_dir or meeting_dir
     fake_media = tmp_path / 'media'
     video_dir = fake_media / 'piston_cup' / '2026_05_24_radiator_springs' / 'video' / 'Practice'
     video_dir.mkdir(parents=True)
-    with open(video_dir / 'video.json', 'w', encoding='utf-8') as f:
-        json.dump({
+    (video_dir / 'video.json').write_text(
+        json.dumps({
             'CAM_20261107114937_0001_D.mov': {
                 'start': '2026-05-24T10:20:00+00:00',
                 'end': '2026-05-24T10:30:00+00:00',
                 'spherical': True,
             }
-        }, f)
+        }),
+        encoding='utf-8',
+    )
 
-    with patch('auth.load_keys', return_value=mock_keys), \
-         patch.dict(database.config, {'media_dir': str(fake_media)}), \
-         patch.dict(gallery_handlers.config, {'media_dir': str(fake_media)}):
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch.dict(database.config, {'media_dir': str(fake_media)}),
+        patch.dict(gallery_handlers.config, {'media_dir': str(fake_media)}),
+    ):
         client.set_cookie('auth_key', 'test_key')
-        response = client.get(
-            '/gallery?league=piston_cup&meeting=2026-05-24',
-            environ_base={'REMOTE_ADDR': '192.168.1.100'}
-        )
+        response = client.get('/gallery?league=piston_cup&meeting=2026-05-24', environ_base=REMOTE_ENV)
         assert response.status_code == 200
         html = response.get_data(as_text=True)
-        assert 'data-spherical="true"' in html
-        assert 'video-360-badge' in html
-        assert 'btn-360' in html
+        assert 'data-spherical="true"' in html and 'video-360-badge' in html and 'btn-360' in html
