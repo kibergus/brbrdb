@@ -321,6 +321,20 @@ def test_parse_telemetry_csv(tmp_path: Path) -> None:
     assert laps_m[1]['lap_time'] == '56.100' and np.isclose(laps_m[1]['duration'], 56.1)
     assert laps_m[2]['lap_time'] == 'Unknown'
 
+    # 3b. Numeric ISO-8601 timezone offsets (+01:00, -05:00) do not drop rows
+    tz_file = _write_telemetry_csv(
+        tmp_path,
+        'tz.csv',
+        driver='Katia',
+        columns='Time,Latitude,Longitude,Record,Lap',
+        rows=[
+            '2026-08-02T12:30:00.000+01:00,51.0,-3.0,1,1',
+            '2026-08-02T12:30:55.000-05:00,51.0,-3.0,2,1',
+        ],
+    )
+    laps_tz, _, _ = location_handlers.parse_telemetry_csv(str(tz_file))
+    assert len(laps_tz) == 1 and np.isclose(laps_tz[0]['duration'], 55.0)
+
     # 4. Outlap detection & renumbering
     outlap_file = _write_telemetry_csv(
         tmp_path,
@@ -458,6 +472,9 @@ def test_resolve_target_driver_stem(tmp_path: Path) -> None:
 
     with patch('location_handlers.plot_handlers.get_hero_names', return_value=[]):
         assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'S1') in {'S1_coach', 'S1_katia'}
+        assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'nonexistent') is None
+        for arbitrary in ('a', '_', 'coach'):
+            assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, arbitrary) is None
         assert location_handlers._resolve_target_driver_stem(str(tel_dir), sessions, 'nonexistent') is None
 
 
@@ -718,11 +735,25 @@ def test_get_telemetry_channel_driver_resolution_and_multi_meeting(tmp_path: Pat
         resp_dis = client.get(f'{base_url}&session_id=S1_katia_guseinova&channel=Speed')
         assert np.allclose(_decode_channel_payload(resp_dis.data)[2], [90.0, 108.0], atol=1e-5)
 
-        # 5. Composite 5-part multi-meeting session_id
+        # 5. Composite 5-part multi-meeting session_id + track alias resolution
         resp_comp = client.get(
             '/api/telemetry/channel?session_id=club100_south/cadet_lw/2026-09-12/Lydd/S1_katia_guseinova&channel=Speed'
         )
         assert resp_comp.status_code == 200 and resp_comp.mimetype == 'application/octet-stream'
+
+    with (
+        patch('location_handlers.db.get_track', return_value={'track_name': 'Rowrah'}),
+        patch(
+            'location_handlers.db.find_sessions',
+            side_effect=lambda **kw: [s1] if kw.get('track') == 'Rowrah' else [],
+        ),
+    ):
+        resp_alias = client.get(
+            '/api/telemetry/channel?league=kartsim&class_name=X30&date=2026-05-10'
+            '&track=Rowrah%20Short&session_id=S1_katia_guseinova&channel=Speed'
+        )
+        assert resp_alias.status_code == 200
+        assert np.allclose(_decode_channel_payload(resp_alias.data)[2], [90.0, 108.0], atol=1e-5)
 
 
 def test_telemetry_apis_security_and_errors(tmp_path: Path) -> None:
@@ -817,6 +848,19 @@ def test_export_telemetry_csv_route(tmp_path: Path) -> None:
             '/api/telemetry/export_csv?league=kartsim&class_name=cadet&date=2026-08-29&track=Rowrah&session_id=../bad'
         ).status_code == 403
 
+    with (
+        patch('location_handlers.db.get_track', return_value={'track_name': 'Rowrah'}),
+        patch(
+            'location_handlers.db.find_sessions',
+            side_effect=lambda **kw: [s1] if kw.get('track') == 'Rowrah' else [],
+        ),
+    ):
+        resp_exp_alias = client.get(
+            '/api/telemetry/export_csv?league=kartsim&class_name=cadet'
+            '&date=2026-08-29&track=Rowrah%20Alt&session_id=S1'
+        )
+        assert resp_exp_alias.status_code == 200 and 'Driver A' in resp_exp_alias.data.decode('utf-8')
+
     with patch('location_handlers.db.find_sessions', return_value=[]):
         assert client.get(
             '/api/telemetry/export_csv?league=kartsim&class_name=cadet&date=2026-08-29&track=Rowrah&session_id=S1'
@@ -849,6 +893,9 @@ def test_get_track_data_and_progression() -> None:
         res_all = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell')
         assert res_all.status_code == 200
         assert res_all.get_json()['plots'][0]['title'] == 'All Conditions'
+
+    with patch('auth.get_current_acl', return_value={'see_telemetry': ['rotax']}):
+        assert client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell').status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -927,14 +974,19 @@ def test_telemetry_meeting_and_track_views(tmp_path: Path) -> None:
         resp_cond = client.get('/telemetry/kartsim/cadet/2026-08-29/Clay%20Pigeon?track_conditions=Dry')
         assert resp_cond.status_code == 200 and 'track_conditions=Dry' in resp_cond.data.decode('utf-8')
 
-    # Track alias 302 redirect & 404 when no sessions exist
+    # Track alias 302 redirect (including conflicting query keys & pre-ACL guard) + 404 when no sessions exist
     with (
         patch('location_handlers.db.get_track', return_value={'track_name': 'Whilton Mill'}),
         patch('location_handlers.db.find_sessions', return_value=[]),
     ):
-        resp_redir = client.get('/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill%20International')
+        resp_redir = client.get(
+            '/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill%20International?track=ignored&session_id=s1'
+        )
         assert resp_redir.status_code == 302
-        assert resp_redir.headers['Location'] == '/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill'
+        assert resp_redir.headers['Location'] == '/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill?session_id=s1'
+
+        with patch('auth.get_current_acl', return_value={'see_telemetry': ['rotax']}):
+            assert client.get('/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill%20International').status_code == 403
 
         assert client.get('/telemetry/kartsim/cadet/2026-09-27/Whilton%20Mill').status_code == 404
 
@@ -1116,12 +1168,17 @@ def test_telemetry_report_content_view() -> None:
     with patch('location_handlers.report_parser.load_report', return_value=None):
         assert client.get('/telemetry/report_content/missing_report').status_code == 404
 
-    mock_meta: dict[str, Any] = {'title': 'Fragment Report'}
+    mock_meta: dict[str, Any] = {'title': 'Fragment <script>alert(1)</script> Report', 'league': 'kartsim'}
     mock_body = "<div class='test-fragment'>Fragment Body</div>"
     with patch('location_handlers.report_parser.load_report', return_value=(mock_meta, {}, mock_body)):
+        with patch('auth.get_current_acl', return_value={'see_telemetry': ['rotax']}):
+            assert client.get('/telemetry/report_content/sample_fragment').status_code == 403
+
         resp = client.get('/telemetry/report_content/sample_fragment')
         assert resp.status_code == 200
         html = resp.data.decode('utf-8')
+        assert '<script>alert(1)</script>' not in html
+        assert '&lt;script&gt;alert(1)&lt;/script&gt;' in html
         assert '<style>' in html and 'body.report-iframe-body' in html
         assert 'href="/static/css/telemetry_report.css"' not in html
         assert mock_body in html
@@ -1142,3 +1199,11 @@ def test_telemetry_report_content_view() -> None:
         html_full = resp_full.data.decode('utf-8')
         assert 'katex.min.css' in html_full and 'window.parent.postMessage' in html_full
         assert 'data-turn-number' not in html_full and 'turnNumber' not in html_full
+
+    # Multi-session report ACL check in report_content
+    multi_meta = {'title': 'Multi', 'sessions': ['club100/cadet/2026-09-12/Lydd/r1']}
+    with (
+        patch('location_handlers.report_parser.load_report', return_value=(multi_meta, {}, '<p>M</p>')),
+        patch('auth.get_current_acl', return_value={'see_telemetry': ['rotax']}),
+    ):
+        assert client.get('/telemetry/report_content/multi').status_code == 403

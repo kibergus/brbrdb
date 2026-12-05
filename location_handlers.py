@@ -16,6 +16,7 @@
 import os
 import re
 import csv
+import html
 import math
 import logging
 from collections import Counter
@@ -178,7 +179,13 @@ def parse_telemetry_csv(csv_path: str, track_data: dict | None = None) -> tuple[
 
                 session_laps[lap_num]['end_idx'] = idx
 
-                t_part = timestamp_str.split('T')[1].replace('Z', '')
+                t_part = timestamp_str.split('T', 1)[1].strip()
+                if t_part.endswith(('Z', 'z')):
+                    t_part = t_part[:-1]
+                else:
+                    tz_match = re.search(r'[+-]\d{2}:?\d{2}$', t_part)
+                    if tz_match:
+                        t_part = t_part[:tz_match.start()]
                 h, m, s = t_part.split(':')
                 total_sec = int(h) * 3600 + int(m) * 60 + float(s)
                 session_laps[lap_num]['times'].append(total_sec)
@@ -713,9 +720,16 @@ def telemetry_view(league: str, class_name: str, date: str, track: str) -> str |
     if session_params:
         return telemetry_track_view(track)
 
+    acl = auth.get_current_acl()
+    if not auth.can_see_telemetry(acl, league=league):
+        abort(403, description='Access to telemetry data is restricted')
+
     canonical_track = _canonical_track_name(track)
     if canonical_track and canonical_track != track:
-        query_params: dict[str, Any] = dict(request.args.items())
+        reserved_keys = {'league', 'class_name', 'date', 'track'}
+        query_params: dict[str, Any] = {
+            k: v for k, v in request.args.items() if k not in reserved_keys
+        }
         return redirect(url_for(
             'location.telemetry_view',
             league=league,
@@ -915,11 +929,26 @@ def telemetry_report_view(report_name: str) -> str:
 
 @location_blueprint.route('/telemetry/report_content/<path:report_name>')
 def telemetry_report_content(report_name: str) -> Response:
+    acl = auth.get_current_acl()
+    if not auth.can_see_telemetry(acl):
+        abort(403, description='Access to telemetry data is restricted')
+
     res = report_parser.load_report(report_name)
     if not res:
         abort(404)
 
     meta, state, body = res
+    session_params = _resolve_report_session_params(meta, meta.get('track'))
+    if session_params:
+        for param in session_params:
+            parts = param.split('/')
+            if len(parts) == 5 and not auth.can_see_telemetry(acl, league=parts[0]):
+                abort(403, description='Access to telemetry data is restricted')
+    else:
+        meta_league = meta.get('league')
+        if isinstance(meta_league, str) and meta_league:
+            if not auth.can_see_telemetry(acl, league=meta_league):
+                abort(403, description='Access to telemetry data is restricted')
     postmessage_script = """
 <script>
   window.Telemetry = {
@@ -1038,7 +1067,7 @@ def telemetry_report_content(report_name: str) -> Response:
     inline_css = f"  <style>\n{css_content}\n  </style>"
 
     if '<html' not in body.lower() or '<head' not in body.lower():
-        title = meta.get('title', 'Telemetry Report')
+        title = html.escape(str(meta.get('title', 'Telemetry Report')), quote=True)
         body = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1663,7 +1692,7 @@ def _resolve_target_driver_stem(
 
     matching_stems = [
         st for st in driver_stems
-        if _match_session(st, sessions) == session_id or session_id in st or session_id in f'{st}.csv'
+        if _match_session(st, sessions) == session_id or st.startswith(f'{clean_sid}_')
     ]
     if not matching_stems:
         return None
@@ -1707,6 +1736,7 @@ def get_telemetry_channel() -> Response | tuple[Response, int]:
     if not league or not class_name or not date or not track or not session_id or not channel:
         return jsonify({'error': 'Missing parameters'}), 400
 
+    track = _canonical_track_name(track)
     sessions = db.find_sessions(leagues=league, classes=class_name, date=date, track=track)
     if not sessions:
         return jsonify({'error': 'Session not found'}), 404
@@ -1771,6 +1801,7 @@ def export_telemetry_csv() -> Response | tuple[Response, int]:
     if not league or not class_name or not date or not track or not session_id:
         return jsonify({'error': 'Missing parameters'}), 400
 
+    track = _canonical_track_name(track)
     sessions = db.find_sessions(leagues=league, classes=class_name, date=date, track=track)
     if not sessions:
         return jsonify({'error': 'Session not found'}), 404
@@ -1826,6 +1857,10 @@ def get_track_progression() -> Response | tuple[Response, int]:
 
     if not league or not class_name or not track:
         return jsonify({'error': 'Missing required parameters'}), 400
+
+    acl = auth.get_current_acl()
+    if not auth.can_see_telemetry(acl, league=league):
+        return jsonify({'error': 'Access to the telemetry data is restricted'}), 403
 
     sessions = db.find_sessions(leagues=league, classes=class_name, track=track)
     recorded_conditions = set(s.track_conditions for s in sessions if s.track_conditions)
