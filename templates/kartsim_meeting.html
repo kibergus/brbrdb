@@ -19,7 +19,7 @@
     </a> /
     {% endif %}
 </span>
-<span class="breadcrumb-meeting-title">
+<span class="breadcrumb-meeting-title" title="{% if date %}{{ date }} - {% endif %}{{ track }}{% if track_conditions %} ({{ track_conditions }}){% endif %}{% if is_report_mode and report_title %} / Report: {{ report_title }}{% endif %}">
     {% if date %}{{ date }} - {% endif %}{{ track }}{% if track_conditions %} ({{ track_conditions }}){% endif %}{% if is_report_mode and report_title %} / <span style="color: var(--accent);">Report: {{ report_title }}</span>{% endif %}
 </span>
 {% endblock %}

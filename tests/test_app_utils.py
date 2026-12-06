@@ -818,3 +818,135 @@ def test_session_view_none_weather_and_driver_view_empty_db() -> None:
     ):
         resp = client.get('/session/fat_pro/cadet/2026-05-24/Rowrah/s1')
         assert resp.status_code == 200
+
+
+def _extract_hamburger_dropdown(html: str) -> str:
+    return html.split('id="navHamburgerDropdown"')[1].split('class="breadcrumb-separator"')[0]
+
+
+def test_hamburger_menu_active_league_and_class() -> None:
+    """Verify the hamburger dropdown includes active league and class links across pages."""
+    with app.app.test_request_context():
+        root_menu = _extract_hamburger_dropdown(
+            render_template('league_list.html', grouped_leagues=[])
+        )
+        assert 'nav-dropdown-league' not in root_menu
+        assert 'nav-dropdown-class' not in root_menu
+
+        league_classes_menu = _extract_hamburger_dropdown(
+            render_template('league_classes.html', league='fat_pro', classes=['cadet'])
+        )
+        assert 'nav-dropdown-league' in league_classes_menu
+        assert 'href="/league/fat_pro"' in league_classes_menu
+        assert aliases.get_league_name('fat_pro') in league_classes_menu
+        assert 'nav-dropdown-class' not in league_classes_menu
+
+        kartsim_all_menu = _extract_hamburger_dropdown(
+            render_template(
+                'league.html',
+                league='kartsim',
+                class_name='cadet',
+                selected_class=None,
+                available_classes=['cadet'],
+                years=[],
+                selected_year=None,
+                view_mode='by_date',
+                is_kartsim=True,
+                kartsim_meetings=[],
+                kartsim_track_groups={},
+                meeting_conditions={},
+                meeting_sessions={},
+                meeting_keys=[],
+                meetings={},
+                track_groups={},
+                sorted_track_keys=[],
+                championship=None,
+            )
+        )
+        assert 'nav-dropdown-league' in kartsim_all_menu
+        assert 'href="/league/kartsim"' in kartsim_all_menu
+        assert aliases.get_league_name('kartsim') in kartsim_all_menu
+        assert 'nav-dropdown-class' not in kartsim_all_menu
+
+        kartsim_class_menu = _extract_hamburger_dropdown(
+            render_template(
+                'league.html',
+                league='kartsim',
+                class_name='cadet',
+                selected_class='cadet',
+                available_classes=['cadet'],
+                years=[],
+                selected_year=None,
+                view_mode='by_date',
+                is_kartsim=True,
+                kartsim_meetings=[],
+                kartsim_track_groups={},
+                meeting_conditions={},
+                meeting_sessions={},
+                meeting_keys=[],
+                meetings={},
+                track_groups={},
+                sorted_track_keys=[],
+                championship=None,
+            )
+        )
+        assert 'nav-dropdown-league' in kartsim_class_menu
+        assert 'nav-dropdown-class' in kartsim_class_menu
+        assert 'href="/league/kartsim/cadet"' in kartsim_class_menu
+        assert aliases.get_class_info('cadet').name in kartsim_class_menu
+
+        session_menu = _extract_hamburger_dropdown(
+            render_template(
+                'session.html',
+                metadata={
+                    'league': 'fat_pro',
+                    'class': 'cadet',
+                    'date': '2026-05-24',
+                    'track': 'Rowrah',
+                    'session_name': 'Practice 2',
+                    'session_id': '09_55_practice_2',
+                    'is_final': False,
+                },
+                drivers=[],
+                lap_data={},
+                penalties=[],
+                overlapping_videos=[],
+                prev_session=None,
+                next_session=None,
+            )
+        )
+        assert 'href="/league/fat_pro"' in session_menu
+        assert 'href="/league/fat_pro/cadet"' in session_menu
+
+        telemetry_html = render_template(
+            'kartsim_meeting.html',
+            league='kartsim',
+            class_name='cadet',
+            date='2026-11-20',
+            track='PFI',
+            track_conditions=None,
+            telemetry_sessions=[],
+            selected_session_id='all',
+            get_track_points_url='/api/telemetry',
+            google_maps_api_key='',
+            has_telemetry=True,
+            is_report_mode=False,
+            report_title=None,
+            report_state=None,
+            report_name=None,
+        )
+        telemetry_menu = _extract_hamburger_dropdown(telemetry_html)
+        assert 'href="/league/kartsim"' in telemetry_menu
+        assert 'href="/league/kartsim/cadet"' in telemetry_menu
+        assert 'class="breadcrumb-meeting-title" title="2026-11-20 - PFI"' in telemetry_html
+
+        gallery_league_menu = _extract_hamburger_dropdown(
+            render_template(
+                'gallery_league.html',
+                league='kartsim',
+                league_name=aliases.get_league_name('kartsim'),
+                meetings=[],
+            )
+        )
+        assert 'href="/league/kartsim"' in gallery_league_menu
+        assert 'nav-dropdown-class' not in gallery_league_menu

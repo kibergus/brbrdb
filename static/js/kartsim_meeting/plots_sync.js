@@ -3273,9 +3273,23 @@ export function updateDeltaYLim(skipRelayoutIfDragging = false) {
     }
 }
 
+const PLOT_CONTENT_HEIGHT_STORAGE_KEY = 'kartsim_plot_content_height';
+const MIN_PLOT_CONTENT_HEIGHT = 100;
+const MAX_PLOT_CONTENT_HEIGHT = 600;
+
 export function initExpandablePlots() {
     const content = document.getElementById('plot-content');
     const resizer = document.getElementById('plot-resizer');
+
+    try {
+        const savedHeight = localStorage.getItem(PLOT_CONTENT_HEIGHT_STORAGE_KEY);
+        if (savedHeight !== null) {
+            const parsed = parseInt(savedHeight, 10);
+            if (!isNaN(parsed) && parsed >= MIN_PLOT_CONTENT_HEIGHT && parsed <= MAX_PLOT_CONTENT_HEIGHT) {
+                state.plotContentHeight = parsed;
+            }
+        }
+    } catch { /* ignore storage errors */ }
 
     initPlotToolbar();
 
@@ -3310,6 +3324,7 @@ export function initExpandablePlots() {
     let isResizingPlots = false;
     if (resizer) {
         resizer.addEventListener('mousedown', (e) => {
+            if (!content || !content.classList.contains('expanded')) return;
             isResizingPlots = true;
             document.body.style.cursor = 'ns-resize';
             e.preventDefault();
@@ -3319,10 +3334,12 @@ export function initExpandablePlots() {
     document.addEventListener('mousemove', (e) => {
         if (!isResizingPlots) return;
         const block = document.getElementById('expandable-plots-block');
+        if (!block || !content) return;
         const blockRect = block.getBoundingClientRect();
         const dy = blockRect.top + 48 - e.clientY;
-        const newHeight = Math.max(100, Math.min(600, content.offsetHeight + dy));
+        const newHeight = Math.round(Math.max(MIN_PLOT_CONTENT_HEIGHT, Math.min(MAX_PLOT_CONTENT_HEIGHT, content.offsetHeight + dy)));
         content.style.height = newHeight + 'px';
+        state.plotContentHeight = newHeight;
 
         const resizePlot = (gd) => {
             if (gd && gd._fullLayout && gd.offsetParent !== null) {
@@ -3348,6 +3365,11 @@ export function initExpandablePlots() {
         if (isResizingPlots) {
             isResizingPlots = false;
             document.body.style.cursor = '';
+            if (state.plotContentHeight !== null && state.plotContentHeight !== undefined) {
+                try {
+                    localStorage.setItem(PLOT_CONTENT_HEIGHT_STORAGE_KEY, String(Math.round(state.plotContentHeight)));
+                } catch { /* ignore storage errors */ }
+            }
             const resizePlot = (gd) => {
                 if (gd && gd._fullLayout && gd.offsetParent !== null) {
                     Plotly.Plots.resize(gd);
@@ -3627,7 +3649,13 @@ export function updateExpandablePlotsVisibility() {
     if (content) {
         if (anyExtraVisible) {
             content.classList.add('expanded');
-            content.style.height = (250 + (numPlotsVisible - 1) * 180) + 'px';
+            const hasCustomHeight = typeof state.plotContentHeight === 'number'
+                && !isNaN(state.plotContentHeight)
+                && state.plotContentHeight >= MIN_PLOT_CONTENT_HEIGHT;
+            const targetHeight = hasCustomHeight
+                ? Math.min(MAX_PLOT_CONTENT_HEIGHT, state.plotContentHeight)
+                : (250 + (numPlotsVisible - 1) * 180);
+            content.style.height = targetHeight + 'px';
         } else {
             content.classList.remove('expanded');
             content.style.height = '0';

@@ -31,6 +31,32 @@
                         {% block hamburger_extra %}{% endblock %}
                         <a href="{{ url_for('league_list') }}"
                             class="nav-dropdown-link {% if request.endpoint == 'league_list' %}active{% endif %}">Leagues</a>
+                        {% set nav_active_league = league if (league is defined and league is string and league) else (metadata.league if (metadata is defined and metadata and metadata.league is defined and metadata.league is string and metadata.league) else none) %}
+                        {% if is_kartsim is defined and is_kartsim %}
+                            {% set nav_active_class = selected_class if (selected_class is defined and selected_class is string and selected_class and selected_class != 'all') else none %}
+                        {% elif class_name is defined and class_name is string and class_name %}
+                            {% set nav_active_class = class_name %}
+                        {% elif selected_class is defined and selected_class is string and selected_class and selected_class != 'all' %}
+                            {% set nav_active_class = selected_class %}
+                        {% elif metadata is defined and metadata %}
+                            {% if metadata.class_name is defined and metadata.class_name is string and metadata.class_name %}
+                                {% set nav_active_class = metadata.class_name %}
+                            {% elif metadata is mapping and metadata.get('class') is string and metadata.get('class') %}
+                                {% set nav_active_class = metadata.get('class') %}
+                            {% else %}
+                                {% set nav_active_class = none %}
+                            {% endif %}
+                        {% else %}
+                            {% set nav_active_class = none %}
+                        {% endif %}
+                        {% if nav_active_league %}
+                        <a href="{{ url_for('league_view', league=nav_active_league) }}"
+                            class="nav-dropdown-link nav-dropdown-sublink nav-dropdown-league {% if request.endpoint == 'league_view' and not nav_active_class %}active{% endif %}">{{ get_league_name(nav_active_league) }}</a>
+                        {% if nav_active_class %}
+                        <a href="{{ url_for('class_view', league=nav_active_league, class_name=nav_active_class) }}"
+                            class="nav-dropdown-link nav-dropdown-sublink nav-dropdown-class {% if request.endpoint == 'class_view' or (request.endpoint == 'league_view' and nav_active_class) %}active{% endif %}">{{ get_class_info(nav_active_class).name }}</a>
+                        {% endif %}
+                        {% endif %}
                         {% if get_current_acl().get('see_drivers') %}
                         <a href="{{ url_for('drivers_list') }}"
                             class="nav-dropdown-link {% if request.endpoint == 'drivers_list' %}active{% endif %}">Drivers</a>

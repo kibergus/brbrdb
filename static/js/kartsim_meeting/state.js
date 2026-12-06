@@ -205,6 +205,7 @@ export const state = {
     },
     
     // Expandable plots state
+    plotContentHeight: null,
     activePlotChannels: new Set(),
     plotTraceVisibility: {},
     customChannels: new Map(),

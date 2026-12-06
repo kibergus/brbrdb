@@ -42,7 +42,9 @@ import {
     loadedChannels,
     loadingChannels,
     setVisiblePlots,
-    applyTelemetryXRange
+    applyTelemetryXRange,
+    initExpandablePlots,
+    updateExpandablePlotsVisibility
 } from './plots_sync.js';
 import { setDistanceMarkerPosition } from './map.js';
 import { updateCursorOverlays } from './agent_overlays.js';
@@ -111,6 +113,7 @@ describe('plots_sync.js', () => {
         state.customPlotActiveComponents = {};
         state.speedPlotVisible = false;
         state.deltaPlotVisible = false;
+        state.plotContentHeight = null;
         state._syncLastRange = null;
     });
 
@@ -504,6 +507,110 @@ describe('plots_sync.js', () => {
             expect(legendNode.innerHTML).toContain('#38bdf8');
             expect(legendNode.innerHTML).toContain('#22c55e');
             expect(legendNode.innerHTML).not.toContain('onclick=');
+        });
+
+        it('preserves user-adjusted bottom plot height across visibility updates and persists via localStorage', () => {
+            const docListeners = {};
+            const resizerListeners = {};
+            const classSet = new Set();
+
+            const mockContent = {
+                style: { height: '' },
+                children: [],
+                get offsetHeight() {
+                    const parsed = parseFloat(this.style.height);
+                    return isNaN(parsed) ? 0 : parsed;
+                },
+                classList: {
+                    add: (cls) => classSet.add(cls),
+                    remove: (cls) => classSet.delete(cls),
+                    contains: (cls) => classSet.has(cls)
+                }
+            };
+            const mockResizer = {
+                addEventListener: (type, fn) => { (resizerListeners[type] ||= []).push(fn); }
+            };
+            const mockBlock = {
+                getBoundingClientRect: () => ({ top: 400 })
+            };
+            const storage = new Map();
+
+            vi.stubGlobal('localStorage', {
+                getItem: vi.fn((k) => (storage.has(k) ? storage.get(k) : null)),
+                setItem: vi.fn((k, v) => { storage.set(k, String(v)); })
+            });
+            vi.stubGlobal('window', {
+                addEventListener: vi.fn(),
+                Plotly: { Plots: { resize: vi.fn() }, relayout: vi.fn() }
+            });
+            vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+            vi.stubGlobal('cancelAnimationFrame', vi.fn());
+            vi.stubGlobal('document', {
+                body: { style: {} },
+                getElementById: vi.fn((id) => {
+                    if (id === 'plot-content') return mockContent;
+                    if (id === 'plot-resizer') return mockResizer;
+                    if (id === 'expandable-plots-block') return mockBlock;
+                    return null;
+                }),
+                querySelector: vi.fn(() => null),
+                querySelectorAll: vi.fn(() => []),
+                addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); }
+            });
+
+            state.allSessionsData = [];
+            state.deltaPlotVisible = false;
+            state.speedPlotVisible = false;
+            state.activePlotChannels = new Set();
+            state.plotContentHeight = null;
+
+            initExpandablePlots();
+
+            // Dragging when collapsed does nothing
+            resizerListeners.mousedown.forEach(fn => fn({ preventDefault: vi.fn() }));
+            docListeners.mousemove.forEach(fn => fn({ clientY: 300 }));
+            expect(state.plotContentHeight).toBeNull();
+
+            // 1. Default auto height when no custom height is set
+            state.deltaPlotVisible = true;
+            updateExpandablePlotsVisibility();
+            expect(mockContent.style.height).toBe('250px');
+
+            state.speedPlotVisible = true;
+            updateExpandablePlotsVisibility();
+            expect(mockContent.style.height).toBe('430px');
+
+            // 2. Dragging #plot-resizer updates height, records state, and persists on mouseup
+            resizerListeners.mousedown.forEach(fn => fn({ preventDefault: vi.fn() }));
+            // dy = 400 + 48 - 548 = -100 -> 430 - 100 = 330
+            docListeners.mousemove.forEach(fn => fn({ clientY: 548 }));
+            expect(mockContent.style.height).toBe('330px');
+            expect(state.plotContentHeight).toBe(330);
+
+            docListeners.mouseup.forEach(fn => fn({}));
+            expect(localStorage.setItem).toHaveBeenCalledWith('kartsim_plot_content_height', '330');
+
+            // 3. Subsequent visibility updates (e.g. corner click from stats tab, toggling, collapsing/re-expanding) preserve custom height
+            state.speedPlotVisible = false;
+            updateExpandablePlotsVisibility();
+            expect(mockContent.style.height).toBe('330px');
+
+            state.deltaPlotVisible = false;
+            updateExpandablePlotsVisibility();
+            expect(mockContent.style.height).toBe('0');
+            expect(state.plotContentHeight).toBe(330);
+
+            state.deltaPlotVisible = true;
+            updateExpandablePlotsVisibility();
+            expect(mockContent.style.height).toBe('330px');
+
+            // 4. initExpandablePlots restores persisted height from localStorage
+            state.plotContentHeight = null;
+            storage.set('kartsim_plot_content_height', '415');
+            initExpandablePlots();
+            expect(state.plotContentHeight).toBe(415);
+            updateExpandablePlotsVisibility();
+            expect(mockContent.style.height).toBe('415px');
         });
     });
 });
