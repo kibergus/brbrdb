@@ -27,7 +27,15 @@ import {
 } from '../stats_plots.js';
 import { getGroupColor } from './palette.js';
 
-export { getRedThreshold, getTurnDiffColor, computeGroupBTurnDiffs, renderTurnGapsPlot };
+export {
+  getRedThreshold,
+  getTurnDiffColor,
+  computeGroupBTurnDiffs,
+  renderTurnGapsPlot,
+  isSafeProgressionUrl,
+  renderProgressionPlot,
+  resizeProgressionPlots
+};
 
 let currentHighlightTurnName = null;
 
@@ -713,5 +721,412 @@ export function renderStatsMinimap(laps) {
 
   container.innerHTML = generateMinimapSvg(state.trackData, {
     turn_diffs: groupBDiffs
+  });
+}
+
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+function isSafeProgressionUrl(url) {
+  return typeof url === 'string' && /^(?:\/(?!\/)|https?:\/\/)/.test(url);
+}
+
+function formatAxisLapTime(seconds, step) {
+  if (!Number.isFinite(seconds)) return '';
+  if (seconds >= 60) {
+    if (step < 1) {
+      const totalTenths = Math.round(seconds * 10);
+      const mins = Math.floor(totalTenths / 600);
+      const remTenths = totalTenths % 600;
+      return `${mins}:${(remTenths / 10).toFixed(1).padStart(4, '0')}`;
+    }
+    const totalSec = Math.round(seconds);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+  return step < 1 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
+}
+
+function defaultNavigate(url, openInNewTab) {
+  if (!isSafeProgressionUrl(url) || typeof window === 'undefined') return;
+  if (openInNewTab && typeof window.open === 'function') {
+    window.open(url, '_blank', 'noopener');
+  } else if (window.location && typeof window.location.assign === 'function') {
+    window.location.assign(url);
+  }
+}
+
+function isCurrentDateInfo(dateInfo, currentDate) {
+  if (!dateInfo) return false;
+  return Boolean(dateInfo.is_current || (currentDate && dateInfo.date === currentDate));
+}
+
+function attachProgressionClickHandlers(gd, dates, currentDate, navigateFn) {
+  if (!gd) return;
+  gd._progressionDates = dates;
+  gd._progressionCurrentDate = currentDate;
+  gd._progressionNavigate = navigateFn;
+
+  const tryNavigate = (dateInfo, openInNewTab) => {
+    if (!dateInfo || isCurrentDateInfo(dateInfo, gd._progressionCurrentDate)) return;
+    if (!isSafeProgressionUrl(dateInfo.url)) return;
+    gd._progressionNavigate(dateInfo.url, openInNewTab);
+  };
+
+  if (typeof gd.addEventListener === 'function' && !gd._progressionClickBound) {
+    gd._progressionClickBound = true;
+    gd.addEventListener('click', e => {
+      const dateList = gd._progressionDates || [];
+      if (dateList.length === 0) return;
+
+      const target = e.target;
+      let foundIdx = -1;
+
+      if (target && typeof target.closest === 'function') {
+        const tickEl = target.closest('.xtick, .xtick text, .xtick tspan, .xaxislayer-above text, .xaxislayer-above g');
+        if (tickEl) {
+          const firstTspan = typeof tickEl.querySelector === 'function' ? tickEl.querySelector('tspan') : null;
+          const text = ((firstTspan ? firstTspan.textContent : tickEl.textContent) || '').trim();
+          for (let i = 0; i < dateList.length; i++) {
+            const dStr = String(dateList[i].date || '');
+            if (text === dStr || (dStr && text.includes(dStr))) {
+              foundIdx = i;
+              break;
+            }
+          }
+          if (foundIdx === -1) {
+            const xtick = target.closest('.xtick');
+            if (xtick && xtick.parentElement) {
+              const allTicks = Array.from(xtick.parentElement.querySelectorAll('.xtick'));
+              const tickIdx = allTicks.indexOf(xtick);
+              if (tickIdx >= 0 && tickIdx < dateList.length) {
+                foundIdx = tickIdx;
+              }
+            }
+          }
+        }
+      }
+
+      if (foundIdx === -1 && typeof gd.getBoundingClientRect === 'function') {
+        const rect = gd.getBoundingClientRect();
+        const clickX = e.clientX - rect.left;
+        const clickY = e.clientY - rect.top;
+
+        const fullLayout = gd._fullLayout;
+        if (fullLayout && fullLayout.xaxis && fullLayout.yaxis) {
+          const xOffset = fullLayout.xaxis._offset !== undefined ? fullLayout.xaxis._offset : 65;
+          const xLength = fullLayout.xaxis._length !== undefined ? fullLayout.xaxis._length : (rect.width - 95);
+          const yBottom = (fullLayout.yaxis._offset !== undefined ? fullLayout.yaxis._offset : 20) +
+                          (fullLayout.yaxis._length !== undefined ? fullLayout.yaxis._length : (rect.height - 90));
+
+          if (clickY >= yBottom - 5 && clickX >= xOffset && clickX <= xOffset + xLength) {
+            const idx = Math.floor(((clickX - xOffset) / xLength) * dateList.length);
+            if (idx >= 0 && idx < dateList.length) {
+              foundIdx = idx;
+            }
+          }
+        }
+      }
+
+      if (foundIdx !== -1) {
+        tryNavigate(dateList[foundIdx], Boolean(e.ctrlKey || e.metaKey));
+      }
+    });
+  }
+
+  if (typeof gd.on === 'function' && !gd._progressionPlotlyClickBound) {
+    gd._progressionPlotlyClickBound = true;
+    gd.on('plotly_click', eventData => {
+      const dateList = gd._progressionDates || [];
+      const pt = eventData && eventData.points && eventData.points[0];
+      if (!pt) return;
+      const dateInfo = dateList.find(d => d.date === pt.x);
+      if (!dateInfo) return;
+      const ev = eventData.event || {};
+      tryNavigate(dateInfo, Boolean(ev.ctrlKey || ev.metaKey));
+    });
+  }
+}
+
+/**
+ * Renders an interactive Plotly violin + trend progression plot across meeting dates.
+ */
+function renderProgressionPlot(gd, plot, currentDate = '', onNavigate = null) {
+  if (!gd || !plot || !Array.isArray(plot.dates) || plot.dates.length === 0) return;
+
+  const dates = plot.dates;
+  const allDates = dates.map(d => d.date);
+  const navigateFn = typeof onNavigate === 'function' ? onNavigate : defaultNavigate;
+
+  let ymin = Number(plot.ymin);
+  let ymax = Number(plot.ymax);
+  if (!Number.isFinite(ymin) || !Number.isFinite(ymax) || ymax <= ymin) {
+    const allTimes = [];
+    dates.forEach(d => {
+      (d.laps || []).forEach(l => {
+        if (Number.isFinite(l.t) && l.t > 0) allTimes.push(l.t);
+      });
+    });
+    const minT = allTimes.length > 0 ? Math.min(...allTimes) : 0;
+    ymin = Math.max(0, minT - 1);
+    ymax = ymin + 15;
+  }
+
+  let hasOutliers = false;
+  let maxObservedInRange = ymin;
+
+  const perDateBuckets = dates.map(dateInfo => {
+    const validInRange = [];
+    const validOutliers = [];
+    const deletedLaps = [];
+
+    (dateInfo.laps || []).forEach(lap => {
+      if (!Number.isFinite(lap.t) || lap.t <= 0) return;
+      if (lap.deleted) {
+        deletedLaps.push(lap);
+      } else if (lap.t > ymax) {
+        hasOutliers = true;
+        validOutliers.push(lap);
+      } else if (lap.t >= ymin) {
+        validInRange.push(lap);
+        if (lap.t > maxObservedInRange) {
+          maxObservedInRange = lap.t;
+        }
+      }
+    });
+
+    return { dateInfo, validInRange, validOutliers, deletedLaps };
+  });
+
+  let overflowY;
+  let yRangeTop;
+  if (hasOutliers) {
+    overflowY = ymax + (ymax - ymin) * 0.03;
+    yRangeTop = overflowY + (ymax - ymin) * 0.04;
+  } else if (maxObservedInRange > ymin) {
+    yRangeTop = Math.min(ymax, maxObservedInRange + Math.max(0.5, (maxObservedInRange - ymin) * 0.15));
+    overflowY = yRangeTop;
+  } else {
+    yRangeTop = ymax;
+    overflowY = ymax;
+  }
+
+  const topTickLimit = hasOutliers ? ymax : yRangeTop;
+  const span = Math.max(0.5, topTickLimit - ymin);
+  let step;
+  if (span <= 3) step = 0.5;
+  else if (span <= 8) step = 1;
+  else if (span <= 18) step = 2;
+  else if (span <= 45) step = 5;
+  else step = 10;
+
+  const firstTick = Math.ceil(ymin / step) * step;
+  const tickvals = [];
+  for (let v = firstTick; v <= topTickLimit + 1e-6; v += step) {
+    tickvals.push(parseFloat(v.toFixed(3)));
+  }
+  if (tickvals.length === 0) {
+    tickvals.push(parseFloat(ymin.toFixed(3)), parseFloat(topTickLimit.toFixed(3)));
+  }
+  const ticktext = tickvals.map(v => formatAxisLapTime(v, step));
+
+  const data = [];
+  const outlierX = [];
+  const outlierY = [];
+  const outlierColors = [];
+  const outlierText = [];
+
+  const delX = [];
+  const delY = [];
+  const delText = [];
+
+  const formatLapHover = (dateInfo, lap, suffix = '') => {
+    const session = lap.session ? ` — ${escHtml(lap.session)}` : '';
+    const driver = lap.driver ? ` (${escHtml(lap.driver)})` : '';
+    const sfx = suffix ? ` ${suffix}` : '';
+    return `${escHtml(dateInfo.date)}${session}<br>Lap ${lap.lap}: ${formatLapTime(lap.t)}${driver}${sfx}`;
+  };
+
+  perDateBuckets.forEach(({ dateInfo, validInRange, validOutliers, deletedLaps }) => {
+    const isCurrent = isCurrentDateInfo(dateInfo, currentDate);
+    const color = isCurrent ? '#fb923c' : '#38bdf8';
+
+    if (validInRange.length > 0) {
+      data.push({
+        type: 'violin',
+        x: new Array(validInRange.length).fill(dateInfo.date),
+        y: validInRange.map(l => l.t),
+        name: dateInfo.date,
+        box: { visible: false },
+        line: { color: color },
+        fillcolor: color + '44',
+        meanline: { visible: true, color: '#ffffff' },
+        points: 'all',
+        jitter: 0.35,
+        pointpos: 0,
+        spanmode: 'hard',
+        scalemode: 'width',
+        orientation: 'v',
+        text: validInRange.map(l => formatLapHover(dateInfo, l)),
+        hoverinfo: 'text',
+        showlegend: false
+      });
+    }
+
+    validOutliers.forEach(lap => {
+      outlierX.push(dateInfo.date);
+      outlierY.push(overflowY);
+      outlierColors.push(color);
+      outlierText.push(formatLapHover(dateInfo, lap, '(Outlier)'));
+    });
+
+    deletedLaps.forEach(lap => {
+      delX.push(dateInfo.date);
+      delY.push(Math.min(lap.t, overflowY));
+      delText.push(formatLapHover(dateInfo, lap, '(Deleted)'));
+    });
+  });
+
+  const bestX = [];
+  const bestY = [];
+  const bestText = [];
+  let prevBest = null;
+
+  dates.forEach(dateInfo => {
+    if (!(Number.isFinite(dateInfo.best_lap) && dateInfo.best_lap > 0)) return;
+    const isCurrent = isCurrentDateInfo(dateInfo, currentDate);
+    let deltaStr = '';
+    if (prevBest !== null) {
+      const diff = dateInfo.best_lap - prevBest;
+      const sign = diff > 0 ? '+' : '';
+      deltaStr = `<br>vs prev: ${sign}${diff.toFixed(3)}s`;
+    }
+    prevBest = dateInfo.best_lap;
+
+    const paceStr = Number.isFinite(dateInfo.pace) && dateInfo.pace > 0
+      ? `<br>Pace: ${formatLapTime(dateInfo.pace)}`
+      : '';
+    const countStr = Number.isFinite(dateInfo.lap_count)
+      ? `<br>Valid laps: ${dateInfo.lap_count}`
+      : '';
+    const hint = isCurrent
+      ? '<br>(Current)'
+      : (isSafeProgressionUrl(dateInfo.url) ? '<br>Click to open session' : '');
+
+    bestX.push(dateInfo.date);
+    bestY.push(Math.min(dateInfo.best_lap, overflowY));
+    bestText.push(
+      `<b>${escHtml(dateInfo.date)}</b><br>Best Lap: ${formatLapTime(dateInfo.best_lap)}${paceStr}${countStr}${deltaStr}${hint}`
+    );
+  });
+
+  if (bestX.length > 0) {
+    data.push({
+      type: 'scatter',
+      mode: 'lines+markers',
+      x: bestX,
+      y: bestY,
+      name: 'Best Lap',
+      line: { color: '#4ade80', width: 2, dash: 'dot' },
+      marker: { color: '#4ade80', size: 7, symbol: 'diamond' },
+      text: bestText,
+      hoverinfo: 'text',
+      showlegend: false
+    });
+  }
+
+  if (outlierX.length > 0) {
+    data.push({
+      type: 'scatter',
+      mode: 'markers',
+      x: outlierX,
+      y: outlierY,
+      name: 'Outliers',
+      marker: { color: outlierColors, size: 6, symbol: 'triangle-up', opacity: 0.85 },
+      text: outlierText,
+      hoverinfo: 'text',
+      showlegend: false
+    });
+  }
+
+  if (delX.length > 0) {
+    data.push({
+      type: 'scatter',
+      mode: 'markers',
+      x: delX,
+      y: delY,
+      name: 'Deleted Laps',
+      marker: { color: '#94a3b8', size: 6, symbol: 'x' },
+      text: delText,
+      hoverinfo: 'text',
+      showlegend: false
+    });
+  }
+
+  const dateLabels = dates.map(d => {
+    const isCurrent = isCurrentDateInfo(d, currentDate);
+    const bestStr = Number.isFinite(d.best_lap) && d.best_lap > 0 ? formatLapTime(d.best_lap) : '—';
+    if (isCurrent) {
+      return `<b><span style="color: #fb923c">${escHtml(d.date)}</span></b><br><span style="color: #fb923c">${bestStr}</span>`;
+    }
+    const dateColor = d.has_telemetry ? '#38bdf8' : '#e2e8f0';
+    return `<span style="color: ${dateColor}; font-weight: 600;">${escHtml(d.date)}</span><br><span style="color: #94a3b8">${bestStr}</span>`;
+  });
+
+  const layout = {
+    autosize: true,
+    dragmode: false,
+    paper_bgcolor: 'rgba(0,0,0,0)',
+    plot_bgcolor: 'rgba(0,0,0,0)',
+    font: { color: '#e2e8f0', family: 'Inter, sans-serif' },
+    margin: { l: 65, r: 25, t: 20, b: 65 },
+    yaxis: {
+      title: 'Lap Time',
+      range: [ymin, yRangeTop],
+      autorange: false,
+      gridcolor: 'rgba(255,255,255,0.1)',
+      zerolinecolor: 'rgba(255,255,255,0.1)',
+      tickvals: tickvals,
+      ticktext: ticktext,
+      fixedrange: true
+    },
+    xaxis: {
+      title: '',
+      type: 'category',
+      gridcolor: 'rgba(255,255,255,0.1)',
+      categoryorder: 'array',
+      categoryarray: allDates,
+      tickmode: 'array',
+      tickvals: allDates,
+      ticktext: dateLabels,
+      tickangle: 0,
+      fixedrange: true
+    },
+    violinmode: 'overlay',
+    violingap: 0.3,
+    violingroupgap: 0,
+    showlegend: false,
+    hovermode: 'closest'
+  };
+
+  Plotly.react(gd, data, layout, { responsive: true, displayModeBar: false });
+  attachProgressionClickHandlers(gd, dates, currentDate, navigateFn);
+}
+
+function resizeProgressionPlots() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const plots = document.querySelectorAll('#stats-progression-container .progression-plot-chart');
+  plots.forEach(gd => {
+    if (gd && gd.offsetParent !== null && typeof window !== 'undefined' && window.Plotly && window.Plotly.Plots && typeof window.Plotly.Plots.resize === 'function') {
+      window.Plotly.Plots.resize(gd);
+    }
   });
 }

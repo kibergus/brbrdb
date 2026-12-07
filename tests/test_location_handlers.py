@@ -880,19 +880,106 @@ def test_get_track_data_and_progression() -> None:
 
     # /api/track_progression
     assert client.get('/api/track_progression').status_code == 400
-    s_dry = _make_session('s1', track_conditions='Dry')
-    s_damp = _make_session('s2', track_conditions='Damp')
-    with patch('location_handlers.db.find_sessions', return_value=[s_damp, s_dry]):
+    s_dry_1 = _make_session('s1', date='2026-07-22', meeting_dir='/tmp/m1', track_conditions='Dry')
+    s_dry_2 = _make_session('s2', date='2026-07-29', meeting_dir='/tmp/m2', track_conditions='Dry')
+    s_damp_2 = _make_session('s3', date='2026-07-29', meeting_dir='/tmp/m2', track_conditions='Damp')
+
+    progression_df = pd.DataFrame([
+        # 2026-07-22 Dry (Practice: Lap 1 excluded from pace, Lap 2 & 3 valid, Lap 4 deleted)
+        {
+            'SessionID': 's1', 'SessionName': 'Practice 1', 'Name': 'Alice',
+            'Date': '2026-07-22', 'Lap': 1, 'LapTimeSeconds': 55.0,
+            'LapTimeDeleted': False, 'TrackConditions': 'Dry',
+        },
+        {
+            'SessionID': 's1', 'SessionName': 'Practice 1', 'Name': 'Alice',
+            'Date': '2026-07-22', 'Lap': 2, 'LapTimeSeconds': 49.0,
+            'LapTimeDeleted': False, 'TrackConditions': 'Dry',
+        },
+        {
+            'SessionID': 's1', 'SessionName': 'Practice 1', 'Name': 'Alice',
+            'Date': '2026-07-22', 'Lap': 3, 'LapTimeSeconds': 51.0,
+            'LapTimeDeleted': False, 'TrackConditions': 'Dry',
+        },
+        {
+            'SessionID': 's1', 'SessionName': 'Practice 1', 'Name': 'Alice',
+            'Date': '2026-07-22', 'Lap': 4, 'LapTimeSeconds': 47.0,
+            'LapTimeDeleted': True, 'TrackConditions': 'Dry',
+        },
+        # 2026-07-29 Dry (Final: Lap 1 included in pace)
+        {
+            'SessionID': 's2', 'SessionName': 'Final', 'Name': 'Alice',
+            'Date': '2026-07-29', 'Lap': 1, 'LapTimeSeconds': 48.0,
+            'LapTimeDeleted': False, 'TrackConditions': 'Dry',
+        },
+        {
+            'SessionID': 's2', 'SessionName': 'Final', 'Name': 'Alice',
+            'Date': '2026-07-29', 'Lap': 2, 'LapTimeSeconds': 47.0,
+            'LapTimeDeleted': False, 'TrackConditions': 'Dry',
+        },
+        # 2026-07-29 Damp
+        {
+            'SessionID': 's3', 'SessionName': 'Heat 1', 'Name': 'Alice',
+            'Date': '2026-07-29', 'Lap': 1, 'LapTimeSeconds': 53.5,
+            'LapTimeDeleted': False, 'TrackConditions': 'Damp',
+        },
+    ])
+
+    def _fake_has_telemetry(meeting_dir: str) -> bool:
+        return meeting_dir == '/tmp/m2'
+
+    with patch('location_handlers.db.get_track', return_value={'track_name': 'Dunkeswell'}), \
+         patch('location_handlers.db.find_sessions', return_value=[s_damp_2, s_dry_1, s_dry_2]), \
+         patch('location_handlers.db.load', return_value=progression_df), \
+         patch('location_handlers.db.has_telemetry', side_effect=_fake_has_telemetry):
         res = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell&date=2026-07-29')
         assert res.status_code == 200
-        plots = res.get_json()['plots']
+        payload = res.get_json()
+        assert payload['track'] == 'Dunkeswell'
+        assert payload['current_date'] == '2026-07-29'
+        plots = payload['plots']
         assert [p['condition'] for p in plots] == ['Dry', 'Damp']
         assert 'Dry Conditions' in plots[0]['title'] and 'Damp Conditions' in plots[1]['title']
+        assert plots[0]['ymin'] < plots[0]['ymax']
+        assert plots[0]['best_lap'] == 47.0
 
-    with patch('location_handlers.db.find_sessions', return_value=[]):
+        dry_dates = plots[0]['dates']
+        assert [d['date'] for d in dry_dates] == ['2026-07-22', '2026-07-29']
+        # 2026-07-22 has no telemetry -> meeting_view URL, single condition
+        assert dry_dates[0]['has_telemetry'] is False
+        assert dry_dates[0]['is_current'] is False
+        assert dry_dates[0]['url'].startswith('/meeting/kartsim/iame/2026-07-22/Dunkeswell')
+        assert dry_dates[0]['best_lap'] == 49.0  # deleted 47.0 ignored
+        assert dry_dates[0]['pace'] == 50.0  # (49 + 51) / 2, Lap 1 practice & deleted Lap 4 excluded
+        assert dry_dates[0]['lap_count'] == 3
+        assert any(lap.get('deleted') is True and lap['t'] == 47.0 for lap in dry_dates[0]['laps'])
+
+        # 2026-07-29 has telemetry and multiple conditions -> telemetry_view with track_conditions
+        assert dry_dates[1]['has_telemetry'] is True
+        assert dry_dates[1]['is_current'] is True
+        assert dry_dates[1]['url'].startswith('/telemetry/kartsim/iame/2026-07-29/Dunkeswell')
+        assert 'track_conditions=Dry' in dry_dates[1]['url']
+        assert dry_dates[1]['best_lap'] == 47.0
+        assert dry_dates[1]['pace'] == 47.5  # Final includes Lap 1
+
+    # Single condition on a date omits redundant track_conditions query param
+    with patch('location_handlers.db.get_track', return_value=None), \
+         patch('location_handlers.db.find_sessions', return_value=[s_dry_2]), \
+         patch('location_handlers.db.load', return_value=progression_df[progression_df['Date'] == '2026-07-29']), \
+         patch('location_handlers.db.has_telemetry', return_value=True):
+        res_single = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell')
+        assert res_single.status_code == 200
+        single_url = res_single.get_json()['plots'][0]['dates'][0]['url']
+        assert single_url.startswith('/telemetry/kartsim/iame/2026-07-29/Dunkeswell')
+        assert 'track_conditions=' not in single_url
+
+    # Empty data returns empty plots list
+    with patch('location_handlers.db.get_track', return_value=None), \
+         patch('location_handlers.db.find_sessions', return_value=[]), \
+         patch('location_handlers.db.load', return_value=pd.DataFrame()):
         res_all = client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell')
         assert res_all.status_code == 200
-        assert res_all.get_json()['plots'][0]['title'] == 'All Conditions'
+        assert res_all.get_json()['plots'] == []
 
     with patch('auth.get_current_acl', return_value={'see_telemetry': ['rotax']}):
         assert client.get('/api/track_progression?league=kartsim&class_name=iame&track=Dunkeswell').status_code == 403

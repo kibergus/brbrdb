@@ -1317,9 +1317,67 @@ body.telemetry-page .sidebar {
 #stats-plot-apex-speeds .xaxislayer-above,
 #stats-plot-apex-speeds .xtick,
 #stats-plot-apex-speeds .xtick text,
-#stats-plot-apex-speeds .xtick tspan {
+#stats-plot-apex-speeds .xtick tspan,
+.progression-plot-chart .xaxislayer-above,
+.progression-plot-chart .xtick,
+.progression-plot-chart .xtick text,
+.progression-plot-chart .xtick tspan {
     pointer-events: all !important;
     cursor: pointer !important;
+}
+
+.progression-card-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1.25rem;
+    margin-bottom: 0.75rem;
+}
+
+.progression-card-header h3 {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.progression-card-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.progression-best-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.55rem;
+    border-radius: 6px;
+    background: rgba(74, 222, 128, 0.12);
+    border: 1px solid rgba(74, 222, 128, 0.3);
+    color: #4ade80;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.progression-hint {
+    color: var(--text-secondary);
+    opacity: 0.8;
+}
+
+.progression-plot-scroll {
+    overflow-x: auto;
+    width: 100%;
+}
+
+@media (max-width: 768px) {
+    .progression-card-header {
+        align-items: flex-start;
+        gap: 0.4rem;
+    }
 }
 
 .report-iframe {

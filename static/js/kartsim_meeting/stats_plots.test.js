@@ -22,7 +22,9 @@ import {
     computeGroupBTurnDiffs,
     renderStatsMinimap,
     renderTurnGapsPlot,
-    renderStatsPlots
+    renderStatsPlots,
+    renderProgressionPlot,
+    isSafeProgressionUrl
 } from './stats_plots.js';
 import { state } from './state.js';
 import { selectTurnAndSwitchToMap } from './lap_selection.js';
@@ -234,5 +236,183 @@ describe('stats_plots.js', () => {
             }
         });
         expect(selectTurnAndSwitchToMap).toHaveBeenCalledWith(0);
+    });
+
+    it('validates progression URLs safely', () => {
+        expect(isSafeProgressionUrl('/telemetry/kartsim/iame/2026-12-07/Track')).toBe(true);
+        expect(isSafeProgressionUrl('https://example.com/path')).toBe(true);
+        expect(isSafeProgressionUrl('//evil.com/path')).toBe(false);
+        expect(isSafeProgressionUrl('javascript:alert(1)')).toBe(false);
+        expect(isSafeProgressionUrl('')).toBe(false);
+        expect(isSafeProgressionUrl(null)).toBe(false);
+    });
+
+    it('renders Plotly progression violins, trend line, outliers, deleted laps, and escapes HTML', () => {
+        const mockGd = {
+            id: 'stats-plot-progression-0',
+            addEventListener: vi.fn(),
+            on: vi.fn()
+        };
+        const mockPlotlyReact = vi.fn();
+        global.Plotly = { react: mockPlotlyReact, Plots: { resize: vi.fn() } };
+
+        renderProgressionPlot(mockGd, {
+            title: 'Dry Conditions',
+            ymin: 60.0,
+            ymax: 70.0,
+            best_lap: 62.5,
+            dates: [
+                {
+                    date: '2026-11-24',
+                    url: '/telemetry/kartsim/iame/2026-11-24/Willow%20Springs',
+                    has_telemetry: true,
+                    is_current: false,
+                    best_lap: 64.0,
+                    pace: 65.5,
+                    lap_count: 3,
+                    laps: [
+                        { t: 64.0, lap: 1, session: '<b>Practice</b>', driver: '<script>x</script>' },
+                        { t: 66.0, lap: 2, session: 'Practice', driver: 'Driver A' },
+                        { t: 75.0, lap: 3, session: 'Practice', driver: 'Driver A' }, // Outlier > ymax
+                        { t: 63.0, lap: 4, session: 'Practice', driver: 'Driver A', deleted: true }
+                    ]
+                },
+                {
+                    date: '2026-12-07',
+                    url: '/telemetry/kartsim/iame/2026-12-07/Willow%20Springs',
+                    has_telemetry: true,
+                    is_current: true,
+                    best_lap: 62.5,
+                    pace: 63.1,
+                    lap_count: 1,
+                    laps: [
+                        { t: 62.5, lap: 1, session: 'Qualifying', driver: 'Driver A' }
+                    ]
+                }
+            ]
+        }, '2026-12-07');
+
+        expect(mockPlotlyReact).toHaveBeenCalledTimes(1);
+        const [, data, layout, config] = mockPlotlyReact.mock.calls[0];
+        expect(config).toEqual({ responsive: true, displayModeBar: false });
+
+        const violins = data.filter(t => t.type === 'violin');
+        expect(violins).toHaveLength(2);
+        expect(violins[0].line.color).toBe('#38bdf8');
+        expect(violins[1].line.color).toBe('#fb923c');
+        expect(violins[0].orientation).toBe('v');
+        expect(violins[0].width).toBeUndefined();
+        expect(violins[0].text[0]).toContain('&lt;b&gt;Practice&lt;/b&gt;');
+        expect(violins[0].text[0]).toContain('&lt;script&gt;x&lt;/script&gt;');
+
+        expect(layout.xaxis.type).toBe('category');
+        expect(layout.violinmode).toBe('overlay');
+        expect(layout.violingap).toBe(0.3);
+        expect(layout.violingroupgap).toBe(0);
+
+        const bestTrace = data.find(t => t.name === 'Best Lap');
+        expect(bestTrace).toBeDefined();
+        expect(bestTrace.y).toEqual([64.0, 62.5]);
+
+        const outlierTrace = data.find(t => t.name === 'Outliers');
+        expect(outlierTrace).toBeDefined();
+        expect(outlierTrace.x).toEqual(['2026-11-24']);
+        expect(outlierTrace.y[0]).toBeGreaterThan(70.0);
+
+        const deletedTrace = data.find(t => t.name === 'Deleted Laps');
+        expect(deletedTrace).toBeDefined();
+        expect(deletedTrace.marker.symbol).toBe('x');
+
+        // >= 60s y-axis tick formatting as M:SS
+        expect(layout.yaxis.ticktext.some(lbl => lbl.includes(':'))).toBe(true);
+        expect(layout.xaxis.ticktext[1]).toContain('#fb923c');
+    });
+
+    it('tightens progression y-axis when there are no outliers and handles click navigation safely', () => {
+        let domClickHandler = null;
+        let plotlyClickHandler = null;
+        const mockGd = {
+            id: 'stats-plot-progression-0',
+            addEventListener: vi.fn((ev, cb) => {
+                if (ev === 'click') domClickHandler = cb;
+            }),
+            on: vi.fn((ev, cb) => {
+                if (ev === 'plotly_click') plotlyClickHandler = cb;
+            })
+        };
+        global.Plotly = { react: vi.fn(), Plots: { resize: vi.fn() } };
+        const onNavigate = vi.fn();
+
+        renderProgressionPlot(mockGd, {
+            title: 'All Conditions',
+            ymin: 46.0,
+            ymax: 61.0,
+            best_lap: 47.64,
+            dates: [
+                {
+                    date: '2026-11-24',
+                    url: '/telemetry/kartsim/iame/2026-11-24/Willow',
+                    has_telemetry: true,
+                    is_current: false,
+                    best_lap: 49.0,
+                    laps: [{ t: 49.0, lap: 1, session: 'Practice', driver: 'A' }]
+                },
+                {
+                    date: '2026-12-06',
+                    url: 'javascript:alert(1)',
+                    has_telemetry: false,
+                    is_current: false,
+                    best_lap: 48.0,
+                    laps: [{ t: 48.0, lap: 1, session: 'Practice', driver: 'A' }]
+                },
+                {
+                    date: '2026-12-07',
+                    url: '/telemetry/kartsim/iame/2026-12-07/Willow',
+                    has_telemetry: true,
+                    is_current: true,
+                    best_lap: 47.64,
+                    laps: [{ t: 47.64, lap: 1, session: 'Practice', driver: 'A' }]
+                }
+            ]
+        }, '2026-12-07', onNavigate);
+
+        const [, , layout] = global.Plotly.react.mock.calls[0];
+        // Tightened below full ymax=61 since max observed is 49
+        expect(layout.yaxis.range[1]).toBeLessThan(61.0);
+
+        // Clicking current date tick should not navigate
+        domClickHandler({
+            ctrlKey: false,
+            metaKey: false,
+            target: {
+                closest: () => ({
+                    textContent: '2026-12-07 47.640',
+                    querySelector: () => ({ textContent: '2026-12-07' })
+                })
+            }
+        });
+        expect(onNavigate).not.toHaveBeenCalled();
+
+        // Clicking unsafe URL should not navigate
+        plotlyClickHandler({ points: [{ x: '2026-12-06' }], event: {} });
+        expect(onNavigate).not.toHaveBeenCalled();
+
+        // Clicking valid previous date tick navigates
+        domClickHandler({
+            ctrlKey: true,
+            metaKey: false,
+            target: {
+                closest: () => ({
+                    textContent: '2026-11-24 49.000',
+                    querySelector: () => ({ textContent: '2026-11-24' })
+                })
+            }
+        });
+        expect(onNavigate).toHaveBeenCalledWith('/telemetry/kartsim/iame/2026-11-24/Willow', true);
+
+        // Clicking point navigates in same tab
+        onNavigate.mockClear();
+        plotlyClickHandler({ points: [{ x: '2026-11-24' }], event: { ctrlKey: false, metaKey: false } });
+        expect(onNavigate).toHaveBeenCalledWith('/telemetry/kartsim/iame/2026-11-24/Willow', false);
     });
 });

@@ -87,7 +87,10 @@ vi.mock('./plots_sync.js', () => ({
 }));
 
 vi.mock('./stats_plots.js', () => ({
-    renderStatsPlots: vi.fn()
+    renderStatsPlots: vi.fn(),
+    renderProgressionPlot: vi.fn(),
+    resizeProgressionPlots: vi.fn(),
+    isSafeProgressionUrl: vi.fn(url => typeof url === 'string' && /^(?:\/(?!\/)|https?:\/\/)/.test(url))
 }));
 
 vi.mock('./url_sync.js', () => ({
@@ -244,8 +247,9 @@ describe('lap_selection.js', () => {
     });
 
     describe('showStatsSubTab', () => {
-        it('switches between overview and progression subtabs and sanitizes progression plot cards', async () => {
+        it('switches between overview and progression subtabs and renders sanitized HTML progression cards with date links', async () => {
             resetProgressionLoaded();
+            vi.clearAllMocks();
             const mockOverviewBtn = { classList: { toggle: vi.fn() } };
             const mockProgressionBtn = { classList: { toggle: vi.fn() } };
             const mockOverviewPane = { classList: { toggle: vi.fn() }, style: {} };
@@ -256,6 +260,7 @@ describe('lap_selection.js', () => {
             };
             const createdCards = [];
             const mockContainer = { innerHTML: '', appendChild: vi.fn(c => createdCards.push(c)) };
+            const mockPlotEl = { id: 'stats-plot-progression-0' };
 
             vi.stubGlobal('document', {
                 getElementById: vi.fn(id => ({
@@ -263,15 +268,60 @@ describe('lap_selection.js', () => {
                     'stats-tab-btn-progression': mockProgressionBtn,
                     'stats-subtab-overview': mockOverviewPane,
                     'stats-subtab-progression': mockProgressionPane,
-                    'stats-progression-container': mockContainer
+                    'stats-progression-container': mockContainer,
+                    'stats-plot-progression-0': mockPlotEl
                 }[id] || null)),
-                createElement: vi.fn(() => ({ className: '', innerHTML: '', querySelector: vi.fn().mockReturnValue(null) }))
+                createElement: vi.fn(() => ({
+                    className: '',
+                    innerHTML: '',
+                    querySelector: vi.fn(sel => (sel === '.progression-plot-chart' || sel.startsWith('#stats-plot-progression-') ? mockPlotEl : null))
+                }))
             });
             vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
                 json: () => Promise.resolve({
                     plots: [
-                        { condition: 'Dry', title: 'Dry Conditions', plot_url: '/track_plot/kartsim/iame/Dunkeswell/Dry.png' },
-                        { condition: 'XSS', title: '<img src=x onerror=1>', plot_url: 'javascript:alert(1)' }
+                        {
+                            condition: 'Dry',
+                            title: 'Dry Conditions',
+                            ymin: 46.0,
+                            ymax: 61.0,
+                            best_lap: 47.64,
+                            dates: [
+                                {
+                                    date: '2026-07-22',
+                                    url: '/telemetry/kartsim/iame/2026-07-22/Dunkeswell',
+                                    has_telemetry: true,
+                                    is_current: false,
+                                    best_lap: 48.1,
+                                    laps: [{ t: 48.1, lap: 1, session: 'Practice', driver: 'A' }]
+                                },
+                                {
+                                    date: '2026-07-29',
+                                    url: '/telemetry/kartsim/iame/2026-07-29/Dunkeswell',
+                                    has_telemetry: true,
+                                    is_current: true,
+                                    best_lap: 47.64,
+                                    laps: [{ t: 47.64, lap: 1, session: 'Practice', driver: 'A' }]
+                                }
+                            ]
+                        },
+                        {
+                            condition: 'XSS',
+                            title: '<img src=x onerror=1>',
+                            ymin: 45.0,
+                            ymax: 60.0,
+                            best_lap: 46.0,
+                            dates: [
+                                {
+                                    date: '<svg onload=1>',
+                                    url: 'javascript:alert(1)',
+                                    has_telemetry: false,
+                                    is_current: false,
+                                    best_lap: 46.0,
+                                    laps: [{ t: 46.0, lap: 1, session: 'S', driver: 'D' }]
+                                }
+                            ]
+                        }
                     ]
                 })
             }));
@@ -289,10 +339,26 @@ describe('lap_selection.js', () => {
 
             await new Promise(resolve => setTimeout(resolve, 0));
             expect(createdCards).toHaveLength(2);
+            expect(createdCards[0].innerHTML).toContain('progression-plot-chart');
+            expect(createdCards[0].innerHTML).not.toContain('progression-nav-strip');
+            expect(createdCards[0].innerHTML).not.toContain('progression-date-pill');
+            expect(statsPlots.renderProgressionPlot).toHaveBeenCalledTimes(2);
+            expect(statsPlots.renderProgressionPlot).toHaveBeenCalledWith(
+                mockPlotEl,
+                expect.objectContaining({ title: 'Dry Conditions' }),
+                '2026-07-29'
+            );
+
             expect(createdCards[1].innerHTML).toContain('&lt;img src=x onerror=1&gt;');
             expect(createdCards[1].innerHTML).not.toContain('<img src=x');
-            expect(createdCards[1].innerHTML).toContain('src=""');
             expect(createdCards[1].innerHTML).not.toContain('javascript:');
+
+            // Switching back to progression after loaded should resize rather than re-fetch
+            showStatsSubTab('overview');
+            showStatsSubTab('progression');
+            await new Promise(resolve => setTimeout(resolve, 120));
+            expect(fetch).toHaveBeenCalledTimes(1);
+            expect(statsPlots.resizeProgressionPlots).toHaveBeenCalled();
         });
     });
 

@@ -19,10 +19,10 @@
  * UI interaction logic: tab switching, lap list rendering, and selection.
  */
 import { state } from './state.js';
-import { parseLapTime } from '../utils.js';
+import { parseLapTime, formatLapTime } from '../utils.js';
 import { getTurnTime, animateSlider, getPointAtDistance } from './telemetry.js';
 import { updateTelemetryPlots, updateAccelerationPlot, updateSlipAnglePlot, renderExpandablePlots, updateExpandablePlotsVisibility, togglePlot, setVisiblePlots, applyTelemetryXRange } from './plots_sync.js';
-import { renderStatsPlots } from './stats_plots.js';
+import { renderStatsPlots, renderProgressionPlot, resizeProgressionPlots } from './stats_plots.js';
 import { initMap, loadTrackPoints, updateAllPolylineColors, getReferenceLap, updateDistanceMarker, setMapType, setTrajectoryColorMode, matchesRequestedLap, createLapPolylines } from './map.js';
 import { debouncedUpdateURL } from './url_sync.js';
 import { GROUP_PALETTE, getGroupColor } from './palette.js';
@@ -520,7 +520,11 @@ export function showStatsSubTab(subTabId) {
                 });
             }, 100);
         } else if (subTabId === 'progression') {
-            loadProgressionPlots();
+            if (progressionLoaded) {
+                setTimeout(() => resizeProgressionPlots(), 100);
+            } else {
+                loadProgressionPlots();
+            }
         }
     } catch (e) {
         console.error("Error in showStatsSubTab:", e);
@@ -566,33 +570,37 @@ export function loadProgressionPlots() {
             data.plots.forEach((plot, index) => {
                 const card = document.createElement('div');
                 card.className = 'plot-card';
-                const loadingId = `loading-progression-${index}`;
-                const imgId = `plot-img-progression-${index}`;
-                const rawUrl = String(plot.plot_url || '');
-                const safePlotUrl = /^(?:\/(?!\/)|https?:\/\/)/.test(rawUrl) ? rawUrl : '';
+                const dates = Array.isArray(plot.dates) ? plot.dates : [];
+                const plotId = `stats-plot-progression-${index}`;
+                const overallBest = (Number.isFinite(plot.best_lap) && plot.best_lap > 0)
+                    ? formatLapTime(plot.best_lap)
+                    : '—';
+                const minWidthStyle = dates.length > 10 ? ` min-width: ${dates.length * 95}px;` : '';
 
                 card.innerHTML = `
-                    <h3 style="margin-bottom: 1rem;">${escHtml(plot.title)}</h3>
-                    <div class="plot-loading" id="${loadingId}">
-                        <div class="spinner"></div> Generating progression plot...
+                    <div class="progression-card-header">
+                        <h3>${escHtml(plot.title)}</h3>
+                        <div class="progression-card-meta">
+                            <span class="progression-best-badge">Best: ${escHtml(overallBest)}</span>
+                            <span>${dates.length} ${dates.length === 1 ? 'date' : 'dates'}</span>
+                            <span class="progression-hint">Click a date to open session</span>
+                        </div>
                     </div>
-                    <img id="${imgId}"
-                        src="${escHtml(safePlotUrl)}"
-                        alt="${escHtml(track)} - ${escHtml(plot.title)} Progression" style="display: none; width: 100%; height: auto;">
+                    <div class="progression-plot-scroll">
+                        <div id="${plotId}" class="progression-plot-chart" style="width: 100%; height: 460px;${minWidthStyle}"></div>
+                    </div>
                 `;
 
                 container.appendChild(card);
 
-                const img = card.querySelector(`#${imgId}`);
-                const loading = card.querySelector(`#${loadingId}`);
-                if (img && loading) {
-                    img.onload = () => {
-                        loading.style.display = 'none';
-                        img.style.display = 'block';
-                    };
-                    img.onerror = () => {
-                        loading.textContent = 'Failed to load plot.';
-                    };
+                const plotEl = (typeof card.querySelector === 'function' ? card.querySelector(`#${plotId}`) : null) || document.getElementById(plotId);
+                renderProgressionPlot(plotEl, plot, date);
+
+                if (dates.length > 10 && typeof card.querySelector === 'function') {
+                    const scrollEl = card.querySelector('.progression-plot-scroll');
+                    if (scrollEl && typeof scrollEl.scrollLeft === 'number' && typeof scrollEl.scrollWidth === 'number') {
+                        scrollEl.scrollLeft = scrollEl.scrollWidth;
+                    }
                 }
             });
         })
@@ -683,6 +691,7 @@ export function showTab(tabId) {
                             const gd = document.getElementById(id);
                             if (gd && window.Plotly && window.Plotly.Plots) Plotly.Plots.resize(gd);
                         });
+                        resizeProgressionPlots();
                     }, 100);
                 } else if (tabId === 'map') {
                     if (state.map && typeof window !== 'undefined' && window.google && window.google.maps) {

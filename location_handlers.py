@@ -26,6 +26,8 @@ from flask import Blueprint, render_template, abort, request, jsonify, Response,
 import werkzeug.wrappers as werkzeug_wrappers
 
 from database import db, config
+import aliases
+import plot_config
 import plot_handlers
 from race_tools import sanitize
 import pandas as pd
@@ -1862,7 +1864,80 @@ def get_track_progression() -> Response | tuple[Response, int]:
     if not auth.can_see_telemetry(acl, league=league):
         return jsonify({'error': 'Access to the telemetry data is restricted'}), 403
 
-    sessions = db.find_sessions(leagues=league, classes=class_name, track=track)
+    canonical_track = _canonical_track_name(track) or track
+    sessions = db.find_sessions(leagues=league, classes=class_name, track=canonical_track)
+
+    hero_names = tuple(plot_handlers.get_hero_names())
+    load_names = hero_names if (aliases.is_sim_league(league) and hero_names) else None
+    df = db.load(
+        leagues=league,
+        classes=class_name,
+        track=canonical_track,
+        driver_names=load_names,
+    )
+
+    empty_payload = {
+        'league': league,
+        'class_name': class_name,
+        'track': canonical_track,
+        'current_date': date,
+        'plots': [],
+    }
+    if df is None or df.empty or 'LapTimeSeconds' not in df.columns or 'Lap' not in df.columns:
+        return jsonify(empty_payload)
+
+    plot_df = df[(df['LapTimeSeconds'] > 0) & (df['Lap'] > 0)].copy()
+    if plot_df.empty:
+        return jsonify(empty_payload)
+
+    if 'LapTimeDeleted' in plot_df.columns:
+        plot_df['LapTimeDeleted'] = plot_df['LapTimeDeleted'].fillna(False).astype(bool)
+    else:
+        plot_df['LapTimeDeleted'] = False
+    for col in ('Date', 'SessionName', 'SessionID', 'Name', 'TrackConditions'):
+        if col in plot_df.columns:
+            plot_df[col] = plot_df[col].fillna('').astype(str)
+        else:
+            plot_df[col] = ''
+
+    # Precompute per-date telemetry availability and track condition sets.
+    telemetry_dir_cache: dict[str, bool] = {}
+    date_has_telemetry: dict[str, bool] = {}
+    date_conditions: dict[str, set[str]] = {}
+    for s in sessions:
+        s_date = str(s.date)
+        meeting_dir = getattr(s, 'meeting_dir', None)
+        if meeting_dir:
+            if meeting_dir not in telemetry_dir_cache:
+                telemetry_dir_cache[meeting_dir] = bool(db.has_telemetry(meeting_dir))
+            if telemetry_dir_cache[meeting_dir]:
+                date_has_telemetry[s_date] = True
+        else:
+            date_has_telemetry.setdefault(s_date, False)
+        cond_val = getattr(s, 'track_conditions', None)
+        if cond_val:
+            date_conditions.setdefault(s_date, set()).add(str(cond_val))
+
+    def _build_date_url(d: str, cond: str | None) -> tuple[str, bool]:
+        has_tel = date_has_telemetry.get(d, False)
+        if has_tel:
+            kwargs: dict[str, Any] = {
+                'league': league,
+                'class_name': class_name,
+                'date': d,
+                'track': canonical_track,
+            }
+            if cond and len(date_conditions.get(d, set())) > 1:
+                kwargs['track_conditions'] = cond
+            return url_for('location.telemetry_view', **kwargs), True
+        return url_for(
+            'meeting_view',
+            league=league,
+            class_name=class_name,
+            date=d,
+            track=canonical_track,
+        ), False
+
     recorded_conditions = set(s.track_conditions for s in sessions if s.track_conditions)
 
     def _condition_sort_key(c: str) -> tuple[int, str]:
@@ -1879,34 +1954,77 @@ def get_track_progression() -> Response | tuple[Response, int]:
 
     sorted_conditions = sorted(list(recorded_conditions), key=_condition_sort_key)
 
-    plots: list[dict[str, Any]] = []
+    condition_groups: list[tuple[str, str | None, pd.DataFrame]] = []
     if sorted_conditions:
         for cond in sorted_conditions:
-            plot_url = url_for(
-                'plots.track_plot',
-                league=league,
-                class_name=class_name,
-                track=track,
-                track_conditions=cond,
-                v=date
-            )
-            plots.append({
-                'condition': cond,
-                'title': f'{cond} Conditions',
-                'plot_url': plot_url
+            cond_df = plot_df[plot_df['TrackConditions'] == cond]
+            if not cond_df.empty:
+                condition_groups.append((f'{cond} Conditions', cond, cond_df))
+    if not condition_groups:
+        condition_groups.append(('All Conditions', None, plot_df))
+
+    plots: list[dict[str, Any]] = []
+    for title, group_cond, cond_df in condition_groups:
+        ymin = round(float(plot_config.get_ymin(cond_df['LapTimeSeconds'])), 3)
+        yrange = float(plot_config.get_yrange(league, class_name, cond_df['LapTimeSeconds']))
+        ymax = round(ymin + yrange, 3)
+
+        dates_payload: list[dict[str, Any]] = []
+        for d in sorted(cond_df['Date'].unique()):
+            day_df = cond_df[cond_df['Date'] == d]
+            valid_df = day_df[~day_df['LapTimeDeleted']]
+            best_source = valid_df if not valid_df.empty else day_df
+            best_lap = round(float(best_source['LapTimeSeconds'].min()), 3)
+
+            is_race_mask = day_df['SessionName'].str.contains('final|heat', case=False, na=False, regex=True)
+            pace_mask = (is_race_mask | (day_df['Lap'] > 1)) & (~day_df['LapTimeDeleted'])
+            pace_df = day_df[pace_mask]
+            pace = round(float(pace_df['LapTimeSeconds'].mean()), 3) if not pace_df.empty else None
+
+            day_sorted = day_df.sort_values(['SessionID', 'Lap'])
+            laps: list[dict[str, Any]] = []
+            for row in day_sorted.to_dict('records'):
+                lap_item: dict[str, Any] = {
+                    't': round(float(row['LapTimeSeconds']), 3),
+                    'lap': int(row['Lap']),
+                    'session': str(row['SessionName']),
+                    'session_id': str(row['SessionID']),
+                    'driver': str(row['Name']),
+                }
+                if bool(row['LapTimeDeleted']):
+                    lap_item['deleted'] = True
+                laps.append(lap_item)
+
+            non_empty_sids = {sid for sid in day_df['SessionID'] if sid}
+            session_count = len(non_empty_sids) if non_empty_sids else 1
+            url, has_tel = _build_date_url(d, group_cond)
+
+            dates_payload.append({
+                'date': d,
+                'url': url,
+                'has_telemetry': has_tel,
+                'is_current': bool(date and d == date),
+                'best_lap': best_lap,
+                'pace': pace,
+                'lap_count': int(len(valid_df)),
+                'session_count': session_count,
+                'laps': laps,
             })
-    else:
-        plot_url = url_for(
-            'plots.track_plot',
-            league=league,
-            class_name=class_name,
-            track=track,
-            v=date
-        )
+
+        overall_best = min(entry['best_lap'] for entry in dates_payload)
         plots.append({
-            'condition': None,
-            'title': 'All Conditions',
-            'plot_url': plot_url
+            'condition': group_cond,
+            'title': title,
+            'ymin': ymin,
+            'ymax': ymax,
+            'best_lap': overall_best,
+            'dates': dates_payload,
         })
 
-    return jsonify({'plots': plots})
+    return jsonify({
+        'league': league,
+        'class_name': class_name,
+        'track': canonical_track,
+        'current_date': date,
+        'plots': plots,
+    })
