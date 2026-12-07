@@ -1,0 +1,26 @@
+.leagues-container .grid {
+    row-gap: 0.75rem;
+}
+
+.leagues-container .league-card {
+    margin-bottom: 0;
+}
+
+.leagues-container .league-group-spacer {
+    height: 1.5rem;
+}
+
+@media (max-width: 768px) {
+    .leagues-container .grid {
+        grid-template-columns: 1fr;
+        row-gap: 0;
+    }
+
+    .leagues-container .league-card {
+        margin-bottom: 0;
+    }
+
+    .leagues-container .league-group-spacer {
+        height: 0.75rem;
+    }
+}
