@@ -245,13 +245,54 @@ class RaceDB:
             password=db_config['password']
         )
 
-        # Ensure schema evolution columns exist
+    def ensure_schema(self) -> None:
+        """Apply incremental schema migrations if any expected columns or tables are missing."""
         conn = self._pool.getconn()
+        ddl_executed = False
         try:
             with conn.cursor() as cur:
-                cur.execute('ALTER TABLE session_results ADD COLUMN IF NOT EXISTS deleted_lap_times REAL[];')
-                cur.execute('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS camera_projection JSONB;')
-            conn.commit()
+                cur.execute('''
+                    SELECT table_name, column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND (
+                        (table_name = 'session_results' AND column_name = 'deleted_lap_times')
+                        OR (table_name = 'sessions' AND column_name = 'camera_projection')
+                      )
+                ''')
+                existing_cols = set(cur.fetchall())
+
+                cur.execute("SELECT to_regclass('photo_tags'), to_regclass('idx_photo_tags_tag')")
+                reg_row = cur.fetchone()
+                has_photo_tags = bool(reg_row and reg_row[0] is not None)
+                has_photo_tags_idx = bool(reg_row and reg_row[1] is not None)
+
+                if ('session_results', 'deleted_lap_times') not in existing_cols:
+                    cur.execute('ALTER TABLE session_results ADD COLUMN IF NOT EXISTS deleted_lap_times REAL[];')
+                    ddl_executed = True
+
+                if ('sessions', 'camera_projection') not in existing_cols:
+                    cur.execute('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS camera_projection JSONB;')
+                    ddl_executed = True
+
+                if not has_photo_tags:
+                    cur.execute('''
+                        CREATE TABLE IF NOT EXISTS photo_tags (
+                            photo_id INTEGER NOT NULL REFERENCES photos (id) ON DELETE CASCADE,
+                            tag TEXT NOT NULL,
+                            PRIMARY KEY (photo_id, tag)
+                        );
+                    ''')
+                    ddl_executed = True
+
+                if not has_photo_tags_idx:
+                    cur.execute('CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags (tag);')
+                    ddl_executed = True
+
+            if ddl_executed:
+                conn.commit()
+            else:
+                conn.rollback()
         finally:
             self._pool.putconn(conn)
 

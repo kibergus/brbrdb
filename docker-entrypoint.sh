@@ -16,6 +16,8 @@
 
 set -e
 
+python -c "from database import db; db.ensure_schema()"
+
 python -m utils.compaction_daemon --interval 60 --idle-seconds 600 &
 DAEMON_PID=$!
 

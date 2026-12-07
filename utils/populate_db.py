@@ -197,6 +197,7 @@ def create_schema(conn: Any, drop_first: bool = False) -> None:
             print('Dropping existing tables...')
             cur.execute('DROP TABLE IF EXISTS plot_cache_session_tags CASCADE;')
             cur.execute('DROP TABLE IF EXISTS plot_cache CASCADE;')
+            cur.execute('DROP TABLE IF EXISTS photo_tags CASCADE;')
             cur.execute('DROP TABLE IF EXISTS photo_drivers CASCADE;')
             cur.execute('DROP TABLE IF EXISTS photos CASCADE;')
             cur.execute('DROP TABLE IF EXISTS videos CASCADE;')
@@ -310,6 +311,14 @@ def create_schema(conn: Any, drop_first: bool = False) -> None:
         ''')
 
         cur.execute('''
+            CREATE TABLE IF NOT EXISTS photo_tags (
+                photo_id INTEGER NOT NULL REFERENCES photos (id) ON DELETE CASCADE,
+                tag TEXT NOT NULL,
+                PRIMARY KEY (photo_id, tag)
+            );
+        ''')
+
+        cur.execute('''
             CREATE TABLE IF NOT EXISTS plot_cache (
                 key_hash TEXT PRIMARY KEY,
                 value BYTEA NOT NULL,
@@ -336,6 +345,7 @@ def create_schema(conn: Any, drop_first: bool = False) -> None:
         cur.execute('CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions (session_start_datetime);')
         cur.execute('CREATE INDEX IF NOT EXISTS idx_drivers_name ON drivers (driver_name);')
         cur.execute('CREATE INDEX IF NOT EXISTS idx_photo_drivers_driver ON photo_drivers (driver_id);')
+        cur.execute('CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags (tag);')
     conn.commit()
 
 

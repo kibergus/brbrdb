@@ -69,5 +69,6 @@ elif command -v fuser >/dev/null 2>&1; then
     sleep 1
 fi
 
+python -c "from database import db; db.ensure_schema()"
 flask run --port $PORT
 

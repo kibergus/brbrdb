@@ -30,38 +30,57 @@
 
 {% block content %}
 <div class="gallery-filter-bar">
-    <div class="filter-group">
-        <div>
-            <label for="class-select" class="filter-label">Class</label>
-            <select id="class-select" class="filter-select" onchange="updateFilters()">
-                <option value="">All Classes</option>
-                {% for c in available_classes %}
-                <option value="{{ c }}" {% if selected_class == c %}selected{% endif %}>{{ get_class_info(c).name }}</option>
-                {% endfor %}
-            </select>
+    <div class="gallery-filter-top">
+        <div class="filter-group">
+            <div>
+                <label for="class-select" class="filter-label">Class</label>
+                <select id="class-select" class="filter-select" onchange="updateFilters()">
+                    <option value="">All Classes</option>
+                    {% for c in available_classes %}
+                    <option value="{{ c }}" {% if selected_class == c %}selected{% endif %}>{{ get_class_info(c).name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div>
+                <label for="album-select" class="filter-label">Album</label>
+                <select id="album-select" class="filter-select" onchange="updateFilters()">
+                    <option value="">All Albums</option>
+                    {% for alb in available_albums %}
+                    <option value="{{ alb }}" {% if selected_album == alb %}selected{% endif %}>{{ alb }}</option>
+                    {% endfor %}
+                </select>
+            </div>
         </div>
 
         <div>
-            <label for="album-select" class="filter-label">Album</label>
-            <select id="album-select" class="filter-select" onchange="updateFilters()">
-                <option value="">All Albums</option>
-                {% for alb in available_albums %}
-                <option value="{{ alb }}" {% if selected_album == alb %}selected{% endif %}>{{ alb }}</option>
-                {% endfor %}
-            </select>
+            <a href="{{ url_for('gallery.gallery', league=league, meeting=meeting_date) }}" class="btn-reset">Reset Filters</a>
         </div>
     </div>
 
-    <div>
-        <a href="{{ url_for('gallery.gallery', league=league, meeting=meeting_date) }}" class="btn-reset">Reset Filters</a>
+    {% if filter_tags %}
+    <div class="tag-filter-row" id="tag-filter-row">
+        <span class="filter-label">Tags</span>
+        <div class="tag-filter-chips" id="tag-filter-chips">
+            {% for tag in filter_tags %}
+            <button type="button"
+                    class="tag-filter-chip{% if tag.lower() in selected_tags_lower %} active{% endif %}"
+                    data-tag="{{ tag }}"
+                    aria-pressed="{{ 'true' if tag.lower() in selected_tags_lower else 'false' }}"
+                    onclick="toggleTagFilter(this.dataset.tag)">
+                {{ tag }}
+            </button>
+            {% endfor %}
+        </div>
     </div>
+    {% endif %}
 </div>
 
 <div class="gallery-grid">
     {% if not photos and not videos %}
     <div class="no-media-msg">
         <h3>No media files found</h3>
-        <p>Try adjusting your session or class filters, or check back later.</p>
+        <p>Try adjusting your session, class, or tag filters, or check back later.</p>
     </div>
     {% endif %}
 
@@ -88,6 +107,7 @@
         {% endif %}
     {% endif %}
     <div class="gallery-card" data-small-url="{{ photo.small_url }}" data-full-url="{{ photo.full_url }}" data-filename="{{ photo.filename }}" data-caption="{{ caption }}" data-league="{{ league }}" data-meeting-folder="{{ photo.meeting_folder }}" onclick="openLightboxFromCard(this)">
+        <script type="application/json" class="photo-tags-json">{{ photo.tags | tojson }}</script>
         <div class="gallery-media-wrapper">
             <img src="{{ photo.thumb_url }}" alt="{{ photo.filename }}" loading="lazy">
         </div>
@@ -106,6 +126,18 @@
                 </div>
                 {% endif %}
             </div>
+            {% if photo.tags %}
+            <div class="photo-tags">
+                {% for tag in photo.tags %}
+                <button type="button"
+                        class="photo-tag{% if tag.lower() in selected_tags_lower %} active{% endif %}"
+                        data-tag="{{ tag }}"
+                        onclick="event.stopPropagation(); toggleTagFilter(this.dataset.tag)">
+                    {{ tag }}
+                </button>
+                {% endfor %}
+            </div>
+            {% endif %}
         </div>
     </div>
     {% endfor %}
@@ -160,6 +192,7 @@
             <img id="lightbox-img" class="lightbox-image" src="" alt="Photo Preview" draggable="false">
         </div>
         <div class="lightbox-info">
+            <div id="lightbox-tags" class="lightbox-tags" style="display: none;"></div>
             <div class="lightbox-actions">
                 <div class="lightbox-aspect-ratios">
                     <button type="button" class="btn-aspect" onclick="setCropRatio(4/5, this)">4:5</button>
@@ -263,11 +296,27 @@
 <script>
 const baseDocumentTitle = document.title;
 
-function updateFilters() {
+function getSelectedTags() {
+    const url = new URL(window.location.href);
+    const seen = new Set();
+    const tags = [];
+    for (const raw of url.searchParams.getAll('tag')) {
+        const cleaned = raw.trim();
+        if (!cleaned) continue;
+        const lower = cleaned.toLowerCase();
+        if (!seen.has(lower)) {
+            seen.add(lower);
+            tags.push(cleaned);
+        }
+    }
+    return tags;
+}
+
+function navigateWithFilters(tags) {
     const classVal = document.getElementById('class-select').value;
     const albumSelect = document.getElementById('album-select');
     const albumVal = albumSelect ? albumSelect.value : '';
-    
+
     const url = new URL(window.location.href);
     if (classVal) {
         url.searchParams.set('class', classVal);
@@ -281,12 +330,79 @@ function updateFilters() {
     } else {
         url.searchParams.delete('album');
     }
+
+    url.searchParams.delete('tag');
+    const seenTags = new Set();
+    for (const raw of (tags || [])) {
+        const cleaned = (raw || '').trim();
+        if (!cleaned) continue;
+        const lower = cleaned.toLowerCase();
+        if (!seenTags.has(lower)) {
+            seenTags.add(lower);
+            url.searchParams.append('tag', cleaned);
+        }
+    }
+
     url.searchParams.delete('session');
     url.searchParams.delete('session_id');
     url.searchParams.delete('photo');
     url.searchParams.delete('video');
 
     window.location.href = url.toString();
+}
+
+function toggleTagFilter(tag) {
+    const cleaned = (tag || '').trim();
+    if (!cleaned) return;
+    const lower = cleaned.toLowerCase();
+    const current = getSelectedTags();
+    const exists = current.some(t => t.toLowerCase() === lower);
+    const next = exists
+        ? current.filter(t => t.toLowerCase() !== lower)
+        : [...current, cleaned];
+    navigateWithFilters(next);
+}
+
+function updateFilters() {
+    navigateWithFilters(getSelectedTags());
+}
+
+function getPhotoTagsFromCard(card) {
+    if (!card) return [];
+    const tagsScript = card.querySelector('.photo-tags-json');
+    if (!tagsScript) return [];
+    try {
+        const parsed = JSON.parse(tagsScript.textContent || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function renderLightboxTags(tags) {
+    const container = document.getElementById('lightbox-tags');
+    if (!container) return;
+    container.innerHTML = '';
+    if (!Array.isArray(tags) || tags.length === 0) {
+        container.style.display = 'none';
+        return;
+    }
+    const activeTagsLower = new Set(getSelectedTags().map(t => t.toLowerCase()));
+    tags.forEach(tag => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'lightbox-tag';
+        if (activeTagsLower.has(String(tag).toLowerCase())) {
+            btn.classList.add('active');
+        }
+        btn.textContent = tag;
+        btn.onclick = (e) => {
+            e.stopPropagation();
+            toggleTagFilter(tag);
+        };
+        container.appendChild(btn);
+    });
+    container.style.display = 'flex';
 }
 
 let currentPhotoIndex = -1;
@@ -362,7 +478,9 @@ function openLightboxFromCard(card) {
         card.dataset.filename,
         card.dataset.caption,
         card.dataset.league,
-        card.dataset.meetingFolder
+        card.dataset.meetingFolder,
+        false,
+        getPhotoTagsFromCard(card)
     );
 }
 
@@ -382,7 +500,9 @@ function navigateLightbox(direction, event) {
         card.dataset.filename,
         card.dataset.caption,
         card.dataset.league,
-        card.dataset.meetingFolder
+        card.dataset.meetingFolder,
+        false,
+        getPhotoTagsFromCard(card)
     );
 }
 
@@ -884,13 +1004,15 @@ async function downloadCropped(event) {
     }
 }
 
-function openLightbox(smallUrl, fullUrl, filename, caption, league, meetingFolder, fromHistory = false) {
+function openLightbox(smallUrl, fullUrl, filename, caption, league, meetingFolder, fromHistory = false, tags = []) {
     const lightbox = document.getElementById('lightbox');
     const img = document.getElementById('lightbox-img');
     const shareBtn = document.getElementById('lightbox-share');
     const downloadBtn = document.getElementById('lightbox-download-crop');
     const moreBtn = document.getElementById('lightbox-more-btn');
     const nativeRatioBtn = document.getElementById('lightbox-native-ratio');
+
+    renderLightboxTags(tags);
 
     lightbox.setAttribute('data-mode', 'view');
     const closeBtnText = document.querySelector('#lightbox-close-btn .close-text-crop');
@@ -1280,7 +1402,8 @@ window.addEventListener('popstate', function(event) {
                 card.dataset.caption,
                 card.dataset.league,
                 card.dataset.meetingFolder,
-                true
+                true,
+                getPhotoTagsFromCard(card)
             );
         }
 
@@ -1348,7 +1471,9 @@ function initMediaFromUrl() {
                 card.dataset.filename,
                 card.dataset.caption,
                 card.dataset.league,
-                card.dataset.meetingFolder
+                card.dataset.meetingFolder,
+                false,
+                getPhotoTagsFromCard(card)
             );
             return;
         }

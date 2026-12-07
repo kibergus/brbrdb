@@ -360,3 +360,167 @@ def test_gallery_spherical_video_support(populated_db_conn: Any, tmp_path: Path)
         assert response.status_code == 200
         html = response.get_data(as_text=True)
         assert 'data-spherical="true"' in html and 'video-360-badge' in html and 'btn-360' in html
+
+
+def test_gallery_photo_tags_filtering_and_scoping(populated_db_conn: Any) -> None:
+    assert gallery_handlers._normalize_tags(['  Podium ', 'overtake', 'OVERTAKE', '', None, 42]) == [
+        'overtake', 'Podium',
+    ]
+    assert gallery_handlers._parse_selected_tags([' Podium ', 'overtake', 'podium', '  ']) == [
+        'Podium', 'overtake',
+    ]
+
+    with database.db.conn.cursor() as cur:
+        cur.execute("SELECT id FROM photos WHERE filename = 'photo1.jpg'")
+        p1_id = cur.fetchone()[0]
+
+        cur.execute("""
+            INSERT INTO photos (meeting_id, filename, taken_at, album, session_id)
+            VALUES
+                ('bar/2026_05_24_radiator_springs', 'photo_c1_a.jpg',
+                 '2026-05-24 10:05:00+00', 'Cadet Heat 1', 's_cadet'),
+                ('bar/2026_05_24_radiator_springs', 'photo_c1_b.jpg',
+                 '2026-05-24 10:06:00+00', 'Cadet Heat 1', 's_cadet'),
+                ('bar/2026_05_24_radiator_springs', 'photo_s2.jpg',
+                 '2026-05-24 11:00:00+00', 'Senior Heat 1', 's_senior')
+            RETURNING id, filename
+        """)
+        inserted = {fn: pid for pid, fn in cur.fetchall()}
+
+        tag_rows = [
+            (p1_id, 'Paddock'),
+            (inserted['photo_c1_a.jpg'], 'Overtake'),
+            (inserted['photo_c1_a.jpg'], 'Rain'),
+            (inserted['photo_c1_a.jpg'], '<script>x</script>'),
+            (inserted['photo_c1_b.jpg'], 'Overtake'),
+            (inserted['photo_s2.jpg'], 'Podium'),
+        ]
+        for pid, tag in tag_rows:
+            cur.execute('INSERT INTO photo_tags (photo_id, tag) VALUES (%s, %s)', (pid, tag))
+    database.db.conn.commit()
+
+    sessions = [
+        RaceMetadata(
+            league='piston_cup',
+            class_name=['cadet'],
+            track_name='Radiator Springs',
+            session_name='Cadet Heat 1',
+            meeting_name='Radiator Springs',
+            meeting_dir='bar/2026_05_24_radiator_springs',
+            meeting_folder='2026_05_24_radiator_springs',
+            session_id='s_cadet',
+            session_start_datetime='2026-05-24 10:05:00',
+        ),
+        RaceMetadata(
+            league='piston_cup',
+            class_name=['senior'],
+            track_name='Radiator Springs',
+            session_name='Senior Heat 1',
+            meeting_name='Radiator Springs',
+            meeting_dir='bar/2026_05_24_radiator_springs',
+            meeting_folder='2026_05_24_radiator_springs',
+            session_id='s_senior',
+            session_start_datetime='2026-05-24 11:00:00',
+        ),
+    ]
+
+    client = app.app.test_client()
+    mock_keys = {'test_key': {'see_gallery': True, 'see_leagues': ['*']}}
+    with (
+        patch('auth.load_keys', return_value=mock_keys),
+        patch('database.db.find_sessions', return_value=sessions),
+    ):
+        client.set_cookie('auth_key', 'test_key')
+
+        # 1. Unfiltered meeting shows all meeting tags and renders .photo-tags on tagged cards
+        resp_all = client.get('/gallery?league=piston_cup&meeting=2026-05-24', environ_base=REMOTE_ENV)
+        assert resp_all.status_code == 200
+        html_all = resp_all.get_data(as_text=True)
+        assert 'id="tag-filter-row"' in html_all
+        for tag in ('Overtake', 'Paddock', 'Podium', 'Rain'):
+            assert f'data-tag="{tag}"' in html_all
+        assert '<script>x</script>' not in html_all
+        assert '&lt;script&gt;x&lt;/script&gt;' in html_all
+        assert 'data-filename="video1.mp4"' in html_all
+
+        # 2. Tag chip list is scoped by class and album (session)
+        resp_class = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&class=cadet',
+            environ_base=REMOTE_ENV,
+        )
+        html_class = resp_class.get_data(as_text=True)
+        assert 'data-tag="Overtake"' in html_class
+        assert 'data-tag="Rain"' in html_class
+        assert 'data-tag="Podium"' not in html_class
+
+        resp_album = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&album=Senior+Heat+1',
+            environ_base=REMOTE_ENV,
+        )
+        html_album = resp_album.get_data(as_text=True)
+        assert 'data-tag="Podium"' in html_album
+        assert 'data-tag="Overtake"' not in html_album
+        assert 'data-tag="Paddock"' not in html_album
+
+        # 3. Single-tag filtering hides non-matching photos & videos while keeping session tags
+        resp_single = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&album=Cadet+Heat+1&tag=Rain',
+            environ_base=REMOTE_ENV,
+        )
+        html_single = resp_single.get_data(as_text=True)
+        assert 'data-filename="photo_c1_a.jpg"' in html_single
+        assert 'data-filename="photo_c1_b.jpg"' not in html_single
+        assert 'data-filename="video1.mp4"' not in html_single
+        assert 'data-tag="Overtake"' in html_single
+        assert 'class="tag-filter-chip active"' in html_single
+
+        # 4. Multi-tag filtering uses AND logic and marks both chips active
+        resp_multi = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&tag=Overtake&tag=Rain',
+            environ_base=REMOTE_ENV,
+        )
+        html_multi = resp_multi.get_data(as_text=True)
+        assert 'data-filename="photo_c1_a.jpg"' in html_multi
+        assert 'data-filename="photo_c1_b.jpg"' not in html_multi
+        assert 'data-filename="photo1.jpg"' not in html_multi
+        assert html_multi.count('class="tag-filter-chip active"') == 2
+
+        # 5. Case-insensitive tag filter matching without duplicating chips
+        resp_ci = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&album=Cadet+Heat+1&tag=overtake',
+            environ_base=REMOTE_ENV,
+        )
+        html_ci = resp_ci.get_data(as_text=True)
+        assert 'data-filename="photo_c1_a.jpg"' in html_ci
+        assert 'data-filename="photo_c1_b.jpg"' in html_ci
+        assert html_ci.count('class="tag-filter-chip active"') == 1
+        assert 'data-tag="overtake"' not in html_ci
+
+        # 6. Tag absent from selected album shows no media but keeps active chip to clear
+        resp_absent = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&album=Senior+Heat+1&tag=Rain',
+            environ_base=REMOTE_ENV,
+        )
+        html_absent = resp_absent.get_data(as_text=True)
+        assert 'No media files found' in html_absent
+        assert 'id="tag-filter-row"' in html_absent
+        assert 'data-tag="Rain"' in html_absent
+        assert 'class="tag-filter-chip active"' in html_absent
+
+        # 7. Direct ?photo=... and ?video=... URLs override conflicting tag filters
+        resp_direct_photo = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&tag=Rain&photo=photo_s2.jpg',
+            environ_base=REMOTE_ENV,
+        )
+        assert 'data-filename="photo_s2.jpg"' in resp_direct_photo.get_data(as_text=True)
+
+        resp_direct_video = client.get(
+            '/gallery?league=piston_cup&meeting=2026-05-24&tag=Rain&video=video1.mp4',
+            environ_base=REMOTE_ENV,
+        )
+        assert 'data-filename="video1.mp4"' in resp_direct_video.get_data(as_text=True)
+
+        # 8. Untagged meeting hides tag filter row
+        resp_untagged = client.get('/gallery?league=rotax&meeting=2026-03-15', environ_base=REMOTE_ENV)
+        assert resp_untagged.status_code == 200
+        assert 'id="tag-filter-row"' not in resp_untagged.get_data(as_text=True)

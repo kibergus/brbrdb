@@ -363,6 +363,7 @@ def _gallery_meeting(league: str, meeting_date: str) -> str:
     available_classes = sorted(list(set(c for s in sessions for c in s.class_name)))
     selected_class = request.args.get('class') or request.args.get('class_name')
     selected_album = request.args.get('album')
+    selected_tags = _parse_selected_tags(request.args.getlist('tag'))
     selected_photo = request.args.get('photo')
     selected_video = request.args.get('video')
     if selected_photo:
@@ -376,25 +377,32 @@ def _gallery_meeting(league: str, meeting_date: str) -> str:
     folder_to_session = _build_folder_to_session(sessions)
     session_by_id = {s.session_id: s for s in sessions}
 
-    # If a specific photo is requested, ensure album and class filters do not hide it
+    # If a specific photo is requested, ensure album, class, and tag filters do not hide it
     if selected_photo:
         photo_target = os.path.basename(selected_photo).lower()
+        found_photo_meta = False
+        matched_photo_tags_lower: set[str] = set()
         for row in photos_rows:
-            fn, _, _, _, db_album, db_session_id = row
+            fn, _, _, _, db_album, db_session_id, db_tags = row
             if os.path.basename(fn).lower() == photo_target:
-                matched_s = session_by_id.get(db_session_id) if db_session_id else None
-                alb = db_album or photo_subfolder_map.get(fn.lower())
-                if not alb:
-                    alb = (_clean_session_name(matched_s.session_name)
-                           if matched_s else 'saturday')
-                if selected_album and alb and selected_album.lower() != alb.lower():
-                    selected_album = alb
-                if selected_class and matched_s and matched_s.class_name:
-                    if selected_class not in matched_s.class_name:
-                        selected_class = None
-                break
+                matched_photo_tags_lower.update(t.lower() for t in _normalize_tags(db_tags))
+                if not found_photo_meta:
+                    found_photo_meta = True
+                    matched_s = session_by_id.get(db_session_id) if db_session_id else None
+                    alb = db_album or photo_subfolder_map.get(fn.lower())
+                    if not alb:
+                        alb = (_clean_session_name(matched_s.session_name)
+                               if matched_s else 'saturday')
+                    if selected_album and alb and selected_album.lower() != alb.lower():
+                        selected_album = alb
+                    if selected_class and matched_s and matched_s.class_name:
+                        if selected_class not in matched_s.class_name:
+                            selected_class = None
+        if found_photo_meta and selected_tags:
+            if not all(t.lower() in matched_photo_tags_lower for t in selected_tags):
+                selected_tags = []
 
-    # If a specific video is requested, ensure album and class filters do not hide it
+    # If a specific video is requested, ensure album, class, and tag filters do not hide it
     if selected_video:
         video_target = os.path.basename(selected_video).lower()
         for row in videos_rows:
@@ -408,17 +416,24 @@ def _gallery_meeting(league: str, meeting_date: str) -> str:
                 if selected_class and v_sessions and v_sessions[0].class_name:
                     if selected_class not in v_sessions[0].class_name:
                         selected_class = None
+                if selected_tags:
+                    selected_tags = []
                 break
 
-    photos, photo_albums = _process_photos(
+    photos, photo_albums, available_tags = _process_photos(
         photos_rows, session_by_id, photo_subfolder_map, folder_to_session,
-        league, selected_class, selected_album,
+        league, selected_class, selected_album, selected_tags=selected_tags,
     )
     videos, video_albums = _process_videos(
         videos_rows, session_by_id, folder_to_session, sessions,
         league, meeting_date, selected_class, selected_album,
-        video_markers_map,
+        video_markers_map, selected_tags=selected_tags,
     )
+
+    canonical_by_lower = {t.lower(): t for t in available_tags}
+    canonical_selected_tags = [canonical_by_lower.get(t.lower(), t) for t in selected_tags]
+    filter_tags = _normalize_tags(available_tags + canonical_selected_tags)
+    selected_tags_lower = {t.lower() for t in canonical_selected_tags}
 
     available_albums = _sort_albums_chronologically(
         photo_albums | video_albums,
@@ -499,8 +514,12 @@ def _gallery_meeting(league: str, meeting_date: str) -> str:
         track=track_name,
         available_classes=available_classes,
         available_albums=available_albums,
+        available_tags=available_tags,
+        filter_tags=filter_tags,
         selected_class=selected_class,
         selected_album=selected_album,
+        selected_tags=canonical_selected_tags,
+        selected_tags_lower=selected_tags_lower,
         selected_photo=selected_photo,
         selected_video=selected_video,
         photos=photos,
@@ -521,6 +540,36 @@ def _clean_session_name(session_name: str) -> str:
     return ' '.join(sanitize.strip_race_prefix(session_name).replace('/', ' ').split())
 
 
+def _normalize_tags(raw_tags: Any) -> list[str]:
+    """Normalize, deduplicate case-insensitively, and sort photo tag strings."""
+    if not raw_tags:
+        return []
+    seen: dict[str, str] = {}
+    for raw in raw_tags:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen[key] = cleaned
+    return sorted(seen.values(), key=lambda t: (t.lower(), t))
+
+
+def _parse_selected_tags(raw_tags: list[str]) -> list[str]:
+    """Normalize selected tag query params, deduplicating case-insensitively in order."""
+    seen: dict[str, str] = {}
+    for raw in raw_tags:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen[key] = cleaned
+    return list(seen.values())
+
+
 # ---------------------------------------------------------------------------
 # Database fetch helpers
 # ---------------------------------------------------------------------------
@@ -529,10 +578,22 @@ def _fetch_media_rows(league: str, meeting_date: str) -> tuple[list, list]:
     """Return (photos_rows, videos_rows) for the given meeting."""
     with db.conn.cursor() as cur:
         cur.execute('''
-            SELECT p.filename, p.taken_at, p.meeting_id, m.meeting_dir, p.album, p.session_id
+            SELECT
+                p.filename,
+                p.taken_at,
+                p.meeting_id,
+                m.meeting_dir,
+                p.album,
+                p.session_id,
+                COALESCE(
+                    ARRAY_AGG(pt.tag ORDER BY LOWER(pt.tag), pt.tag) FILTER (WHERE pt.tag IS NOT NULL),
+                    ARRAY[]::TEXT[]
+                ) AS tags
             FROM photos p
             JOIN meetings m ON p.meeting_id = m.id
+            LEFT JOIN photo_tags pt ON pt.photo_id = p.id
             WHERE m.league = %s AND m.date = %s
+            GROUP BY p.id, p.filename, p.taken_at, p.meeting_id, m.meeting_dir, p.album, p.session_id
             ORDER BY p.taken_at ASC
         ''', (league, meeting_date))
         photos_rows = cur.fetchall()
@@ -621,17 +682,19 @@ def _process_photos(
     league: str,
     selected_class: str | None,
     selected_album: str | None,
-) -> tuple[list[dict[str, Any]], set[str]]:
+    selected_tags: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], set[str], list[str]]:
     """Build the list of photo dicts for the template, applying filters and deduplication.
 
-    Returns (photos, available_albums_set) where available_albums_set is collected
-    before the album filter so the UI can show all albums for switching.
+    Returns (photos, available_albums_set, available_tags_list) where available_albums_set is
+    collected before the album filter and available_tags_list is collected after class and
+    album filters (and deduplication) but before the tag filter.
     """
     seen: dict[str, dict[str, Any]] = {}
     available_albums: set[str] = set()
 
     for row in photos_rows:
-        filename, taken_at, meeting_id, meeting_dir, db_album, db_session_id = row
+        filename, taken_at, meeting_id, meeting_dir, db_album, db_session_id, db_tags = row
         meeting_folder = os.path.basename(meeting_dir)
 
         matched_sess = session_by_id.get(db_session_id) if db_session_id else None
@@ -659,6 +722,7 @@ def _process_photos(
 
         base_fn = os.path.basename(filename).lower()
         has_prefix = '/' in filename or '\\' in filename
+        tags = _normalize_tags(db_tags)
 
         base_name, _ = os.path.splitext(filename)
         photo_item = {
@@ -676,19 +740,32 @@ def _process_photos(
                                 meeting_folder=meeting_folder, filename=filename),
             'album': album,
             'sessions': _session_links([matched_sess] if matched_sess else []),
+            'tags': tags,
         }
 
-        # Prefer the entry that has a folder prefix (more specific path)
+        # Prefer the entry that has a folder prefix (more specific path), merging tags
         if base_fn in seen:
+            merged_tags = _normalize_tags(seen[base_fn]['tags'] + tags)
             existing_has_prefix = '/' in seen[base_fn]['filename'] or '\\' in seen[base_fn]['filename']
             if has_prefix and not existing_has_prefix:
+                photo_item['tags'] = merged_tags
                 seen[base_fn] = photo_item
+            else:
+                seen[base_fn]['tags'] = merged_tags
         else:
             seen[base_fn] = photo_item
 
+    available_tags = _normalize_tags([t for item in seen.values() for t in item['tags']])
+
     photos = list(seen.values())
+    if selected_tags:
+        selected_tags_lower = {t.lower() for t in selected_tags}
+        photos = [
+            p for p in photos
+            if selected_tags_lower.issubset({t.lower() for t in p['tags']})
+        ]
     photos.sort(key=lambda x: x['taken_at'] or '')
-    return photos, available_albums
+    return photos, available_albums, available_tags
 
 
 def _load_meeting_spherical_videos(
@@ -734,6 +811,7 @@ def _process_videos(
     selected_class: str | None,
     selected_album: str | None,
     video_markers_map: dict[str, list[dict[str, Any]]],
+    selected_tags: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Build the list of video dicts for the template, applying filters and deduplication.
 
@@ -766,6 +844,9 @@ def _process_videos(
                 continue
 
         available_albums.add(album)
+
+        if selected_tags:
+            continue
 
         # Filter by album
         if selected_album and album.lower() != selected_album.lower():

@@ -317,3 +317,150 @@ def test_populate_single_session_and_racedb_camera_projection(tmp_path: Path) ->
         assert sessions_after[0].camera_projection == {'vfov_deg': 50.0, 'resolution_px': [1920, 1080]}
     finally:
         rdb.close()
+
+
+def test_create_schema_photo_tags_table_and_cascade(db_conn: Any) -> None:
+    """Verify photo_tags table exists, enforces uniqueness, cascades deletes, and drops cleanly."""
+    with db_conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO meetings (id, league, meeting_name, meeting_dir, date, track_name)
+            VALUES ('club100/2026_05_03_clay', 'club100', 'Clay Round 1',
+                    'club100/2026_05_03_clay', '2026-05-03', 'Clay Pigeon')
+        """)
+        cur.execute("""
+            INSERT INTO photos (meeting_id, filename, taken_at, album)
+            VALUES ('club100/2026_05_03_clay', 'img1.jpg', '2026-05-03 10:00:00+00', 'Heat 1')
+            RETURNING id
+        """)
+        photo_id = cur.fetchone()[0]
+
+        cur.execute(
+            'INSERT INTO photo_tags (photo_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING',
+            (photo_id, 'overtake'),
+        )
+        cur.execute(
+            'INSERT INTO photo_tags (photo_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING',
+            (photo_id, 'overtake'),
+        )
+        cur.execute(
+            'INSERT INTO photo_tags (photo_id, tag) VALUES (%s, %s)',
+            (photo_id, 'podium'),
+        )
+        cur.execute('SELECT tag FROM photo_tags WHERE photo_id = %s ORDER BY tag', (photo_id,))
+        assert cur.fetchall() == [('overtake',), ('podium',)]
+
+        cur.execute('DELETE FROM photos WHERE id = %s', (photo_id,))
+        cur.execute('SELECT COUNT(*) FROM photo_tags WHERE photo_id = %s', (photo_id,))
+        assert cur.fetchone()[0] == 0
+    db_conn.commit()
+
+    populate_db.create_schema(db_conn, drop_first=True)
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.photo_tags')")
+        assert cur.fetchone()[0] == 'photo_tags'
+
+
+def test_racedb_init_skips_ddl_and_ensure_schema_is_idempotent(
+    ephemeral_postgres: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RaceDB.__init__ must not run DDL, and ensure_schema() skips DDL once migrated."""
+    init_getconn_calls = {'count': 0}
+    real_pool_cls = race_db.ThreadedConnectionPool
+
+    class _InitSpyPool:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._inner = real_pool_cls(*args, **kwargs)
+
+        def getconn(self) -> Any:
+            init_getconn_calls['count'] += 1
+            return self._inner.getconn()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(race_db, 'ThreadedConnectionPool', _InitSpyPool)
+    rdb = race_db.RaceDB(base_dir=str(tmp_path), db_config=ephemeral_postgres)
+    assert init_getconn_calls['count'] == 0
+
+    try:
+        with rdb.conn.cursor() as cur:
+            cur.execute('DROP TABLE IF EXISTS photo_tags CASCADE;')
+            cur.execute('ALTER TABLE session_results DROP COLUMN IF EXISTS deleted_lap_times;')
+            cur.execute('ALTER TABLE sessions DROP COLUMN IF EXISTS camera_projection;')
+        rdb.conn.commit()
+        rdb.close()
+
+        rdb.ensure_schema()
+
+        with rdb.conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('photo_tags'), to_regclass('idx_photo_tags_tag')")
+            reg = cur.fetchone()
+            assert reg[0] == 'photo_tags'
+            assert reg[1] == 'idx_photo_tags_tag'
+            cur.execute('''
+                SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND (
+                    (table_name = 'session_results' AND column_name = 'deleted_lap_times')
+                    OR (table_name = 'sessions' AND column_name = 'camera_projection')
+                  )
+            ''')
+            assert set(cur.fetchall()) == {
+                ('session_results', 'deleted_lap_times'),
+                ('sessions', 'camera_projection'),
+            }
+        rdb.close()
+
+        # Second ensure_schema() call must execute zero DDL statements
+        executed_sql: list[str] = []
+        real_pool = rdb._pool
+
+        class _SpyCursor:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> '_SpyCursor':
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args: Any) -> Any:
+                return self._inner.__exit__(*args)
+
+            def execute(self, sql: str, params: Any = None) -> Any:
+                executed_sql.append(sql)
+                return self._inner.execute(sql, params)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        class _SpyConn:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def cursor(self) -> _SpyCursor:
+                return _SpyCursor(self._inner.cursor())
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        class _SpyPool:
+            def getconn(self) -> _SpyConn:
+                return _SpyConn(real_pool.getconn())
+
+            def putconn(self, conn: _SpyConn) -> None:
+                real_pool.putconn(conn._inner)
+
+        rdb._pool = _SpyPool()
+        try:
+            rdb.ensure_schema()
+        finally:
+            rdb._pool = real_pool
+
+        ddl_keywords = ('ALTER TABLE', 'CREATE TABLE', 'CREATE INDEX')
+        assert not any(kw in sql.upper() for sql in executed_sql for kw in ddl_keywords)
+    finally:
+        rdb.close()
+        rdb._pool.closeall()
